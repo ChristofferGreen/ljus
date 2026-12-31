@@ -21,6 +21,8 @@ import<"./studio_state.prime">
 import<"./studio_lookdev.prime">
 import<"./studio_render.prime">
 import<"./studio_io.prime">
+import<"./studio_env_graph.prime">
+import<"./studio_env_ui.prime">
 import<"./studio_ui.prime">
 
 [private return<vector<MeshVertex>> effects(heap_alloc)]
@@ -50,6 +52,9 @@ LjusApp() {
   [public String mut] currentPath{stringFrom("")}
   [public bool mut] raytracedMode{true}
   [public bool mut] showInspector{true}
+  [public bool mut] showEnvNodes{false}
+  [public EnvNodeGraph mut] envGraph{EnvNodeGraph{}}
+  [public EnvUiState mut] envUi{EnvUiState{}}
   [public StudioPrefs mut] prefs{StudioPrefs{}}
   [public String mut] statusMsg{stringFrom("Ready — Ljus Spectral GPU Studio")}
 
@@ -92,6 +97,7 @@ LjusApp() {
     this.vp.init(win, 990i32, 730i32)
     this.vp.setClearColor(0.055f32, 0.063f32, 0.078f32, 1.0f32)
     this.vp.setGrid(false, 0i32, 6.0f32, 0.5f32)
+    this.envGraph = env_graph_preset("golden-clouds")
     this.loadPreset("atelier")
   }
 
@@ -118,6 +124,128 @@ LjusApp() {
     this.stopWatching()
   }
 
+  [public mut effects(heap_alloc)]
+  commitEnvGraph() {
+    env_graph_compile(this.envGraph, this.scene.sky, this.scene.volEnv)
+    if(this.scene.volEnv.enabled) {
+      this.scene.envMap.enabled = false
+      this.scene.hasSky = false
+    } else {
+      if(this.scene.sky.enabled) {
+        this.scene.envMap = bake_nishita_sky_env_map(this.scene.sky, 256, 128)
+        this.scene.hasSky = false
+      }
+    }
+    scene_prepare_env(this.scene)
+    this.sceneEpoch = this.sceneEpoch + 1
+    ljus_render_reset(this.renderCtrl, this.renderBuf)
+  }
+
+  [public mut effects(heap_alloc, gpu_dispatch, file_read, file_write, ffi)]
+  handleEnvPointerDown([f64] mx, [f64] my) {
+    if(!this.showEnvNodes) { return(false) }
+    [EnvUiHit] h{env_ui_hit_at(this.envUi, mx, my)}
+    if(h.kind == 0) { return(false) }
+    [StudioMetrics] m{studio_compute_metrics_ex(convert<f64>(this.winW), convert<f64>(this.winH), this.showInspector, this.showEnvNodes)}
+    [f64] oyBase{m.drawerY + 30.0f64}
+    if(h.kind == 1) {
+      this.runAction(h.action)
+      return(true)
+    }
+    if(h.kind == 2) {
+      this.envGraph.selectedNodeId = h.nodeId
+      [i32] idx{env_graph_find_index(this.envGraph, h.nodeId)}
+      if(idx >= 0) {
+        this.envUi.dragNodeId = h.nodeId
+        this.envUi.dragOffX = mx - (m.drawerX + convert<f64>(this.envGraph.nodes[idx].x))
+        this.envUi.dragOffY = my - (oyBase + convert<f64>(this.envGraph.nodes[idx].y))
+      }
+      return(true)
+    }
+    if(h.kind == 3) {
+      this.envUi.wireFromNode = h.nodeId
+      this.envUi.wireFromPin = h.pinOrParam
+      this.envUi.wireCurX = mx
+      this.envUi.wireCurY = my
+      return(true)
+    }
+    if(h.kind == 5) {
+      this.envUi.scrubNodeId = h.nodeId
+      this.envUi.scrubParamIdx = h.pinOrParam
+      this.envUi.scrubX0 = h.rect.x
+      this.envUi.scrubW = /std/math/max(1.0f64, h.rect.w)
+      [i32] idx{env_graph_find_index(this.envGraph, h.nodeId)}
+      if(idx >= 0) {
+        [Vec2] r{env_node_param_range(this.envGraph.nodes[idx].kind, h.pinOrParam)}
+        [f32] t{/std/math/clamp(convert<f32>((mx - this.envUi.scrubX0) / this.envUi.scrubW), 0.0f32, 1.0f32)}
+        env_graph_set_param(this.envGraph, h.nodeId, h.pinOrParam, r.x + (r.y - r.x) * t)
+        this.commitEnvGraph()
+      }
+      return(true)
+    }
+    if(h.kind == 6) {
+      env_graph_adjust_param(this.envGraph, h.nodeId, h.pinOrParam, h.delta)
+      this.commitEnvGraph()
+      return(true)
+    }
+    return(true)
+  }
+
+  [public mut effects(heap_alloc)]
+  handleEnvPointerMove([f64] mx, [f64] my) {
+    [StudioMetrics] m{studio_compute_metrics_ex(convert<f64>(this.winW), convert<f64>(this.winH), this.showInspector, this.showEnvNodes)}
+    [f64] oyBase{m.drawerY + 30.0f64}
+    if(this.envUi.wireFromNode >= 0) {
+      this.envUi.wireCurX = mx
+      this.envUi.wireCurY = my
+      return(true)
+    }
+    if(this.envUi.dragNodeId >= 0) {
+      [f32] nx{/std/math/clamp(convert<f32>(mx - this.envUi.dragOffX - m.drawerX), 4.0f32, convert<f32>(m.drawerW) - 134.0f32)}
+      [f32] ny{/std/math/clamp(convert<f32>(my - this.envUi.dragOffY - oyBase), 4.0f32, convert<f32>(m.drawerH) - 86.0f32)}
+      env_graph_move_node(this.envGraph, this.envUi.dragNodeId, nx, ny)
+      return(true)
+    }
+    if(this.envUi.scrubNodeId >= 0) {
+      [i32] idx{env_graph_find_index(this.envGraph, this.envUi.scrubNodeId)}
+      if(idx >= 0) {
+        [Vec2] r{env_node_param_range(this.envGraph.nodes[idx].kind, this.envUi.scrubParamIdx)}
+        [f32] t{/std/math/clamp(convert<f32>((mx - this.envUi.scrubX0) / this.envUi.scrubW), 0.0f32, 1.0f32)}
+        env_graph_set_param(this.envGraph, this.envUi.scrubNodeId, this.envUi.scrubParamIdx, r.x + (r.y - r.x) * t)
+        this.commitEnvGraph()
+      }
+      return(true)
+    }
+    return(false)
+  }
+
+  [public mut effects(heap_alloc)]
+  handleEnvPointerUp([f64] mx, [f64] my) {
+    [bool mut] used{false}
+    if(this.envUi.wireFromNode >= 0) {
+      [EnvUiHit] h{env_ui_hit_at(this.envUi, mx, my)}
+      if(h.kind == 4) {
+        if(env_graph_connect(this.envGraph, this.envUi.wireFromNode, this.envUi.wireFromPin, h.nodeId, h.pinOrParam)) {
+          this.commitEnvGraph()
+          this.statusMsg = stringFrom("Rewired Volumetric Environment graph")
+        }
+      }
+      this.envUi.wireFromNode = -1
+      this.envUi.wireFromPin = -1
+      used = true
+    }
+    if(this.envUi.dragNodeId >= 0) {
+      this.envUi.dragNodeId = -1
+      used = true
+    }
+    if(this.envUi.scrubNodeId >= 0) {
+      this.envUi.scrubNodeId = -1
+      this.envUi.scrubParamIdx = -1
+      used = true
+    }
+    return(used)
+  }
+
   [public mut effects(heap_alloc, ffi)]
   loadPreset([StringView] key) {
     this.stopWatching()
@@ -131,6 +259,8 @@ LjusApp() {
     this.presetKey = stringFrom("")
     this.presetKey.appendBytes(key.data, key.count())
     this.sceneTitle = studio_preset_label(key)
+    if(ljus_str_eq(key, "golden-clouds")) { this.envGraph = env_graph_preset("golden-clouds") }
+    if(ljus_str_eq(key, "god-rays-clouds")) { this.envGraph = env_graph_preset("god-rays") }
     this.currentPath = stringFrom("")
     this.sceneEpoch = this.sceneEpoch + 1
     this.previewDirty = true
@@ -373,6 +503,37 @@ LjusApp() {
     if(act == StudioAction.presetJadeVolumetric) { this.loadPreset("jade-volumetric"); return() }
     if(act == StudioAction.presetCausticGlass) { this.loadPreset("caustic-glass"); return() }
     if(act == StudioAction.presetGoldenHour) { this.loadPreset("golden-hour"); return() }
+    if(act == StudioAction.presetGoldenClouds) { this.loadPreset("golden-clouds"); return() }
+    if(act == StudioAction.presetGodRays) { this.loadPreset("god-rays-clouds"); return() }
+
+    // Volumetric Environment Node Graph drawer actions
+    if(act == StudioAction.toggleEnvNodes) {
+      this.showEnvNodes = !this.showEnvNodes
+      if(this.showEnvNodes) {
+        this.statusMsg = stringFrom("Env Nodes graph open (drag nodes/wires/sliders)")
+      } else {
+        this.statusMsg = stringFrom("Env Nodes graph hidden")
+      }
+      return()
+    }
+    if(act == StudioAction.envPresetGoldenClouds) { this.envGraph = env_graph_preset("golden-clouds"); this.commitEnvGraph(); this.statusMsg = stringFrom("Env Preset: Golden Clouds"); return() }
+    if(act == StudioAction.envPresetGodRays) { this.envGraph = env_graph_preset("god-rays"); this.commitEnvGraph(); this.statusMsg = stringFrom("Env Preset: God Rays"); return() }
+    if(act == StudioAction.envPresetFairCumulus) { this.envGraph = env_graph_preset("fair-cumulus"); this.commitEnvGraph(); this.statusMsg = stringFrom("Env Preset: Fair Cumulus"); return() }
+    if(act == StudioAction.envPresetStormAnvil) { this.envGraph = env_graph_preset("storm-anvil"); this.commitEnvGraph(); this.statusMsg = stringFrom("Env Preset: Storm Anvil"); return() }
+    if(act == StudioAction.envPresetClearSky) { this.envGraph = env_graph_preset("clear-sky"); this.commitEnvGraph(); this.statusMsg = stringFrom("Env Preset: Clear Sky"); return() }
+    if(act == StudioAction.envAddCumulus) { env_graph_add_node(this.envGraph, EnvNodeKind.cloudLayer, false); this.statusMsg = stringFrom("Added Cumulus Layer node"); return() }
+    if(act == StudioAction.envAddCirrus) { env_graph_add_node(this.envGraph, EnvNodeKind.cloudLayer, true); this.statusMsg = stringFrom("Added Cirrus Layer node"); return() }
+    if(act == StudioAction.envAddNoiseFbm) { env_graph_add_node(this.envGraph, EnvNodeKind.noiseFbm, false); this.statusMsg = stringFrom("Added NoiseFbm node"); return() }
+    if(act == StudioAction.envAddWorley) { env_graph_add_node(this.envGraph, EnvNodeKind.worley, false); this.statusMsg = stringFrom("Added Worley node"); return() }
+    if(act == StudioAction.envAddMapRange) { env_graph_add_node(this.envGraph, EnvNodeKind.mapRange, false); this.statusMsg = stringFrom("Added MapRange node"); return() }
+    if(act == StudioAction.envAddGodRays) { env_graph_add_node(this.envGraph, EnvNodeKind.atmosphericFog, false); this.statusMsg = stringFrom("Added God-Rays Fog node"); return() }
+    if(act == StudioAction.envBypassSelected) {
+      if(env_graph_toggle_bypass(this.envGraph, this.envGraph.selectedNodeId)) {
+        this.commitEnvGraph()
+        this.statusMsg = stringFrom("Toggled Bypass on selected Env node")
+      }
+      return()
+    }
 
     // Camera & Optics
     if(act == StudioAction.camFovDec) { this.scene.camera.fovYDeg = /std/math/max(14.0f32, this.scene.camera.fovYDeg - 4.0f32); ljus_render_reset(this.renderCtrl, this.renderBuf); return() }
@@ -601,7 +762,7 @@ LjusApp() {
 
   [public mut effects(heap_alloc, ffi)]
   renderFrame() {
-    [StudioMetrics] m{studio_compute_metrics(convert<f64>(this.winW), convert<f64>(this.winH), this.showInspector)}
+    [StudioMetrics] m{studio_compute_metrics_ex(convert<f64>(this.winW), convert<f64>(this.winH), this.showInspector, this.showEnvNodes)}
     [f32] aspect{convert<f32>(m.vpW / /std/math/max(1.0f64, m.vpH))}
     this.scene.camera.aspect = aspect
 
@@ -649,7 +810,8 @@ LjusApp() {
     this.canvas.begin()
     studio_draw_ui(
       this.canvas, m, this.hits, this.scene, this.sceneTitle, this.presetKey,
-      this.raytracedMode, this.showInspector, this.prefs, this.renderCtrl.region,
+      this.raytracedMode, this.showInspector, this.showEnvNodes, this.envGraph, this.envUi,
+      this.prefs, this.renderCtrl.region,
       this.renderCtrl.previewW, this.renderCtrl.previewH,
       this.liveSyncEnabled, this.selectedMatId, this.statusMsg
     )

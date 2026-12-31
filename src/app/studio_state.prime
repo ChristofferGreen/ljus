@@ -127,7 +127,23 @@ StudioAction() {
   bloomDec,
   bloomInc,
   denoiseStrDec,
-  denoiseStrInc
+  denoiseStrInc,
+
+  toggleEnvNodes,
+  presetGoldenClouds,
+  presetGodRays,
+  envPresetGoldenClouds,
+  envPresetGodRays,
+  envPresetFairCumulus,
+  envPresetStormAnvil,
+  envPresetClearSky,
+  envAddCumulus,
+  envAddCirrus,
+  envAddNoiseFbm,
+  envAddWorley,
+  envAddMapRange,
+  envAddGodRays,
+  envBypassSelected
 }
 
 [public return<i32> effects(none)]
@@ -236,6 +252,21 @@ studio_action_code([StudioAction] a) {
   if(a == StudioAction.bloomInc) { return(104) }
   if(a == StudioAction.denoiseStrDec) { return(105) }
   if(a == StudioAction.denoiseStrInc) { return(106) }
+  if(a == StudioAction.toggleEnvNodes) { return(130) }
+  if(a == StudioAction.presetGoldenClouds) { return(131) }
+  if(a == StudioAction.presetGodRays) { return(132) }
+  if(a == StudioAction.envPresetGoldenClouds) { return(140) }
+  if(a == StudioAction.envPresetGodRays) { return(141) }
+  if(a == StudioAction.envPresetFairCumulus) { return(142) }
+  if(a == StudioAction.envPresetStormAnvil) { return(143) }
+  if(a == StudioAction.envPresetClearSky) { return(144) }
+  if(a == StudioAction.envAddCumulus) { return(145) }
+  if(a == StudioAction.envAddCirrus) { return(146) }
+  if(a == StudioAction.envAddNoiseFbm) { return(147) }
+  if(a == StudioAction.envAddWorley) { return(148) }
+  if(a == StudioAction.envAddMapRange) { return(149) }
+  if(a == StudioAction.envAddGodRays) { return(150) }
+  if(a == StudioAction.envBypassSelected) { return(151) }
   return(0)
 }
 
@@ -345,6 +376,21 @@ studio_action_from_code([i32] code) {
   if(code == 104) { return(StudioAction.bloomInc) }
   if(code == 105) { return(StudioAction.denoiseStrDec) }
   if(code == 106) { return(StudioAction.denoiseStrInc) }
+  if(code == 130) { return(StudioAction.toggleEnvNodes) }
+  if(code == 131) { return(StudioAction.presetGoldenClouds) }
+  if(code == 132) { return(StudioAction.presetGodRays) }
+  if(code == 140) { return(StudioAction.envPresetGoldenClouds) }
+  if(code == 141) { return(StudioAction.envPresetGodRays) }
+  if(code == 142) { return(StudioAction.envPresetFairCumulus) }
+  if(code == 143) { return(StudioAction.envPresetStormAnvil) }
+  if(code == 144) { return(StudioAction.envPresetClearSky) }
+  if(code == 145) { return(StudioAction.envAddCumulus) }
+  if(code == 146) { return(StudioAction.envAddCirrus) }
+  if(code == 147) { return(StudioAction.envAddNoiseFbm) }
+  if(code == 148) { return(StudioAction.envAddWorley) }
+  if(code == 149) { return(StudioAction.envAddMapRange) }
+  if(code == 150) { return(StudioAction.envAddGodRays) }
+  if(code == 151) { return(StudioAction.envBypassSelected) }
   return(StudioAction.none)
 }
 
@@ -386,30 +432,42 @@ StudioMetrics() {
   [public f64] headerH{44.0}
   [public f64] footerH{26.0}
   [public f64] inspectorW{290.0}
+  [public f64] drawerH{0.0}
   [public f64] vpX{0.0}
   [public f64] vpY{44.0}
   [public f64] vpW{990.0}
   [public f64] vpH{730.0}
+  [public f64] drawerX{0.0}
+  [public f64] drawerY{774.0}
+  [public f64] drawerW{990.0}
   [public f64] inspX{990.0}
   [public f64] inspY{44.0}
   [public f64] inspH{730.0}
 }
 
 [public return<StudioMetrics> effects(none)]
-studio_compute_metrics([f64] winW, [f64] winH, [bool] showInspector) {
+studio_compute_metrics_ex([f64] winW, [f64] winH, [bool] showInspector, [bool] showEnvNodes) {
   [f64] w{/std/math/max(640.0f64, winW)}
   [f64] h{/std/math/max(420.0f64, winH)}
   [f64] headerH{44.0f64}
   [f64] footerH{26.0f64}
   [f64] inspW{if(showInspector) { 290.0f64 } else { 0.0f64 }}
+  [f64] fullH{/std/math/max(160.0f64, h - headerH - footerH)}
+  [f64] drawerH{if(showEnvNodes) { /std/math/min(256.0f64, fullH * 0.42f64) } else { 0.0f64 }}
   [f64] vpW{/std/math/max(200.0f64, w - inspW)}
-  [f64] vpH{/std/math/max(160.0f64, h - headerH - footerH)}
+  [f64] vpH{/std/math/max(160.0f64, fullH - drawerH)}
   return(StudioMetrics{
     [winW] w, [winH] h,
-    [headerH] headerH, [footerH] footerH, [inspectorW] inspW,
+    [headerH] headerH, [footerH] footerH, [inspectorW] inspW, [drawerH] drawerH,
     [vpX] 0.0, [vpY] headerH, [vpW] vpW, [vpH] vpH,
-    [inspX] vpW, [inspY] headerH, [inspH] vpH
+    [drawerX] 0.0, [drawerY] headerH + vpH, [drawerW] vpW,
+    [inspX] vpW, [inspY] headerH, [inspH] fullH
   })
+}
+
+[public return<StudioMetrics> effects(none)]
+studio_compute_metrics([f64] winW, [f64] winH, [bool] showInspector) {
+  return(studio_compute_metrics_ex(winW, winH, showInspector, false))
 }
 
 [public return<bool> effects(none)]
@@ -508,6 +566,8 @@ studio_preset_label([StringView] key) {
   if(ljus_str_eq(key, "jade-volumetric")) { return(stringFrom("Jade Volumetric")) }
   if(ljus_str_eq(key, "caustic-glass")) { return(stringFrom("Caustic Glass")) }
   if(ljus_str_eq(key, "golden-hour")) { return(stringFrom("Golden Hour Sky")) }
+  if(ljus_str_eq(key, "golden-clouds")) { return(stringFrom("Golden Clouds")) }
+  if(ljus_str_eq(key, "god-rays-clouds")) { return(stringFrom("God Rays")) }
   return(stringFrom("Custom Scene"))
 }
 

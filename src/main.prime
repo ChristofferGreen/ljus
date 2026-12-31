@@ -39,6 +39,8 @@ install_ljus_menu_bar() {
   ps_ui_menu_add_item(presetMenu, "Cornell Box", "", studio_action_code(StudioAction.presetCornellBox))
   ps_ui_menu_add_item(presetMenu, "Iridescent Silk", "", studio_action_code(StudioAction.presetIridescentSilk))
   ps_ui_menu_add_item(presetMenu, "Anamorphic Studio", "", studio_action_code(StudioAction.presetAnamorphicStudio))
+  ps_ui_menu_add_item(presetMenu, "Golden Clouds", "", studio_action_code(StudioAction.presetGoldenClouds))
+  ps_ui_menu_add_item(presetMenu, "God Rays", "", studio_action_code(StudioAction.presetGodRays))
   ps_ui_menu_bar_add(presetMenu)
 
   renderMenu{ps_ui_menu_create("Render")}
@@ -54,6 +56,7 @@ install_ljus_menu_bar() {
   ps_ui_menu_add_item(viewMenu, "Frame Scene", "f", studio_action_code(StudioAction.frameScene))
   ps_ui_menu_add_item(viewMenu, "Reset Camera", "r", studio_action_code(StudioAction.resetCamera))
   ps_ui_menu_add_item(viewMenu, "Toggle Inspector", "i", studio_action_code(StudioAction.toggleInspector))
+  ps_ui_menu_add_item(viewMenu, "Volumetric Env Nodes", "3", studio_action_code(StudioAction.toggleEnvNodes))
   ps_ui_menu_add_separator(viewMenu)
   ps_ui_menu_add_item(viewMenu, "AOV: Beauty", "", studio_action_code(StudioAction.aovBeauty))
   ps_ui_menu_add_item(viewMenu, "AOV: Caustics", "", studio_action_code(StudioAction.aovCaustics))
@@ -75,6 +78,8 @@ install_ljus_menu_bar() {
 handle_studio_key([LjusApp mut] app, [i32] key) {
   if(key == 49) { app.runAction(StudioAction.modeShaded); return() }       // '1'
   if(key == 50) { app.runAction(StudioAction.modeRaytraced); return() }    // '2'
+  if(key == 51) { app.runAction(StudioAction.toggleEnvNodes); return() }   // '3'
+  if((key == 98 || key == 66) && app.showEnvNodes) { app.runAction(StudioAction.envBypassSelected); return() } // 'b'/'B'
   if(key == 113 || key == 81) { app.runAction(StudioAction.toggleRegion); return() }     // 'q'/'Q'
   if(key == 102 || key == 70) { app.runAction(StudioAction.frameScene); return() }       // 'f'/'F'
   if(key == 114 || key == 82) { app.runAction(StudioAction.resetCamera); return() }      // 'r'/'R'
@@ -154,27 +159,31 @@ main([array<string>] args) {
       [f64] mx{ev.x}
       [f64] my{ev.y}
       [StudioAction] hitAct{studio_hit_action_at(app.hits, mx, my)}
-      if(hitAct != StudioAction.none) {
-        app.runAction(hitAct)
+      if(app.handleEnvPointerDown(mx, my)) {
+        app.dragging = false
       } else {
-        [StudioMetrics] m{studio_compute_metrics(convert<f64>(app.winW), convert<f64>(app.winH), app.showInspector)}
-        if(mx >= m.vpX && mx <= m.vpX + m.vpW && my >= m.vpY && my <= m.vpY + m.vpH) {
-          [f32] u{convert<f32>((mx - m.vpX) / /std/math/max(1.0f64, m.vpW))}
-          [f32] v{convert<f32>((my - m.vpY) / /std/math/max(1.0f64, m.vpH))}
-          if(app.renderCtrl.region.active && !app.raytracedMode && region_begin_drag(app.renderCtrl.region, u, v, 0.025f32)) {
-            app.dragging = false
-          } else {
-            [bool] shiftDown{lookdev_has_mod_bit(ev.modifiers, 1)}
-            [bool] altDown{lookdev_has_mod_bit(ev.modifiers, 4)}
-            [bool] midOrRight{(ev.button == 1 || ev.button == 2)}
-            app.dragging = true
-            app.panDrag = (midOrRight || shiftDown)
-            app.dollyDrag = (!app.panDrag && altDown)
-            app.maybeClickPick = (!midOrRight && ev.modifiers == 0)
-            app.dragStartX = mx
-            app.dragStartY = my
-            app.lastMouseX = mx
-            app.lastMouseY = my
+        if(hitAct != StudioAction.none) {
+          app.runAction(hitAct)
+        } else {
+          [StudioMetrics] m{studio_compute_metrics_ex(convert<f64>(app.winW), convert<f64>(app.winH), app.showInspector, app.showEnvNodes)}
+          if(mx >= m.vpX && mx <= m.vpX + m.vpW && my >= m.vpY && my <= m.vpY + m.vpH) {
+            [f32] u{convert<f32>((mx - m.vpX) / /std/math/max(1.0f64, m.vpW))}
+            [f32] v{convert<f32>((my - m.vpY) / /std/math/max(1.0f64, m.vpH))}
+            if(app.renderCtrl.region.active && !app.raytracedMode && region_begin_drag(app.renderCtrl.region, u, v, 0.025f32)) {
+              app.dragging = false
+            } else {
+              [bool] shiftDown{lookdev_has_mod_bit(ev.modifiers, 1)}
+              [bool] altDown{lookdev_has_mod_bit(ev.modifiers, 4)}
+              [bool] midOrRight{(ev.button == 1 || ev.button == 2)}
+              app.dragging = true
+              app.panDrag = (midOrRight || shiftDown)
+              app.dollyDrag = (!app.panDrag && altDown)
+              app.maybeClickPick = (!midOrRight && ev.modifiers == 0)
+              app.dragStartX = mx
+              app.dragStartY = my
+              app.lastMouseX = mx
+              app.lastMouseY = my
+            }
           }
         }
       }
@@ -184,34 +193,40 @@ main([array<string>] args) {
     if(!handled && ev.kind == UiEventKind.pointerMove) {
       [f64] mx{ev.x}
       [f64] my{ev.y}
-      [StudioMetrics] m{studio_compute_metrics(convert<f64>(app.winW), convert<f64>(app.winH), app.showInspector)}
-      if(app.renderCtrl.region.active && app.renderCtrl.region.dragMode != REGION_DRAG_NONE()) {
-        [f32] u{convert<f32>((mx - m.vpX) / /std/math/max(1.0f64, m.vpW))}
-        [f32] v{convert<f32>((my - m.vpY) / /std/math/max(1.0f64, m.vpH))}
-        region_update_drag(app.renderCtrl.region, u, v)
+      if(app.handleEnvPointerMove(mx, my)) {
         app.renderFrame()
+        handled = true
       } else {
-        if(app.dragging) {
-          [f32] dx{convert<f32>(mx - app.lastMouseX)}
-          [f32] dy{convert<f32>(my - app.lastMouseY)}
-          app.lastMouseX = mx
-          app.lastMouseY = my
-          if(app.panDrag) {
-            app.panCamera(dx, dy)
-          } else {
-            if(app.dollyDrag) {
-              [f32] factor{/std/math/clamp(1.0f32 + dy * 0.008f32, 0.75f32, 1.35f32)}
-              app.zoomCamera(factor)
-            } else {
-              app.orbitCamera(-dx * 0.008f32, -dy * 0.008f32)
-            }
-          }
+        [StudioMetrics] m{studio_compute_metrics_ex(convert<f64>(app.winW), convert<f64>(app.winH), app.showInspector, app.showEnvNodes)}
+        if(app.renderCtrl.region.active && app.renderCtrl.region.dragMode != REGION_DRAG_NONE()) {
+          [f32] u{convert<f32>((mx - m.vpX) / /std/math/max(1.0f64, m.vpW))}
+          [f32] v{convert<f32>((my - m.vpY) / /std/math/max(1.0f64, m.vpH))}
+          region_update_drag(app.renderCtrl.region, u, v)
           app.renderFrame()
+        } else {
+          if(app.dragging) {
+            [f32] dx{convert<f32>(mx - app.lastMouseX)}
+            [f32] dy{convert<f32>(my - app.lastMouseY)}
+            app.lastMouseX = mx
+            app.lastMouseY = my
+            if(app.panDrag) {
+              app.panCamera(dx, dy)
+            } else {
+              if(app.dollyDrag) {
+                [f32] factor{/std/math/clamp(1.0f32 + dy * 0.008f32, 0.75f32, 1.35f32)}
+                app.zoomCamera(factor)
+              } else {
+                app.orbitCamera(-dx * 0.008f32, -dy * 0.008f32)
+              }
+            }
+            app.renderFrame()
+          }
         }
+        handled = true
       }
-      handled = true
     }
     if(!handled && ev.kind == UiEventKind.mouseUp) {
+      app.handleEnvPointerUp(ev.x, ev.y)
       if(app.maybeClickPick) {
         [f64] ddx{ev.x - app.dragStartX}
         [f64] ddy{ev.y - app.dragStartY}

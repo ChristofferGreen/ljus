@@ -11,6 +11,8 @@ Pure-PrimeStruct spectral path tracer, physical optics renderer, standalone `lju
 | ![Jade Volumetric — random-walk subsurface scattering and heterogeneous volume](docs/gallery/jade_volumetric.png) | ![Caustic Glass — GPU spectral forward caustic projection](docs/gallery/caustic_glass.png) |
 | **Golden Hour (Nishita Physical Sky)** | **AgX + Bloom Atelier** |
 | ![Golden Hour — analytical Nishita sun and atmospheric sky](docs/gallery/golden_hour.png) | ![AgX + Bloom Atelier — filmic tone mapping and optical glare](docs/gallery/agx_bloom_atelier.png) |
+| **Golden Clouds (Volumetric Clouds)** | **Crepuscular God Rays** |
+| ![Golden Clouds — multi-layered volumetric cumulus & cirrus clouds](docs/gallery/golden_clouds.png) | ![God Rays — crepuscular light shafts piercing broken clouds](docs/gallery/god_rays_clouds.png) |
 | **Hexagonal Bokeh + Studio HDRI** | **Ljus.app Studio UI** |
 | ![Bokeh + Studio HDRI — 6-blade hexagonal thin-lens depth of field](docs/gallery/bokeh_hdri.png) | ![Ljus.app — interactive macOS Studio with progressive GPU raytraced viewport](docs/gallery/ljus_studio_ui.png) |
 
@@ -23,7 +25,8 @@ Pure-PrimeStruct spectral path tracer, physical optics renderer, standalone `lju
 - **Nishita Physical Sun & Sky + `.exr` HDRI** — analytical Rayleigh/Mie/Chappuis-ozone atmospheric model (`nishita_sky.prime`) with physically-sized solar disc and equirectangular `.exr` HDRI importance sampling (`gpu_env_dof.prime`).
 - **Random-Walk SSS & Heterogeneous Volumes** — dipole/random-walk subsurface scattering and spatially varying volume rendering for translucent jade, wax, and participating media (`jade-volumetric`).
 - **Post-FX: AgX / ACES 2.0 / PBR Neutral + Glare/Bloom** — live re-resolve post-processing stack (`postfx.prime`, `gpu_tonemap.prime`) with adaptive G-MoN + variance-gated À-Trous denoising (`gpu_denoiser.prime`), white balance, exposure EV, and bloom/glare without resetting SPP accumulation.
-- **Interactive Look-Dev Studio (`Ljus.app`)** — progressive GPU spectral viewport, 10 built-in presets, live Nishita Sky & Sun controls, click-to-pick OpenPBR material inspector, AOV channel switcher, live `.ljus` file-watch sync, and XSI-style Render Region.
+- **Interactive Look-Dev Studio (`Ljus.app`)** — progressive GPU spectral viewport, 12 built-in presets (including `Golden Clouds` and `God Rays`), interactive `Env Nodes (3)` volumetric environment node graph drawer, live Nishita Sky & Sun controls, click-to-pick OpenPBR material inspector, AOV channel switcher, live `.ljus` file-watch sync, and XSI-style Render Region.
+- **Multi-Layered Volumetric Clouds & Crepuscular God-Rays** — pure-PrimeStruct SSA volumetric environment engine (`volumetric_clouds.prime`, `gpu_vol_env.prime`) with Jendersie & d'Eon (2023) HG+Draine Mie phase, Beer-Powder relief, wind-sheared cirrus wisps, and crepuscular shafts, authorable live via `Env Nodes (3)` (`studio_env_graph.prime`, `studio_env_ui.prime`).
 - **Physical Camera & Studio Optics** — polygonal iris bokeh (`Circle`, `6-Hex`, `8-Oct`), `2x` anamorphic oval bokeh, thin-lens depth of field, and `.exr` HDRI probes (`gpu_env_dof.prime`).
 - **Open Formats** — lossless `.ljus` v1 JSON scene format (`src/io/ljus_scene.prime`), Wavefront `.obj` loader (`src/io/obj_tri.prime`), OpenEXR read/write (`src/io/exr.prime`), and pure-PrimeStruct 24-bit RGB PNG encoder (`src/io/png_encode.prime`).
 
@@ -41,6 +44,8 @@ Pure-PrimeStruct spectral path tracer, physical optics renderer, standalone `lju
 | `jade-volumetric` | **Jade Volumetric** — random-walk subsurface scattering & heterogeneous volume |
 | `caustic-glass` | **Caustic Glass** — GPU spectral caustics through dispersive glass |
 | `golden-hour` | **Golden Hour Sky** — analytical Nishita physical sun & atmospheric sky |
+| `golden-clouds` | **Golden Clouds** — multi-layered volumetric cumulus & cirrus clouds over Nishita sky |
+| `god-rays-clouds` | **God Rays** — dramatic broken cloud deck with crepuscular light shafts |
 
 ## Quick Start
 
@@ -105,6 +110,8 @@ Flags: `--help`, `--list-presets`, `--preset <name>`, `--scene <path.ljus|path.o
 - **Hotkeys:**
   - `1` — Shaded 3D preview (`4x MSAA`)
   - `2` — Live progressive GPU spectral raytraced viewport
+  - `3` — Toggle interactive Volumetric Environment Node Graph drawer (`Env Nodes (3)`)
+  - `B` — Bypass selected node in `Env Nodes (3)` drawer
   - `Q` — Toggle Softimage XSI-style interactive Render Region (drag corners to resize)
   - `F` — Frame camera to scene bounds
   - `I` — Toggle right-hand Studio Inspector sidebar

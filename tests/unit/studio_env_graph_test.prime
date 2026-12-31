@@ -1,0 +1,100 @@
+// Unit tests for the Volumetric Environment Node Graph model, presets, rewiring, and bypass compilation.
+import /std/collections/*
+import /std/math/*
+import /std/text/*
+import<"../../src/render/nishita_sky.prime">
+import<"../../src/render/volumetric_clouds.prime">
+import<"../../src/app/studio_env_graph.prime">
+
+[private return<bool> effects(none)]
+eg_test_has_op([VolumetricEnvProgram] prog, [i32] opcode) {
+  for([i32 mut] i{0}; i + 7 < prog.opsI32.count(); i = i + 8) {
+    if(prog.opsI32[i] == opcode) { return(true) }
+  }
+  return(false)
+}
+
+[test effects(heap_alloc)]
+test_env_graph_presets_compile_valid_programs() {
+  [EnvNodeGraph] gc{env_graph_preset("golden-clouds")}
+  [NishitaSkyConfig mut] sky1{NishitaSkyConfig{}}
+  [VolumetricEnvProgram mut] vol1{VolumetricEnvProgram{}}
+  env_graph_compile(gc, sky1, vol1)
+  assert(sky1.enabled)
+  assert(vol1.enabled)
+  assert(vol1.layers.count() >= 2)
+  assert(vol1.fog.enabled)
+  assert(vol1.opsI32.count() >= 16)
+  [i32] opCnt{vol1.opsI32.count()}
+  assert(opCnt == (opCnt / 8) * 8)
+
+  [EnvNodeGraph] gr{env_graph_preset("god-rays")}
+  [NishitaSkyConfig mut] sky2{NishitaSkyConfig{}}
+  [VolumetricEnvProgram mut] vol2{VolumetricEnvProgram{}}
+  env_graph_compile(gr, sky2, vol2)
+  assert(sky2.enabled)
+  assert(vol2.enabled)
+  assert(vol2.layers.count() >= 2)
+  assert(vol2.fog.enabled)
+  assert(vol2.fog.godRayStrength > 2.0f32)
+
+  [EnvNodeGraph] cs{env_graph_preset("clear-sky")}
+  [NishitaSkyConfig mut] sky3{NishitaSkyConfig{}}
+  [VolumetricEnvProgram mut] vol3{VolumetricEnvProgram{}}
+  env_graph_compile(cs, sky3, vol3)
+  assert(sky3.enabled)
+  assert(vol3.layers.count() == 0)
+  assert(!vol3.fog.enabled)
+}
+
+[test effects(heap_alloc)]
+test_env_graph_custom_rewire_noise_map_range() {
+  [EnvNodeGraph mut] g{env_graph_preset("golden-clouds")}
+  // Find Cumulus Layer node (first cloudLayer node).
+  [i32 mut] cumId{-1}
+  for([i32 mut] i{0}; i < g.nodes.count(); ++i) {
+    if(cumId < 0 && g.nodes[i].kind == EnvNodeKind.cloudLayer) {
+      cumId = g.nodes[i].id
+    }
+  }
+  assert(cumId > 0)
+
+  // Add NoiseFbm -> MapRange -> Cumulus.Density (pin 1)
+  [i32] fbmId{env_graph_add_node(g, EnvNodeKind.noiseFbm, false)}
+  [i32] mrId{env_graph_add_node(g, EnvNodeKind.mapRange, false)}
+  [bool] c1{env_graph_connect(g, fbmId, 0, mrId, 0)}
+  [bool] c2{env_graph_connect(g, mrId, 0, cumId, 1)}
+  assert(c1)
+  assert(c2)
+
+  [NishitaSkyConfig mut] sky{NishitaSkyConfig{}}
+  [VolumetricEnvProgram mut] vol{VolumetricEnvProgram{}}
+  env_graph_compile(g, sky, vol)
+  assert(vol.enabled)
+  assert(eg_test_has_op(vol, VOL_OP_NOISE_FBM_3D()))
+  assert(eg_test_has_op(vol, VOL_OP_MAP_RANGE()))
+  assert(eg_test_has_op(vol, VOL_OP_OUTPUT()))
+}
+
+[test effects(heap_alloc)]
+test_env_graph_bypass_cloud_layer_preserves_upstream() {
+  [EnvNodeGraph mut] g{env_graph_preset("golden-clouds")}
+  [i32 mut] cumId{-1}
+  [i32 mut] cirId{-1}
+  for([i32 mut] i{0}; i < g.nodes.count(); ++i) {
+    if(g.nodes[i].kind == EnvNodeKind.cloudLayer) {
+      if(cumId < 0) { cumId = g.nodes[i].id } else { cirId = g.nodes[i].id }
+    }
+  }
+  assert(cumId > 0 && cirId > 0)
+
+  // Bypass the downstream Cirrus layer — upstream Cumulus layer MUST remain compiled!
+  [bool] bpOk{env_graph_toggle_bypass(g, cirId)}
+  assert(bpOk)
+  [NishitaSkyConfig mut] sky{NishitaSkyConfig{}}
+  [VolumetricEnvProgram mut] vol{VolumetricEnvProgram{}}
+  env_graph_compile(g, sky, vol)
+  assert(vol.enabled)
+  assert(vol.layers.count() == 1)
+  assert(vol.layers[0].baseKm < 4.0f32)
+}

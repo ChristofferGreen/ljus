@@ -14,6 +14,8 @@ import<"../render/gpu_wavefront.prime">
 import<"../render/gpu_caustics.prime">
 import<"../render/gpu_denoiser.prime">
 import<"../render/gpu_tonemap.prime">
+import<"../render/gpu_env_dof.prime">
+import<"../render/gpu_vol_env.prime">
 import<"../render/svgf_temporal.prime">
 import<"../render/postfx.prime">
 import<"../render/region_state.prime">
@@ -127,6 +129,8 @@ ljus_render_fingerprint(
   h = ljr_mix(h, if(prefs.caustics) { 1 } else { 0 })
   h = ljr_mix(h, if(sc.envMap.enabled) { 1 } else { 0 })
   h = ljr_mix(h, if(sc.sky.enabled) { 1 } else { 0 })
+  h = ljr_mix(h, if(sc.volEnv.enabled) { 1 } else { 0 })
+  h = ljr_mix(h, sc.volEnv.layers.count())
   if(sc.sky.enabled) {
     h = ljr_mix_f(h, sc.sky.sunElevationDeg)
     h = ljr_mix_f(h, sc.sky.sunAzimuthDeg)
@@ -246,6 +250,19 @@ ljus_render_step(
     }
     if(needSceneUpload) {
       buf.gpuScene = upload_gpu_scene(sc)
+      if(buf.gpuScene.hasVolEnv && !sc.envMap.enabled) {
+        [EnvMapHdri] bakedVol{bake_vol_env_gpu(sc.volEnv, sc.sky, 256, 128)}
+        if(bakedVol.enabled) {
+          buf.gpuScene.envF32 = build_gpu_env_table(bakedVol)
+          buf.gpuScene.hasEnvMap = true
+          buf.gpuScene.envWidth = bakedVol.width
+          buf.gpuScene.envHeight = bakedVol.height
+          buf.gpuScene.globalsF32[496] = 1.0f32
+          buf.gpuScene.globalsF32[497] = convert<f32>(bakedVol.width)
+          buf.gpuScene.globalsF32[498] = convert<f32>(bakedVol.height)
+          buf.gpuScene.globalsF32[499] = sc.envIntensity
+        }
+      }
       ctrl.lastSceneEpoch = sceneEpoch
       ctrl.initialized = true
     }

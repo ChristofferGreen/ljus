@@ -1,0 +1,295 @@
+// Interactive Dark-Obsidian Volumetric Environment Node Canvas drawer & scrub-slider inspector.
+import /std/collections/*
+import /std/math/*
+import /std/text/*
+import /std/ui/canvas/*
+import<"../math/mat4.prime">
+import<"../io/scene_helpers.prime">
+import<"./studio_state.prime">
+import<"./studio_env_graph.prime">
+
+// Palette constants (0xRRGGBBAAu64)
+[private return<u64> effects(none)] eu_bg() { return(0x0B0D11FFu64) }
+[private return<u64> effects(none)] eu_grid() { return(0x161A22FFu64) }
+[private return<u64> effects(none)] eu_bar() { return(0x13161CFFu64) }
+[private return<u64> effects(none)] eu_node() { return(0x171B22FFu64) }
+[private return<u64> effects(none)] eu_node_bypass() { return(0x14161B88u64) }
+[private return<u64> effects(none)] eu_border() { return(0x282F3CFFu64) }
+[private return<u64> effects(none)] eu_amber() { return(0xF5A623FFu64) }
+[private return<u64> effects(none)] eu_amber_hi() { return(0xFFB84DFFu64) }
+[private return<u64> effects(none)] eu_text() { return(0xE8ECF2FFu64) }
+[private return<u64> effects(none)] eu_text_dim() { return(0x8D97A8FFu64) }
+[private return<u64> effects(none)] eu_btn() { return(0x202530FFu64) }
+[private return<u64> effects(none)] eu_btn_active() { return(0x3A2E1AFFu64) }
+[private return<u64> effects(none)] eu_text_dark() { return(0x121418FFu64) }
+
+[private return<u64> effects(none)]
+eu_pin_color([i32] pinType) {
+  if(pinType == ENV_PIN_SKY()) { return(0x5DA9FFFFu64) }
+  if(pinType == ENV_PIN_LAYER()) { return(0xF5A623FFu64) }
+  if(pinType == ENV_PIN_FOG()) { return(0xFFCC66FFu64) }
+  return(0x6EE0A8FFu64)
+}
+
+[private return<u64> effects(none)]
+eu_header_color([EnvNodeKind] k) {
+  if(k == EnvNodeKind.nishitaSky) { return(0x1E3A5CFFu64) }
+  if(k == EnvNodeKind.cloudLayer) { return(0x4B3618FFu64) }
+  if(k == EnvNodeKind.atmosphericFog) { return(0x4A3D1AFFu64) }
+  if(k == EnvNodeKind.volumetricEnv) { return(0x382848FFu64) }
+  return(0x1D3B32FFu64)
+}
+
+[public struct]
+EnvUiHit() {
+  [public StudioRect] rect{StudioRect{}}
+  [public i32] kind{0}
+  [public i32] nodeId{-1}
+  [public i32] pinOrParam{0}
+  [public f32] delta{0.0f32}
+  [public StudioAction] action{StudioAction.none}
+}
+
+// Hit kinds: 1=actionBtn, 2=nodeBody, 3=outPin, 4=inPin, 5=sliderTrack, 6=paramStep
+[public struct]
+EnvUiState() {
+  [public vector<EnvUiHit> mut] hits{vector<EnvUiHit>()}
+  [public i32 mut] dragNodeId{-1}
+  [public f64 mut] dragOffX{0.0}
+  [public f64 mut] dragOffY{0.0}
+  [public i32 mut] wireFromNode{-1}
+  [public i32 mut] wireFromPin{-1}
+  [public f64 mut] wireCurX{0.0}
+  [public f64 mut] wireCurY{0.0}
+  [public i32 mut] scrubNodeId{-1}
+  [public i32 mut] scrubParamIdx{-1}
+  [public f64 mut] scrubX0{0.0}
+  [public f64 mut] scrubW{1.0}
+}
+
+[private return<String> effects(heap_alloc)]
+eu_fmt2([f32] v) {
+  [f32 mut] av{v}
+  [String mut] s{stringFrom("")}
+  if(av < 0.0f32) { s.append("-"); av = -av }
+  [i32] sc{convert<i32>(av * 100.0f32 + 0.5f32)}
+  [i32] wh{sc / 100}
+  [i32] fr{sc - wh * 100}
+  s.appendI64(convert<i64>(wh))
+  s.append(".")
+  if(fr < 10) { s.append("0") }
+  s.appendI64(convert<i64>(fr))
+  return(s)
+}
+
+[private return<void> effects(heap_alloc)]
+eu_btn(
+  [Canvas mut] canvas, [vector<EnvUiHit> mut] hits,
+  [f64] x, [f64] y, [f64] w, [f64] h,
+  [String] label, [StudioAction] act, [bool] active
+) {
+  [u64] fill{if(active) { eu_btn_active() } else { eu_btn() }}
+  [u64] stroke{if(active) { eu_amber() } else { eu_border() }}
+  [u64] fg{if(active) { eu_amber_hi() } else { eu_text() }}
+  canvas.fillRect(x, y, w, h, 4.0, fill)
+  canvas.strokeRect(x, y, w, h, 4.0, 1.0, stroke)
+  canvas.text(x + w * 0.5, y + h * 0.5 + 3.0, 9.0, if(active) { 700 } else { 500 }, fg, TextAlign.center, label)
+  hits.push(EnvUiHit{[rect] StudioRect{[x] x, [y] y, [w] w, [h] h}, [kind] 1, [action] act})
+}
+
+[private return<void> effects(none)]
+eu_draw_wire([Canvas mut] canvas, [f64] x0, [f64] y0, [f64] x1, [f64] y1, [u64] col) {
+  [f64] mx{(x0 + x1) * 0.5f64}
+  [f64] dx{/std/math/max(24.0f64, /std/math/abs(x1 - x0) * 0.45f64)}
+  // Draw smooth 8-segment cubic approximation using canvas.line
+  [i32] segs{8}
+  [f64 mut] px{x0}; [f64 mut] py{y0}
+  [f64] cx0{x0 + dx}; [f64] cy0{y0}
+  [f64] cx1{x1 - dx}; [f64] cy1{y1}
+  for([i32 mut] i{1}; i <= segs; ++i) {
+    [f64] t{convert<f64>(i) / convert<f64>(segs)}
+    [f64] u{1.0f64 - t}
+    [f64] nx{u * u * u * x0 + 3.0f64 * u * u * t * cx0 + 3.0f64 * u * t * t * cx1 + t * t * t * x1}
+    [f64] ny{u * u * u * y0 + 3.0f64 * u * u * t * cy0 + 3.0f64 * u * t * t * cy1 + t * t * t * y1}
+    canvas.line(px, py, nx, ny, 2.0f64, col)
+    px = nx; py = ny
+  }
+  [f64] unused{mx}; if(unused < -1.0e9f64) { canvas.line(0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, col) }
+}
+
+[public return<void> effects(heap_alloc)]
+studio_draw_env_inspector_card(
+  [Canvas mut] canvas, [EnvUiState mut] ui, [EnvNodeGraph] g,
+  [f64] cx, [f64] cy, [f64] cw, [f64] ch
+) {
+  canvas.fillRect(cx, cy, cw, ch, 7.0f64, 0x171B22FFu64)
+  canvas.strokeRect(cx, cy, cw, ch, 7.0f64, 1.0f64, eu_border())
+  [i32] sIdx{env_graph_find_index(g, g.selectedNodeId)}
+  if(sIdx < 0) {
+    canvas.text(cx + 12.0f64, cy + 17.5f64, 9.5f64, 700, eu_amber(), TextAlign.left, "ENV NODE INSPECTOR")
+    canvas.text(cx + 12.0f64, cy + 40.0f64, 9.5f64, 500, eu_text_dim(), TextAlign.left, "Click any node in Env Nodes drawer")
+    return()
+  }
+  [EnvNode] n{g.nodes[sIdx]}
+  [String mut] title{stringFrom("NODE: ")}
+  title.appendString(n.title)
+  canvas.text(cx + 12.0f64, cy + 16.5f64, 9.5f64, 700, eu_amber(), TextAlign.left, title)
+
+  [String] bpLbl{if(n.bypassed) { stringFrom("Bypassed") } else { stringFrom("Bypass (B)") }}
+  eu_btn(canvas, ui.hits, cx + cw - 74.0f64, cy + 4.0f64, 64.0f64, 16.0f64, bpLbl, StudioAction.envBypassSelected, n.bypassed)
+
+  [f64] px0{cx + 10.0f64}
+  [f64] rw{cw - 20.0f64}
+  [i32] pc{env_node_param_count(n.kind)}
+  [f64 mut] ry{cy + 24.0f64}
+  [f64] rowStep{22.0f64}
+  for([i32 mut] i{0}; i < pc; ++i) {
+    if(ry + 18.0f64 <= cy + ch - 4.0f64) {
+      [f32] val{env_node_get_param(n, i)}
+      [Vec2] rng{env_node_param_range(n.kind, i)}
+      [f32] t{/std/math/clamp((val - rng.x) / /std/math/max(1.0e-5f32, rng.y - rng.x), 0.0f32, 1.0f32)}
+      [f32] step{(rng.y - rng.x) * 0.05f32}
+
+      // Label + numeric value + -/+ steppers
+      canvas.text(px0, ry + 8.5f64, 8.5f64, 500, eu_text_dim(), TextAlign.left, env_node_param_label(n.kind, i))
+      [f64] bx{px0 + rw - 38.0f64}
+      canvas.text(bx - 4.0f64, ry + 8.5f64, 8.5f64, 600, eu_text(), TextAlign.right, eu_fmt2(val))
+      // Decrement
+      canvas.fillRect(bx, ry, 18.0f64, 14.0f64, 3.0f64, eu_btn())
+      canvas.strokeRect(bx, ry, 18.0f64, 14.0f64, 3.0f64, 1.0f64, eu_border())
+      canvas.text(bx + 9.0f64, ry + 10.0f64, 9.0f64, 600, eu_text(), TextAlign.center, "-")
+      ui.hits.push(EnvUiHit{[rect] StudioRect{[x] bx, [y] ry, [w] 18.0f64, [h] 14.0f64}, [kind] 6, [nodeId] n.id, [pinOrParam] i, [delta] -step})
+      // Increment
+      canvas.fillRect(bx + 20.0f64, ry, 18.0f64, 14.0f64, 3.0f64, eu_btn())
+      canvas.strokeRect(bx + 20.0f64, ry, 18.0f64, 14.0f64, 3.0f64, 1.0f64, eu_border())
+      canvas.text(bx + 29.0f64, ry + 10.0f64, 9.0f64, 600, eu_text(), TextAlign.center, "+")
+      ui.hits.push(EnvUiHit{[rect] StudioRect{[x] bx + 20.0f64, [y] ry, [w] 18.0f64, [h] 14.0f64}, [kind] 6, [nodeId] n.id, [pinOrParam] i, [delta] step})
+
+      // Draggable horizontal scrub slider track
+      [f64] slY{ry + 14.5f64}
+      [f64] slW{rw - 42.0f64}
+      canvas.fillRect(px0, slY, slW, 5.0f64, 2.5f64, 0x0E1014FFu64)
+      canvas.fillRect(px0, slY, /std/math/max(4.0f64, slW * convert<f64>(t)), 5.0f64, 2.5f64, eu_amber())
+      canvas.strokeRect(px0, slY, slW, 5.0f64, 2.5f64, 0.8f64, eu_border())
+      ui.hits.push(EnvUiHit{[rect] StudioRect{[x] px0, [y] slY - 4.0f64, [w] slW, [h] 12.0f64}, [kind] 5, [nodeId] n.id, [pinOrParam] i})
+      ry = ry + rowStep
+    }
+  }
+}
+
+[public return<void> effects(heap_alloc)]
+studio_draw_env_drawer(
+  [Canvas mut] canvas, [EnvUiState mut] ui, [EnvNodeGraph] g,
+  [f64] dx, [f64] dy, [f64] dw, [f64] dh
+) {
+  [f64] barH{30.0f64}
+  canvas.fillRect(dx, dy, dw, dh, 0.0f64, eu_bg())
+  canvas.strokeRect(dx, dy, dw, dh, 0.0f64, 1.0f64, eu_border())
+
+  // Subtle node canvas grid
+  [f64] gy0{dy + barH}
+  for([f64 mut] gx{dx + 24.0f64}; gx < dx + dw; gx = gx + 32.0f64) {
+    canvas.line(gx, gy0, gx, dy + dh, 0.8f64, eu_grid())
+  }
+  for([f64 mut] gy{gy0 + 24.0f64}; gy < dy + dh; gy = gy + 32.0f64) {
+    canvas.line(dx, gy, dx + dw, gy, 0.8f64, eu_grid())
+  }
+
+  // Drawer Toolbar
+  canvas.fillRect(dx, dy, dw, barH, 0.0f64, eu_bar())
+  canvas.strokeRect(dx, dy, dw, barH, 0.0f64, 1.0f64, eu_border())
+  canvas.text(dx + 10.0f64, dy + 18.5f64, 9.5f64, 800, eu_amber(), TextAlign.left, "ENV NODES")
+
+  [f64 mut] bx{dx + 84.0f64}
+  eu_btn(canvas, ui.hits, bx, dy + 5.0f64, 74.0f64, 20.0f64, "Golden Clouds", StudioAction.envPresetGoldenClouds, ljus_str_eq(g.activePreset.view(), "golden-clouds")); bx = bx + 78.0f64
+  eu_btn(canvas, ui.hits, bx, dy + 5.0f64, 56.0f64, 20.0f64, "God Rays", StudioAction.envPresetGodRays, ljus_str_eq(g.activePreset.view(), "god-rays")); bx = bx + 60.0f64
+  eu_btn(canvas, ui.hits, bx, dy + 5.0f64, 70.0f64, 20.0f64, "Fair Cumulus", StudioAction.envPresetFairCumulus, ljus_str_eq(g.activePreset.view(), "fair-cumulus")); bx = bx + 74.0f64
+  eu_btn(canvas, ui.hits, bx, dy + 5.0f64, 62.0f64, 20.0f64, "Storm Anvil", StudioAction.envPresetStormAnvil, ljus_str_eq(g.activePreset.view(), "storm-anvil")); bx = bx + 66.0f64
+  eu_btn(canvas, ui.hits, bx, dy + 5.0f64, 52.0f64, 20.0f64, "Clear Sky", StudioAction.envPresetClearSky, ljus_str_eq(g.activePreset.view(), "clear-sky")); bx = bx + 62.0f64
+
+  // Quick-add buttons on right half of toolbar
+  if(bx + 360.0f64 < dx + dw) {
+    eu_btn(canvas, ui.hits, bx, dy + 5.0f64, 58.0f64, 20.0f64, "+ Cumulus", StudioAction.envAddCumulus, false); bx = bx + 62.0f64
+    eu_btn(canvas, ui.hits, bx, dy + 5.0f64, 48.0f64, 20.0f64, "+ Cirrus", StudioAction.envAddCirrus, false); bx = bx + 52.0f64
+    eu_btn(canvas, ui.hits, bx, dy + 5.0f64, 60.0f64, 20.0f64, "+ NoiseFbm", StudioAction.envAddNoiseFbm, false); bx = bx + 64.0f64
+    eu_btn(canvas, ui.hits, bx, dy + 5.0f64, 50.0f64, 20.0f64, "+ Worley", StudioAction.envAddWorley, false); bx = bx + 54.0f64
+    eu_btn(canvas, ui.hits, bx, dy + 5.0f64, 62.0f64, 20.0f64, "+ MapRange", StudioAction.envAddMapRange, false); bx = bx + 66.0f64
+    eu_btn(canvas, ui.hits, bx, dy + 5.0f64, 56.0f64, 20.0f64, "+ GodRays", StudioAction.envAddGodRays, false)
+  }
+
+  // Wires (drawn under nodes)
+  [f64] oxBase{dx}
+  [f64] oyBase{dy + barH}
+  for([i32 mut] wi{0}; wi < g.wires.count(); ++wi) {
+    [EnvWire] w{g.wires[wi]}
+    [i32] fi{env_graph_find_index(g, w.fromNode)}
+    [i32] ti{env_graph_find_index(g, w.toNode)}
+    if(fi >= 0 && ti >= 0) {
+      [Vec2] p0{env_node_out_pin_pos(g.nodes[fi], w.fromPin)}
+      [Vec2] p1{env_node_in_pin_pos(g.nodes[ti], w.toPin)}
+      [u64] wc{eu_pin_color(env_node_out_pin_type(g.nodes[fi].kind))}
+      eu_draw_wire(canvas, oxBase + convert<f64>(p0.x), oyBase + convert<f64>(p0.y), oxBase + convert<f64>(p1.x), oyBase + convert<f64>(p1.y), wc)
+    }
+  }
+  if(ui.wireFromNode >= 0) {
+    [i32] fi{env_graph_find_index(g, ui.wireFromNode)}
+    if(fi >= 0) {
+      [Vec2] p0{env_node_out_pin_pos(g.nodes[fi], ui.wireFromPin)}
+      eu_draw_wire(canvas, oxBase + convert<f64>(p0.x), oyBase + convert<f64>(p0.y), ui.wireCurX, ui.wireCurY, eu_amber_hi())
+    }
+  }
+
+  // Node cards
+  for([i32 mut] ni{0}; ni < g.nodes.count(); ++ni) {
+    [EnvNode] n{g.nodes[ni]}
+    [f64] nx{oxBase + convert<f64>(n.x)}
+    [f64] ny{oyBase + convert<f64>(n.y)}
+    [f64] nw{convert<f64>(env_node_width(n.kind))}
+    [f64] nh{convert<f64>(env_node_height(n.kind))}
+    [bool] sel{n.id == g.selectedNodeId}
+
+    canvas.fillRect(nx, ny, nw, nh, 6.0f64, if(n.bypassed) { eu_node_bypass() } else { eu_node() })
+    canvas.fillRect(nx, ny, nw, 18.0f64, 5.0f64, eu_header_color(n.kind))
+    canvas.strokeRect(nx, ny, nw, nh, 6.0f64, if(sel) { 2.0f64 } else { 1.0f64 }, if(sel) { eu_amber() } else { eu_border() })
+    [String mut] hdr{n.title}
+    if(n.bypassed) { hdr.append(" [OFF]") }
+    canvas.text(nx + 7.0f64, ny + 12.5f64, 9.0f64, 700, if(n.bypassed) { eu_text_dim() } else { eu_text() }, TextAlign.left, hdr)
+
+    ui.hits.push(EnvUiHit{[rect] StudioRect{[x] nx, [y] ny, [w] nw, [h] nh}, [kind] 2, [nodeId] n.id})
+
+    // Input pins
+    [i32] ic{env_node_in_count(n.kind)}
+    for([i32 mut] ip{0}; ip < ic; ++ip) {
+      [Vec2] pp{env_node_in_pin_pos(n, ip)}
+      [f64] px{oxBase + convert<f64>(pp.x)}
+      [f64] py{oyBase + convert<f64>(pp.y)}
+      [u64] pc{eu_pin_color(env_node_in_pin_type(n.kind, ip))}
+      canvas.fillRect(px - 4.5f64, py - 4.5f64, 9.0f64, 9.0f64, 4.5f64, pc)
+      canvas.strokeRect(px - 4.5f64, py - 4.5f64, 9.0f64, 9.0f64, 4.5f64, 1.0f64, 0x0E1014FFu64)
+      canvas.text(px + 8.0f64, py + 3.0f64, 8.0f64, 500, eu_text_dim(), TextAlign.left, env_node_in_label(n.kind, ip))
+      ui.hits.push(EnvUiHit{[rect] StudioRect{[x] px - 9.0f64, [y] py - 8.0f64, [w] 18.0f64, [h] 16.0f64}, [kind] 4, [nodeId] n.id, [pinOrParam] ip})
+    }
+
+    // Output pins
+    [i32] oc{env_node_out_count(n.kind)}
+    for([i32 mut] op{0}; op < oc; ++op) {
+      [Vec2] pp{env_node_out_pin_pos(n, op)}
+      [f64] px{oxBase + convert<f64>(pp.x)}
+      [f64] py{oyBase + convert<f64>(pp.y)}
+      [u64] pc{eu_pin_color(env_node_out_pin_type(n.kind))}
+      canvas.fillRect(px - 4.5f64, py - 4.5f64, 9.0f64, 9.0f64, 4.5f64, pc)
+      canvas.strokeRect(px - 4.5f64, py - 4.5f64, 9.0f64, 9.0f64, 4.5f64, 1.0f64, 0x0E1014FFu64)
+      canvas.text(px - 8.0f64, py + 3.0f64, 8.0f64, 500, eu_text_dim(), TextAlign.right, env_node_out_label(n.kind, op))
+      ui.hits.push(EnvUiHit{[rect] StudioRect{[x] px - 9.0f64, [y] py - 8.0f64, [w] 18.0f64, [h] 16.0f64}, [kind] 3, [nodeId] n.id, [pinOrParam] op})
+    }
+  }
+}
+
+[public return<EnvUiHit> effects(none)]
+env_ui_hit_at([EnvUiState] ui, [f64] x, [f64] y) {
+  for([i32 mut] i{ui.hits.count() - 1}; i >= 0; --i) {
+    [EnvUiHit] h{ui.hits[i]}
+    if(studio_rect_contains(h.rect, x, y)) { return(h) }
+  }
+  return(EnvUiHit{})
+}

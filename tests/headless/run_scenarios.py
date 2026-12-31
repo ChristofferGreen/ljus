@@ -218,10 +218,65 @@ def scenario_live_reload_ljus():
         assert_embedded_viewport_png(snap / "reload_check.svg")
 
 
+def scenario_env_nodes_drawer():
+    with tempfile.TemporaryDirectory() as tmp:
+        snap = Path(tmp) / "snaps"
+        data = Path(tmp) / "data"
+        snap.mkdir()
+        data.mkdir()
+        # 10 = modeShaded, 130 = toggleEnvNodes, 131 = presetGoldenClouds
+        run_script(
+            snap,
+            data,
+            "command:10;command:130;command:131;snap:env_nodes_ui",
+        )
+        svg_path = snap / "env_nodes_ui.svg"
+        assert_labels(
+            svg_path,
+            [
+                "Env Nodes (3)",
+                "ENV NODES",
+                "Golden Clouds",
+                "God Rays",
+                "Fair Cumulus",
+                "Storm Anvil",
+                "Clear Sky",
+                "+ Cumulus",
+                "+ NoiseFbm",
+                "Nishita Sky",
+                "Weather Map",
+                "CloudNoise3D",
+                "VolumetricEnv",
+                "Bypass (B)",
+            ],
+        )
+        assert_embedded_viewport_png(svg_path)
+        # Render SVG screenshot to PNG if rsvg-convert / qlmanage is available
+        out_png = Path("/Users/chrgre01/.gemini/antigravity/brain/7a051f53-1d2d-4d11-9d4a-c48e9c74b2d8/ljus_env_nodes_ui.png")
+        try:
+            subprocess.run(
+                ["rsvg-convert", "-w", "1280", "-h", "800", str(svg_path), "-o", str(out_png)],
+                check=True,
+                capture_output=True,
+            )
+        except Exception:
+            out_svg = out_png.with_suffix(".svg")
+            out_svg.write_bytes(svg_path.read_bytes())
+            subprocess.run(
+                ["qlmanage", "-t", "-s", "1280", "-o", str(out_png.parent), str(out_svg)],
+                check=False,
+                capture_output=True,
+            )
+            ql_png = out_png.parent / f"{out_svg.name}.png"
+            if ql_png.exists():
+                ql_png.rename(out_png)
+
+
 def main():
     build_headless()
     scenario_boot_and_controls()
     scenario_aov_and_material_inspector()
+    scenario_env_nodes_drawer()
     scenario_open_exported_ljus()
     scenario_live_reload_ljus()
     print("All Ljus headless scenarios passed.")

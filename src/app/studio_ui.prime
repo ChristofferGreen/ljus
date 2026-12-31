@@ -8,6 +8,8 @@ import<"../render/integrator_wavefront.prime">
 import<"../render/postfx.prime">
 import<"../render/region_state.prime">
 import<"./studio_state.prime">
+import<"./studio_env_graph.prime">
+import<"./studio_env_ui.prime">
 
 // Palette constants (0xRRGGBBAAu64)
 [private return<u64> effects(none)] c_bg() { return(0x0E1014FFu64) }
@@ -141,6 +143,9 @@ studio_draw_ui(
   [String] presetKey,
   [bool] raytracedMode,
   [bool] showInspector,
+  [bool] showEnvNodes,
+  [EnvNodeGraph] envGraph,
+  [EnvUiState mut] envUi,
   [StudioPrefs] prefs,
   [RenderRegionState] reg,
   [i32] previewW, [i32] previewH,
@@ -149,6 +154,7 @@ studio_draw_ui(
   [String] statusMsg
 ) {
   hits = vector<StudioHitRect>()
+  envUi.hits = vector<EnvUiHit>()
 
   // Top Header Bar (44 px)
   canvas.fillRect(0.0, 0.0, m.winW, m.headerH, 0.0, c_bar())
@@ -159,19 +165,20 @@ studio_draw_ui(
   canvas.text(38.0, 26.0, 12.5, 800, c_text_dark(), TextAlign.center, "LJUS")
 
   // Active scene title
-  canvas.text(76.0, 26.0, 12.0, 600, c_text(), TextAlign.left, sceneTitle)
+  canvas.text(74.0, 26.0, 11.5, 600, c_text(), TextAlign.left, sceneTitle)
 
   // Quick action buttons
-  [f64 mut] bx{230.0}
-  ui_button(canvas, hits, bx, 10.0, 56.0, 24.0, "Open…", StudioAction.openScene, false, false); bx = bx + 61.0
-  ui_button(canvas, hits, bx, 10.0, 74.0, 24.0, "Save .ljus…", StudioAction.saveScene, false, false); bx = bx + 79.0
-  ui_button(canvas, hits, bx, 10.0, 76.0, 24.0, "Load HDRI…", StudioAction.loadHdri, false, false); bx = bx + 86.0
+  [f64 mut] bx{218.0}
+  ui_button(canvas, hits, bx, 10.0, 50.0, 24.0, "Open…", StudioAction.openScene, false, false); bx = bx + 54.0
+  ui_button(canvas, hits, bx, 10.0, 68.0, 24.0, "Save .ljus…", StudioAction.saveScene, false, false); bx = bx + 72.0
+  ui_button(canvas, hits, bx, 10.0, 68.0, 24.0, "Load HDRI…", StudioAction.loadHdri, false, false); bx = bx + 74.0
 
   // Mode pills
-  ui_button(canvas, hits, bx, 10.0, 72.0, 24.0, "Shaded (1)", StudioAction.modeShaded, !raytracedMode, false); bx = bx + 76.0
-  ui_button(canvas, hits, bx, 10.0, 88.0, 24.0, "Raytraced (2)", StudioAction.modeRaytraced, raytracedMode, false); bx = bx + 92.0
-  ui_button(canvas, hits, bx, 10.0, 68.0, 24.0, "Region (Q)", StudioAction.toggleRegion, reg.active, false); bx = bx + 76.0
-  ui_button(canvas, hits, bx, 10.0, 118.0, 24.0, "Render PNG/EXR…", StudioAction.renderToFile, false, true)
+  ui_button(canvas, hits, bx, 10.0, 66.0, 24.0, "Shaded (1)", StudioAction.modeShaded, !raytracedMode, false); bx = bx + 70.0
+  ui_button(canvas, hits, bx, 10.0, 80.0, 24.0, "Raytraced (2)", StudioAction.modeRaytraced, raytracedMode, false); bx = bx + 84.0
+  ui_button(canvas, hits, bx, 10.0, 82.0, 24.0, "Env Nodes (3)", StudioAction.toggleEnvNodes, showEnvNodes, false); bx = bx + 86.0
+  ui_button(canvas, hits, bx, 10.0, 64.0, 24.0, "Region (Q)", StudioAction.toggleRegion, reg.active, false); bx = bx + 70.0
+  ui_button(canvas, hits, bx, 10.0, 106.0, 24.0, "Render PNG/EXR…", StudioAction.renderToFile, false, true)
 
   // Live progressive status pill on right of header
   [String mut] pill{stringFrom("Ljus GPU · ")}
@@ -301,10 +308,10 @@ studio_draw_ui(
       cy = cy + mCardH + 5.0
     }
 
-    // 1. STUDIO PRESETS card (2-column compact grid for all 10 presets)
-    [f64] pCardH{if(hasMat) { 98.0 } else { 114.0 }}
-    [f64] pStep{if(hasMat) { 15.5 } else { 17.5 }}
-    [f64] pBtnH{if(hasMat) { 14.0 } else { 15.5 }}
+    // 1. STUDIO PRESETS card (2-column compact grid for all 12 presets)
+    [f64] pCardH{if(hasMat) { 108.0 } else { 122.0 }}
+    [f64] pStep{if(hasMat) { 14.5 } else { 16.5 }}
+    [f64] pBtnH{if(hasMat) { 13.0 } else { 14.5 }}
     ui_card(canvas, cx, cy, cw, pCardH, "STUDIO PRESETS")
     [f64 mut] py{cy + 19.0}
     ui_button(canvas, hits, px0, py, halfW, pBtnH, "Spectral Atelier", StudioAction.presetAtelier, ljus_str_eq(presetKey.view(), "atelier"), false)
@@ -321,6 +328,9 @@ studio_draw_ui(
     py = py + pStep
     ui_button(canvas, hits, px0, py, halfW, pBtnH, "Caustic Glass", StudioAction.presetCausticGlass, ljus_str_eq(presetKey.view(), "caustic-glass"), false)
     ui_button(canvas, hits, px1, py, halfW, pBtnH, "Golden Hour", StudioAction.presetGoldenHour, ljus_str_eq(presetKey.view(), "golden-hour"), false)
+    py = py + pStep
+    ui_button(canvas, hits, px0, py, halfW, pBtnH, "Golden Clouds", StudioAction.presetGoldenClouds, ljus_str_eq(presetKey.view(), "golden-clouds"), false)
+    ui_button(canvas, hits, px1, py, halfW, pBtnH, "God Rays", StudioAction.presetGodRays, ljus_str_eq(presetKey.view(), "god-rays-clouds"), false)
     cy = cy + pCardH + 5.0
 
     // 2. OPTICAL CAMERA & SKY card (with live Nishita Sky & Sun controls)
@@ -389,8 +399,13 @@ studio_draw_ui(
     ui_stepper_row_h(canvas, hits, px0, ry, rw, cRowH, "Denoise Str", fmt_f32_2(prefs.denoiseStrength), StudioAction.denoiseStrDec, StudioAction.denoiseStrInc)
     cy = cy + fxCardH + 5.0
 
-    // 3. INTEGRATOR & QUALITY card (compact footer actions if mat inspector is open)
-    if(!hasMat) {
+    // 3. ENV NODE INSPECTOR (when Env Nodes drawer open) or INTEGRATOR & QUALITY card
+    if(showEnvNodes && !hasMat) {
+      [f64] enH{142.0}
+      studio_draw_env_inspector_card(canvas, envUi, envGraph, cx, cy, cw, enH)
+      cy = cy + enH + 5.0
+    } else {
+      if(!hasMat) {
     [f64] qCardH{142.0}
     [f64] qStep{19.5}
     ui_card(canvas, cx, cy, cw, qCardH, "INTEGRATOR & QUALITY")
@@ -427,10 +442,11 @@ studio_draw_ui(
     ui_button(canvas, hits, px0, ry, halfW, 19.0, "Restart", StudioAction.restartRender, false, false)
     ui_button(canvas, hits, px1, ry, halfW, 19.0, "Render HQ…", StudioAction.renderToFile, false, true)
     cy = cy + qCardH + 5.0
-    } else {
-      ui_button(canvas, hits, px0, cy, halfW, 22.0, "Restart", StudioAction.restartRender, false, false)
-      ui_button(canvas, hits, px1, cy, halfW, 22.0, "Render HQ…", StudioAction.renderToFile, false, true)
-      cy = cy + 28.0
+      } else {
+        ui_button(canvas, hits, px0, cy, halfW, 22.0, "Restart", StudioAction.restartRender, false, false)
+        ui_button(canvas, hits, px1, cy, halfW, 22.0, "Render HQ…", StudioAction.renderToFile, false, true)
+        cy = cy + 28.0
+      }
     }
 
     // 4. SCENE TELEMETRY card (with Live Sync toggle)
@@ -450,6 +466,11 @@ studio_draw_ui(
       [String] syncLbl{if(liveSyncEnabled) { stringFrom("Live Sync: ON") } else { stringFrom("Live Sync: OFF") }}
       ui_button(canvas, hits, px0, cy + tCardH - 25.0, rw, 19.0, syncLbl, StudioAction.toggleLiveSync, liveSyncEnabled, false)
     }
+  }
+
+  // Interactive Volumetric Environment Node Canvas Drawer (docked at bottom of viewport)
+  if(showEnvNodes && m.drawerH > 40.0) {
+    studio_draw_env_drawer(canvas, envUi, envGraph, m.drawerX, m.drawerY, m.drawerW, m.drawerH)
   }
 
   // Bottom Status Footer (26 px)

@@ -1,0 +1,749 @@
+// Pure-domain Volumetric Environment Node Graph model, preset builders, and SSA compiler.
+// Zero /std/ui/*, /std/os/*, or FFI imports so primec --test runs directly on the VM.
+import /std/collections/*
+import /std/math/*
+import /std/text/*
+import /std/text/view/*
+import<"../math/mat4.prime">
+import<"../render/nishita_sky.prime">
+import<"../render/volumetric_clouds.prime">
+
+[public enum]
+EnvNodeKind() {
+  nishitaSky,
+  weatherMap,
+  cloudNoise3D,
+  cloudLayer,
+  noiseFbm,
+  worley,
+  mapRange,
+  atmosphericFog,
+  volumetricEnv
+}
+
+// Pin semantic colors (shared with studio_env_ui.prime).
+[public return<i32> effects(none)] ENV_PIN_SKY() { return(0) }
+[public return<i32> effects(none)] ENV_PIN_LAYER() { return(1) }
+[public return<i32> effects(none)] ENV_PIN_FIELD() { return(2) }
+[public return<i32> effects(none)] ENV_PIN_FOG() { return(3) }
+
+[public struct]
+EnvNode() {
+  [public i32] id{0}
+  [public EnvNodeKind] kind{EnvNodeKind.cloudLayer}
+  [public String] title{stringFrom("Node")}
+  [public f32] x{0.0f32}
+  [public f32] y{0.0f32}
+  [public bool] bypassed{false}
+  [public f32] p0{0.0f32}
+  [public f32] p1{0.0f32}
+  [public f32] p2{0.0f32}
+  [public f32] p3{0.0f32}
+  [public f32] p4{0.0f32}
+  [public f32] p5{0.0f32}
+  [public f32] p6{0.0f32}
+  [public f32] p7{0.0f32}
+}
+
+[public struct]
+EnvWire() {
+  [public i32] fromNode{0}
+  [public i32] fromPin{0}
+  [public i32] toNode{0}
+  [public i32] toPin{0}
+}
+
+[public struct]
+EnvNodeGraph() {
+  [public vector<EnvNode>] nodes{vector<EnvNode>()}
+  [public vector<EnvWire>] wires{vector<EnvWire>()}
+  [public i32] selectedNodeId{-1}
+  [public i32] nextId{1}
+  [public String] activePreset{stringFrom("golden-clouds")}
+}
+
+[private return<bool> effects(none)]
+eg_eq([StringView] a, [StringView] b) {
+  if(a.count() != b.count()) { return(false) }
+  for([i32 mut] i{0}; i < a.count(); ++i) {
+    if(a.byteAt(i) != b.byteAt(i)) { return(false) }
+  }
+  return(true)
+}
+
+[public return<String> effects(heap_alloc)]
+env_node_kind_label([EnvNodeKind] k) {
+  if(k == EnvNodeKind.nishitaSky) { return(stringFrom("NishitaSky")) }
+  if(k == EnvNodeKind.weatherMap) { return(stringFrom("WeatherMap")) }
+  if(k == EnvNodeKind.cloudNoise3D) { return(stringFrom("CloudNoise3D")) }
+  if(k == EnvNodeKind.cloudLayer) { return(stringFrom("CloudLayer")) }
+  if(k == EnvNodeKind.noiseFbm) { return(stringFrom("NoiseFbm")) }
+  if(k == EnvNodeKind.worley) { return(stringFrom("Worley")) }
+  if(k == EnvNodeKind.mapRange) { return(stringFrom("MapRange")) }
+  if(k == EnvNodeKind.atmosphericFog) { return(stringFrom("AtmosphericFog")) }
+  return(stringFrom("VolumetricEnv"))
+}
+
+[public return<i32> effects(none)]
+env_node_in_count([EnvNodeKind] k) {
+  if(k == EnvNodeKind.weatherMap) { return(1) }
+  if(k == EnvNodeKind.cloudNoise3D) { return(1) }
+  if(k == EnvNodeKind.cloudLayer) { return(2) }
+  if(k == EnvNodeKind.mapRange) { return(1) }
+  if(k == EnvNodeKind.volumetricEnv) { return(3) }
+  return(0)
+}
+
+[public return<i32> effects(none)]
+env_node_out_count([EnvNodeKind] k) {
+  if(k == EnvNodeKind.volumetricEnv) { return(0) }
+  return(1)
+}
+
+[public return<String> effects(heap_alloc)]
+env_node_in_label([EnvNodeKind] k, [i32] pin) {
+  if(k == EnvNodeKind.weatherMap) { return(stringFrom("Coverage")) }
+  if(k == EnvNodeKind.cloudNoise3D) { return(stringFrom("Weather")) }
+  if(k == EnvNodeKind.cloudLayer) {
+    if(pin == 0) { return(stringFrom("Prev Layer")) }
+    return(stringFrom("Density"))
+  }
+  if(k == EnvNodeKind.mapRange) { return(stringFrom("Value")) }
+  if(k == EnvNodeKind.volumetricEnv) {
+    if(pin == 0) { return(stringFrom("Sky")) }
+    if(pin == 1) { return(stringFrom("Clouds")) }
+    return(stringFrom("Haze"))
+  }
+  return(stringFrom("In"))
+}
+
+[public return<String> effects(heap_alloc)]
+env_node_out_label([EnvNodeKind] k, [i32] pin) {
+  if(k == EnvNodeKind.nishitaSky) { return(stringFrom("Sky")) }
+  if(k == EnvNodeKind.weatherMap) { return(stringFrom("Weather")) }
+  if(k == EnvNodeKind.cloudNoise3D) { return(stringFrom("Density")) }
+  if(k == EnvNodeKind.cloudLayer) { return(stringFrom("Layer")) }
+  if(k == EnvNodeKind.atmosphericFog) { return(stringFrom("Haze")) }
+  return(stringFrom("Value"))
+}
+
+[public return<i32> effects(none)]
+env_node_in_pin_type([EnvNodeKind] k, [i32] pin) {
+  if(k == EnvNodeKind.cloudLayer && pin == 0) { return(ENV_PIN_LAYER()) }
+  if(k == EnvNodeKind.volumetricEnv) {
+    if(pin == 0) { return(ENV_PIN_SKY()) }
+    if(pin == 1) { return(ENV_PIN_LAYER()) }
+    return(ENV_PIN_FOG())
+  }
+  return(ENV_PIN_FIELD())
+}
+
+[public return<i32> effects(none)]
+env_node_out_pin_type([EnvNodeKind] k) {
+  if(k == EnvNodeKind.nishitaSky) { return(ENV_PIN_SKY()) }
+  if(k == EnvNodeKind.cloudLayer) { return(ENV_PIN_LAYER()) }
+  if(k == EnvNodeKind.atmosphericFog) { return(ENV_PIN_FOG()) }
+  return(ENV_PIN_FIELD())
+}
+
+[public return<bool> effects(none)]
+env_pins_compatible([EnvNodeKind] fromK, [EnvNodeKind] toK, [i32] toPin) {
+  [i32] ot{env_node_out_pin_type(fromK)}
+  [i32] it{env_node_in_pin_type(toK, toPin)}
+  return(ot == it)
+}
+
+[public return<f32> effects(none)]
+env_node_width([EnvNodeKind] k) {
+  if(k == EnvNodeKind.volumetricEnv) { return(146.0f32) }
+  if(k == EnvNodeKind.atmosphericFog) { return(138.0f32) }
+  return(128.0f32)
+}
+
+[public return<f32> effects(none)]
+env_node_height([EnvNodeKind] k) {
+  [i32] rows{/std/math/max(env_node_in_count(k), env_node_out_count(k))}
+  return(30.0f32 + convert<f32>(/std/math/max(1, rows)) * 18.0f32)
+}
+
+[public return<Vec2> effects(none)]
+env_node_in_pin_pos([EnvNode] n, [i32] pin) {
+  return(Vec2{n.x, n.y + 30.0f32 + convert<f32>(pin) * 18.0f32})
+}
+
+[public return<Vec2> effects(none)]
+env_node_out_pin_pos([EnvNode] n, [i32] pin) {
+  return(Vec2{n.x + env_node_width(n.kind), n.y + 30.0f32 + convert<f32>(pin) * 18.0f32})
+}
+
+// ---------------------------------------------------------------------------
+// Node Parameter Accessors & Metadata (for Inspector Scrub Sliders)
+// ---------------------------------------------------------------------------
+
+[public return<i32> effects(none)]
+env_node_param_count([EnvNodeKind] k) {
+  if(k == EnvNodeKind.nishitaSky) { return(4) }
+  if(k == EnvNodeKind.weatherMap) { return(4) }
+  if(k == EnvNodeKind.cloudNoise3D) { return(4) }
+  if(k == EnvNodeKind.cloudLayer) { return(5) }
+  if(k == EnvNodeKind.noiseFbm) { return(3) }
+  if(k == EnvNodeKind.worley) { return(2) }
+  if(k == EnvNodeKind.mapRange) { return(4) }
+  if(k == EnvNodeKind.atmosphericFog) { return(4) }
+  return(2)
+}
+
+[public return<String> effects(heap_alloc)]
+env_node_param_label([EnvNodeKind] k, [i32] idx) {
+  if(k == EnvNodeKind.nishitaSky) {
+    if(idx == 0) { return(stringFrom("Elevation")) }
+    if(idx == 1) { return(stringFrom("Azimuth")) }
+    if(idx == 2) { return(stringFrom("Turbidity")) }
+    return(stringFrom("Intensity"))
+  }
+  if(k == EnvNodeKind.weatherMap) {
+    if(idx == 0) { return(stringFrom("Coverage")) }
+    if(idx == 1) { return(stringFrom("Cloud Type")) }
+    if(idx == 2) { return(stringFrom("Scale (km)")) }
+    return(stringFrom("Seed"))
+  }
+  if(k == EnvNodeKind.cloudNoise3D) {
+    if(idx == 0) { return(stringFrom("Base Scale")) }
+    if(idx == 1) { return(stringFrom("Billow")) }
+    if(idx == 2) { return(stringFrom("Erosion")) }
+    return(stringFrom("Wind Shear"))
+  }
+  if(k == EnvNodeKind.cloudLayer) {
+    if(idx == 0) { return(stringFrom("Base (km)")) }
+    if(idx == 1) { return(stringFrom("Top (km)")) }
+    if(idx == 2) { return(stringFrom("Extinction")) }
+    if(idx == 3) { return(stringFrom("MultiScat")) }
+    return(stringFrom("Powder"))
+  }
+  if(k == EnvNodeKind.noiseFbm) {
+    if(idx == 0) { return(stringFrom("Scale")) }
+    if(idx == 1) { return(stringFrom("Octaves")) }
+    return(stringFrom("Seed"))
+  }
+  if(k == EnvNodeKind.worley) {
+    if(idx == 0) { return(stringFrom("Scale")) }
+    return(stringFrom("Seed"))
+  }
+  if(k == EnvNodeKind.mapRange) {
+    if(idx == 0) { return(stringFrom("In Min")) }
+    if(idx == 1) { return(stringFrom("In Max")) }
+    if(idx == 2) { return(stringFrom("Out Min")) }
+    return(stringFrom("Out Max"))
+  }
+  if(k == EnvNodeKind.atmosphericFog) {
+    if(idx == 0) { return(stringFrom("Density")) }
+    if(idx == 1) { return(stringFrom("Falloff km")) }
+    if(idx == 2) { return(stringFrom("Aniso g")) }
+    return(stringFrom("God Rays"))
+  }
+  if(idx == 0) { return(stringFrom("Ambient")) }
+  return(stringFrom("Aerial"))
+}
+
+[public return<Vec2> effects(none)]
+env_node_param_range([EnvNodeKind] k, [i32] idx) {
+  if(k == EnvNodeKind.nishitaSky) {
+    if(idx == 0) { return(Vec2{1.0f32, 85.0f32}) }
+    if(idx == 1) { return(Vec2{0.0f32, 360.0f32}) }
+    if(idx == 2) { return(Vec2{1.2f32, 8.0f32}) }
+    return(Vec2{0.1f32, 4.0f32})
+  }
+  if(k == EnvNodeKind.weatherMap) {
+    if(idx == 0) { return(Vec2{0.0f32, 1.0f32}) }
+    if(idx == 1) { return(Vec2{0.0f32, 1.0f32}) }
+    if(idx == 2) { return(Vec2{2.0f32, 32.0f32}) }
+    return(Vec2{0.0f32, 64.0f32})
+  }
+  if(k == EnvNodeKind.cloudNoise3D) {
+    if(idx == 0) { return(Vec2{0.08f32, 1.2f32}) }
+    if(idx == 1) { return(Vec2{0.0f32, 1.0f32}) }
+    if(idx == 2) { return(Vec2{0.0f32, 1.0f32}) }
+    return(Vec2{0.0f32, 2.5f32})
+  }
+  if(k == EnvNodeKind.cloudLayer) {
+    if(idx == 0) { return(Vec2{0.4f32, 12.0f32}) }
+    if(idx == 1) { return(Vec2{1.0f32, 15.0f32}) }
+    if(idx == 2) { return(Vec2{0.01f32, 1.2f32}) }
+    if(idx == 3) { return(Vec2{0.0f32, 1.0f32}) }
+    return(Vec2{0.0f32, 1.0f32})
+  }
+  if(k == EnvNodeKind.noiseFbm) {
+    if(idx == 0) { return(Vec2{0.05f32, 2.0f32}) }
+    if(idx == 1) { return(Vec2{1.0f32, 5.0f32}) }
+    return(Vec2{1.0f32, 99.0f32})
+  }
+  if(k == EnvNodeKind.worley) {
+    if(idx == 0) { return(Vec2{0.05f32, 2.5f32}) }
+    return(Vec2{1.0f32, 99.0f32})
+  }
+  if(k == EnvNodeKind.mapRange) {
+    return(Vec2{0.0f32, 1.0f32})
+  }
+  if(k == EnvNodeKind.atmosphericFog) {
+    if(idx == 0) { return(Vec2{0.0f32, 0.08f32}) }
+    if(idx == 1) { return(Vec2{0.2f32, 5.0f32}) }
+    if(idx == 2) { return(Vec2{0.0f32, 0.95f32}) }
+    return(Vec2{0.0f32, 4.0f32})
+  }
+  if(idx == 0) { return(Vec2{0.1f32, 2.0f32}) }
+  return(Vec2{0.0f32, 1.5f32})
+}
+
+[public return<f32> effects(none)]
+env_node_get_param([EnvNode] n, [i32] idx) {
+  if(idx == 0) { return(n.p0) }
+  if(idx == 1) { return(n.p1) }
+  if(idx == 2) { return(n.p2) }
+  if(idx == 3) { return(n.p3) }
+  if(idx == 4) { return(n.p4) }
+  if(idx == 5) { return(n.p5) }
+  if(idx == 6) { return(n.p6) }
+  return(n.p7)
+}
+
+[public return<void> effects(none)]
+env_node_set_param([EnvNode mut] n, [i32] idx, [f32] valIn) {
+  [Vec2] r{env_node_param_range(n.kind, idx)}
+  [f32] val{if(idx < env_node_param_count(n.kind)) { /std/math/clamp(valIn, r.x, r.y) } else { valIn }}
+  if(idx == 0) { n.p0 = val }
+  if(idx == 1) { n.p1 = val }
+  if(idx == 2) { n.p2 = val }
+  if(idx == 3) { n.p3 = val }
+  if(idx == 4) { n.p4 = val }
+  if(idx == 5) { n.p5 = val }
+  if(idx == 6) { n.p6 = val }
+  if(idx == 7) { n.p7 = val }
+}
+
+// ---------------------------------------------------------------------------
+// Graph Construction & Editing Operations
+// ---------------------------------------------------------------------------
+
+[public return<i32> effects(none)]
+env_graph_find_index([EnvNodeGraph] g, [i32] nodeId) {
+  for([i32 mut] i{0}; i < g.nodes.count(); ++i) {
+    if(g.nodes[i].id == nodeId) { return(i) }
+  }
+  return(-1)
+}
+
+[public return<i32> effects(none)]
+env_graph_find_wire_to([EnvNodeGraph] g, [i32] toNode, [i32] toPin) {
+  for([i32 mut] i{g.wires.count() - 1}; i >= 0; --i) {
+    if(g.wires[i].toNode == toNode && g.wires[i].toPin == toPin) { return(i) }
+  }
+  return(-1)
+}
+
+[public return<i32> effects(heap_alloc)]
+env_graph_push_node([EnvNodeGraph mut] g, [EnvNode mut] n) {
+  [i32] id{g.nextId}
+  g.nextId = g.nextId + 1
+  n.id = id
+  g.nodes.push(n)
+  return(id)
+}
+
+[public return<bool> effects(heap_alloc)]
+env_graph_connect([EnvNodeGraph mut] g, [i32] fromNode, [i32] fromPin, [i32] toNode, [i32] toPin) {
+  if(fromNode == toNode) { return(false) }
+  [i32] fi{env_graph_find_index(g, fromNode)}
+  [i32] ti{env_graph_find_index(g, toNode)}
+  if(fi < 0 || ti < 0) { return(false) }
+  if(fromPin < 0 || fromPin >= env_node_out_count(g.nodes[fi].kind)) { return(false) }
+  if(toPin < 0 || toPin >= env_node_in_count(g.nodes[ti].kind)) { return(false) }
+  if(!env_pins_compatible(g.nodes[fi].kind, g.nodes[ti].kind, toPin)) { return(false) }
+
+  // Replace existing wire attached to (toNode, toPin).
+  [vector<EnvWire> mut] kept{vector<EnvWire>()}
+  for([i32 mut] i{0}; i < g.wires.count(); ++i) {
+    [EnvWire] w{g.wires[i]}
+    if(!(w.toNode == toNode && w.toPin == toPin)) { kept.push(w) }
+  }
+  kept.push(EnvWire{[fromNode] fromNode, [fromPin] fromPin, [toNode] toNode, [toPin] toPin})
+  g.wires = kept
+  return(true)
+}
+
+[public return<bool> effects(none)]
+env_graph_toggle_bypass([EnvNodeGraph mut] g, [i32] nodeId) {
+  [i32] idx{env_graph_find_index(g, nodeId)}
+  if(idx < 0) { return(false) }
+  [EnvNode mut] n{g.nodes[idx]}
+  n.bypassed = !n.bypassed
+  g.nodes[idx] = n
+  return(true)
+}
+
+[public return<bool> effects(none)]
+env_graph_move_node([EnvNodeGraph mut] g, [i32] nodeId, [f32] x, [f32] y) {
+  [i32] idx{env_graph_find_index(g, nodeId)}
+  if(idx < 0) { return(false) }
+  [EnvNode mut] n{g.nodes[idx]}
+  n.x = x
+  n.y = y
+  g.nodes[idx] = n
+  return(true)
+}
+
+[public return<bool> effects(none)]
+env_graph_set_param([EnvNodeGraph mut] g, [i32] nodeId, [i32] paramIdx, [f32] val) {
+  [i32] idx{env_graph_find_index(g, nodeId)}
+  if(idx < 0) { return(false) }
+  [EnvNode mut] n{g.nodes[idx]}
+  env_node_set_param(n, paramIdx, val)
+  g.nodes[idx] = n
+  return(true)
+}
+
+[public return<bool> effects(none)]
+env_graph_adjust_param([EnvNodeGraph mut] g, [i32] nodeId, [i32] paramIdx, [f32] delta) {
+  [i32] idx{env_graph_find_index(g, nodeId)}
+  if(idx < 0) { return(false) }
+  [EnvNode mut] n{g.nodes[idx]}
+  [f32] cur{env_node_get_param(n, paramIdx)}
+  env_node_set_param(n, paramIdx, cur + delta)
+  g.nodes[idx] = n
+  return(true)
+}
+
+[public return<i32> effects(heap_alloc)]
+env_graph_add_node([EnvNodeGraph mut] g, [EnvNodeKind] kind, [bool] isCirrus) {
+  [i32] rxRaw{g.nodes.count() * 28}
+  [i32] ryRaw{g.nodes.count() * 18}
+  [f32] ox{60.0f32 + convert<f32>(rxRaw - (rxRaw / 240) * 240)}
+  [f32] oy{24.0f32 + convert<f32>(ryRaw - (ryRaw / 110) * 110)}
+  [EnvNode mut] n{EnvNode{[kind] kind, [x] ox, [y] oy}}
+  n.title = env_node_kind_label(kind)
+  if(kind == EnvNodeKind.nishitaSky) {
+    n.p0 = 14.0f32; n.p1 = 174.0f32; n.p2 = 2.6f32; n.p3 = 1.15f32
+  }
+  if(kind == EnvNodeKind.weatherMap) {
+    n.p0 = 0.50f32; n.p1 = 0.62f32; n.p2 = 11.0f32; n.p3 = 5.0f32
+  }
+  if(kind == EnvNodeKind.cloudNoise3D) {
+    n.p0 = 0.36f32; n.p1 = 0.85f32; n.p2 = 0.68f32; n.p3 = 0.55f32
+  }
+  if(kind == EnvNodeKind.cloudLayer) {
+    if(isCirrus) {
+      n.title = stringFrom("Cirrus Layer")
+      n.p0 = 9.5f32; n.p1 = 11.4f32; n.p2 = 0.08f32; n.p3 = 0.65f32; n.p4 = 0.35f32
+      n.p5 = 12.0f32; n.p6 = 1.0f32
+    } else {
+      n.title = stringFrom("Cumulus Layer")
+      n.p0 = 2.2f32; n.p1 = 5.2f32; n.p2 = 0.42f32; n.p3 = 0.78f32; n.p4 = 0.85f32
+      n.p5 = 24.0f32; n.p6 = 0.0f32
+    }
+  }
+  if(kind == EnvNodeKind.noiseFbm) {
+    n.p0 = 0.35f32; n.p1 = 3.0f32; n.p2 = 17.0f32
+  }
+  if(kind == EnvNodeKind.worley) {
+    n.p0 = 0.45f32; n.p1 = 41.0f32
+  }
+  if(kind == EnvNodeKind.mapRange) {
+    n.p0 = 0.25f32; n.p1 = 0.85f32; n.p2 = 0.0f32; n.p3 = 1.0f32
+  }
+  if(kind == EnvNodeKind.atmosphericFog) {
+    n.title = stringFrom("God-Rays Fog")
+    n.p0 = 0.018f32; n.p1 = 2.0f32; n.p2 = 0.76f32; n.p3 = 1.8f32
+  }
+  if(kind == EnvNodeKind.volumetricEnv) {
+    n.title = stringFrom("VolumetricEnv")
+    n.p0 = 0.75f32; n.p1 = 0.32f32
+  }
+  [i32] id{env_graph_push_node(g, n)}
+  g.selectedNodeId = id
+  return(id)
+}
+
+// ---------------------------------------------------------------------------
+// 1-Button Pre-Wired Volumetric Environment Graph Presets
+// ---------------------------------------------------------------------------
+
+[public return<EnvNodeGraph> effects(heap_alloc)]
+env_graph_preset([StringView] name) {
+  [EnvNodeGraph mut] g{EnvNodeGraph{}}
+  g.activePreset = stringFrom("")
+  g.activePreset.appendBytes(name.data, name.count())
+
+  if(eg_eq(name, "clear-sky")) {
+    [i32] sky{env_graph_push_node(g, EnvNode{[kind] EnvNodeKind.nishitaSky, [title] stringFrom("Nishita Sky"), [x] 140.0f32, [y] 56.0f32, [p0] 18.0f32, [p1] 155.0f32, [p2] 2.4f32, [p3] 1.15f32})}
+    [i32] root{env_graph_push_node(g, EnvNode{[kind] EnvNodeKind.volumetricEnv, [title] stringFrom("VolumetricEnv"), [x] 460.0f32, [y] 56.0f32, [p0] 1.0f32, [p1] 0.25f32})}
+    env_graph_connect(g, sky, 0, root, 0)
+    g.selectedNodeId = sky
+    return(g)
+  }
+
+  if(eg_eq(name, "fair-cumulus")) {
+    [i32] sky{env_graph_push_node(g, EnvNode{[kind] EnvNodeKind.nishitaSky, [title] stringFrom("Nishita Sky"), [x] 340.0f32, [y] 14.0f32, [p0] 32.0f32, [p1] 135.0f32, [p2] 2.2f32, [p3] 1.10f32})}
+    [i32] wm{env_graph_push_node(g, EnvNode{[kind] EnvNodeKind.weatherMap, [title] stringFrom("Weather Map"), [x] 18.0f32, [y] 76.0f32, [p0] 0.50f32, [p1] 0.52f32, [p2] 15.0f32, [p3] 1.0f32})}
+    [i32] cn{env_graph_push_node(g, EnvNode{[kind] EnvNodeKind.cloudNoise3D, [title] stringFrom("CloudNoise3D"), [x] 178.0f32, [y] 76.0f32, [p0] 0.23f32, [p1] 0.68f32, [p2] 0.55f32, [p3] 0.45f32})}
+    [i32] cum{env_graph_push_node(g, EnvNode{[kind] EnvNodeKind.cloudLayer, [title] stringFrom("Cumulus Layer"), [x] 340.0f32, [y] 76.0f32, [p0] 1.5f32, [p1] 4.5f32, [p2] 0.12f32, [p3] 0.86f32, [p4] 0.76f32, [p5] 24.0f32, [p6] 0.0f32})}
+    [i32] fog{env_graph_push_node(g, EnvNode{[kind] EnvNodeKind.atmosphericFog, [title] stringFrom("God-Rays Fog"), [x] 340.0f32, [y] 148.0f32, [p0] 0.012f32, [p1] 1.4f32, [p2] 0.76f32, [p3] 0.65f32})}
+    [i32] root{env_graph_push_node(g, EnvNode{[kind] EnvNodeKind.volumetricEnv, [title] stringFrom("VolumetricEnv"), [x] 540.0f32, [y] 64.0f32, [p0] 1.0f32, [p1] 0.55f32})}
+    env_graph_connect(g, wm, 0, cn, 0)
+    env_graph_connect(g, cn, 0, cum, 1)
+    env_graph_connect(g, sky, 0, root, 0)
+    env_graph_connect(g, cum, 0, root, 1)
+    env_graph_connect(g, fog, 0, root, 2)
+    g.selectedNodeId = cum
+    return(g)
+  }
+
+  if(eg_eq(name, "storm-anvil")) {
+    [i32] sky{env_graph_push_node(g, EnvNode{[kind] EnvNodeKind.nishitaSky, [title] stringFrom("Nishita Sky"), [x] 340.0f32, [y] 14.0f32, [p0] 16.0f32, [p1] 162.0f32, [p2] 3.8f32, [p3] 0.92f32})}
+    [i32] wm{env_graph_push_node(g, EnvNode{[kind] EnvNodeKind.weatherMap, [title] stringFrom("Weather Map"), [x] 18.0f32, [y] 76.0f32, [p0] 0.72f32, [p1] 0.92f32, [p2] 13.0f32, [p3] 5.0f32})}
+    [i32] cn{env_graph_push_node(g, EnvNode{[kind] EnvNodeKind.cloudNoise3D, [title] stringFrom("CloudNoise3D"), [x] 178.0f32, [y] 76.0f32, [p0] 0.22f32, [p1] 0.78f32, [p2] 0.60f32, [p3] 0.85f32, [p4] 0.85f32})}
+    [i32] cum{env_graph_push_node(g, EnvNode{[kind] EnvNodeKind.cloudLayer, [title] stringFrom("Storm Anvil"), [x] 340.0f32, [y] 76.0f32, [p0] 1.2f32, [p1] 6.5f32, [p2] 0.22f32, [p3] 0.68f32, [p4] 0.90f32, [p5] 32.0f32, [p6] 0.0f32})}
+    [i32] fog{env_graph_push_node(g, EnvNode{[kind] EnvNodeKind.atmosphericFog, [title] stringFrom("God-Rays Fog"), [x] 340.0f32, [y] 148.0f32, [p0] 0.028f32, [p1] 1.6f32, [p2] 0.76f32, [p3] 1.65f32})}
+    [i32] root{env_graph_push_node(g, EnvNode{[kind] EnvNodeKind.volumetricEnv, [title] stringFrom("VolumetricEnv"), [x] 540.0f32, [y] 64.0f32, [p0] 0.75f32, [p1] 0.70f32})}
+    env_graph_connect(g, wm, 0, cn, 0)
+    env_graph_connect(g, cn, 0, cum, 1)
+    env_graph_connect(g, sky, 0, root, 0)
+    env_graph_connect(g, cum, 0, root, 1)
+    env_graph_connect(g, fog, 0, root, 2)
+    g.selectedNodeId = cum
+    return(g)
+  }
+
+  if(eg_eq(name, "god-rays")) {
+    [i32] sky{env_graph_push_node(g, EnvNode{[kind] EnvNodeKind.nishitaSky, [title] stringFrom("Nishita Sky"), [x] 340.0f32, [y] 10.0f32, [p0] 19.5f32, [p1] 174.0f32, [p2] 2.9f32, [p3] 1.15f32})}
+    [i32] wm{env_graph_push_node(g, EnvNode{[kind] EnvNodeKind.weatherMap, [title] stringFrom("Weather Map"), [x] 14.0f32, [y] 74.0f32, [p0] 0.52f32, [p1] 0.74f32, [p2] 6.8f32, [p3] 11.0f32})}
+    [i32] cn{env_graph_push_node(g, EnvNode{[kind] EnvNodeKind.cloudNoise3D, [title] stringFrom("CloudNoise3D"), [x] 174.0f32, [y] 74.0f32, [p0] 0.46f32, [p1] 0.92f32, [p2] 0.78f32, [p3] 0.45f32})}
+    [i32] cum{env_graph_push_node(g, EnvNode{[kind] EnvNodeKind.cloudLayer, [title] stringFrom("Cumulus Deck"), [x] 340.0f32, [y] 74.0f32, [p0] 2.2f32, [p1] 5.4f32, [p2] 0.54f32, [p3] 0.72f32, [p4] 0.92f32, [p5] 24.0f32, [p6] 0.0f32})}
+    [i32] cir{env_graph_push_node(g, EnvNode{[kind] EnvNodeKind.cloudLayer, [title] stringFrom("Cirrus Layer"), [x] 504.0f32, [y] 74.0f32, [p0] 9.5f32, [p1] 11.2f32, [p2] 0.065f32, [p3] 0.65f32, [p4] 0.35f32, [p5] 10.0f32, [p6] 1.0f32})}
+    [i32] fog{env_graph_push_node(g, EnvNode{[kind] EnvNodeKind.atmosphericFog, [title] stringFrom("God-Rays Fog"), [x] 504.0f32, [y] 148.0f32, [p0] 0.026f32, [p1] 2.6f32, [p2] 0.72f32, [p3] 2.80f32})}
+    [i32] root{env_graph_push_node(g, EnvNode{[kind] EnvNodeKind.volumetricEnv, [title] stringFrom("VolumetricEnv"), [x] 678.0f32, [y] 62.0f32, [p0] 0.55f32, [p1] 0.22f32})}
+    env_graph_connect(g, wm, 0, cn, 0)
+    env_graph_connect(g, cn, 0, cum, 1)
+    env_graph_connect(g, cum, 0, cir, 0)
+    env_graph_connect(g, sky, 0, root, 0)
+    env_graph_connect(g, cir, 0, root, 1)
+    env_graph_connect(g, fog, 0, root, 2)
+    g.selectedNodeId = fog
+    return(g)
+  }
+
+  // Default: "golden-clouds"
+  g.activePreset = stringFrom("golden-clouds")
+  [i32] sky{env_graph_push_node(g, EnvNode{[kind] EnvNodeKind.nishitaSky, [title] stringFrom("Nishita Sky"), [x] 340.0f32, [y] 10.0f32, [p0] 10.5f32, [p1] 174.0f32, [p2] 2.8f32, [p3] 1.25f32})}
+  [i32] wm{env_graph_push_node(g, EnvNode{[kind] EnvNodeKind.weatherMap, [title] stringFrom("Weather Map"), [x] 14.0f32, [y] 74.0f32, [p0] 0.48f32, [p1] 0.68f32, [p2] 9.5f32, [p3] 3.0f32})}
+  [i32] cn{env_graph_push_node(g, EnvNode{[kind] EnvNodeKind.cloudNoise3D, [title] stringFrom("CloudNoise3D"), [x] 174.0f32, [y] 74.0f32, [p0] 0.42f32, [p1] 0.90f32, [p2] 0.75f32, [p3] 0.55f32})}
+  [i32] cum{env_graph_push_node(g, EnvNode{[kind] EnvNodeKind.cloudLayer, [title] stringFrom("Cumulus Layer"), [x] 340.0f32, [y] 74.0f32, [p0] 2.2f32, [p1] 5.2f32, [p2] 0.42f32, [p3] 0.78f32, [p4] 0.85f32, [p5] 24.0f32, [p6] 0.0f32})}
+  [i32] cir{env_graph_push_node(g, EnvNode{[kind] EnvNodeKind.cloudLayer, [title] stringFrom("Cirrus Layer"), [x] 504.0f32, [y] 74.0f32, [p0] 9.6f32, [p1] 11.4f32, [p2] 0.085f32, [p3] 0.65f32, [p4] 0.35f32, [p5] 12.0f32, [p6] 1.0f32})}
+  [i32] fog{env_graph_push_node(g, EnvNode{[kind] EnvNodeKind.atmosphericFog, [title] stringFrom("God-Rays Fog"), [x] 504.0f32, [y] 148.0f32, [p0] 0.008f32, [p1] 1.5f32, [p2] 0.78f32, [p3] 0.75f32})}
+  [i32] root{env_graph_push_node(g, EnvNode{[kind] EnvNodeKind.volumetricEnv, [title] stringFrom("VolumetricEnv"), [x] 678.0f32, [y] 62.0f32, [p0] 0.72f32, [p1] 0.28f32})}
+  env_graph_connect(g, wm, 0, cn, 0)
+  env_graph_connect(g, cn, 0, cum, 1)
+  env_graph_connect(g, cum, 0, cir, 0)
+  env_graph_connect(g, sky, 0, root, 0)
+  env_graph_connect(g, cir, 0, root, 1)
+  env_graph_connect(g, fog, 0, root, 2)
+  g.selectedNodeId = cum
+  return(g)
+}
+
+// ---------------------------------------------------------------------------
+// Graph -> VolumetricEnvProgram + NishitaSkyConfig Compiler
+// ---------------------------------------------------------------------------
+
+[private return<i32> effects(heap_alloc)]
+eg_emit_field_node(
+  [EnvNodeGraph] g, [i32] nodeId, [i32] depth,
+  [VolumetricEnvProgram mut] prog, [i32] layerConstBase, [i32 mut] nextReg, [i32 mut] opCount
+) {
+  if(depth > 8) { return(-1) }
+  [i32] idx{env_graph_find_index(g, nodeId)}
+  if(idx < 0) { return(-1) }
+  [EnvNode] n{g.nodes[idx]}
+  if(n.bypassed && env_node_in_count(n.kind) > 0) {
+    [i32] bw{env_graph_find_wire_to(g, n.id, 0)}
+    if(bw >= 0) {
+      return(eg_emit_field_node(g, g.wires[bw].fromNode, depth + 1, prog, layerConstBase, nextReg, opCount))
+    }
+    return(-1)
+  }
+
+  [i32] localCOff{prog.constsF32.count() - layerConstBase}
+  if(n.kind == EnvNodeKind.weatherMap) {
+    [i32 mut] regCov{-1}
+    [i32] cw{env_graph_find_wire_to(g, n.id, 0)}
+    if(cw >= 0) {
+      regCov = eg_emit_field_node(g, g.wires[cw].fromNode, depth + 1, prog, layerConstBase, nextReg, opCount)
+    }
+    [i32] dst{/std/math/clamp(nextReg, 0, 14)}; nextReg = nextReg + 1
+    [i32] cOff{prog.constsF32.count() - layerConstBase}
+    prog.constsF32.push(n.p0); prog.constsF32.push(n.p1); prog.constsF32.push(n.p2)
+    prog.constsF32.push(1.8f32); prog.constsF32.push(-1.2f32); prog.constsF32.push(n.p3)
+    vol_push_op(prog.opsI32, VOL_OP_WEATHER_2D(), dst, regCov, -1, -1, 0, cOff, 6)
+    opCount = opCount + 1
+    return(dst)
+  }
+  if(n.kind == EnvNodeKind.cloudNoise3D) {
+    [i32 mut] regW{-1}
+    [i32] ww{env_graph_find_wire_to(g, n.id, 0)}
+    if(ww >= 0) {
+      regW = eg_emit_field_node(g, g.wires[ww].fromNode, depth + 1, prog, layerConstBase, nextReg, opCount)
+    }
+    [i32] dst{/std/math/clamp(nextReg, 0, 14)}; nextReg = nextReg + 1
+    [i32] cOff{prog.constsF32.count() - layerConstBase}
+    prog.constsF32.push(n.p0); prog.constsF32.push(n.p1); prog.constsF32.push(n.p2)
+    prog.constsF32.push(2.2f32); prog.constsF32.push(n.p3); prog.constsF32.push(n.p4)
+    vol_push_op(prog.opsI32, VOL_OP_PERLIN_WORLEY_3D(), dst, regW, -1, -1, 0, cOff, 6)
+    opCount = opCount + 1
+    return(dst)
+  }
+  if(n.kind == EnvNodeKind.noiseFbm) {
+    [i32] dst{/std/math/clamp(nextReg, 0, 14)}; nextReg = nextReg + 1
+    prog.constsF32.push(n.p0); prog.constsF32.push(n.p1); prog.constsF32.push(n.p2)
+    vol_push_op(prog.opsI32, VOL_OP_NOISE_FBM_3D(), dst, -1, -1, -1, 0, localCOff, 3)
+    opCount = opCount + 1
+    return(dst)
+  }
+  if(n.kind == EnvNodeKind.worley) {
+    [i32] dst{/std/math/clamp(nextReg, 0, 14)}; nextReg = nextReg + 1
+    prog.constsF32.push(n.p0); prog.constsF32.push(n.p1)
+    vol_push_op(prog.opsI32, VOL_OP_WORLEY_3D(), dst, -1, -1, -1, 0, localCOff, 2)
+    opCount = opCount + 1
+    return(dst)
+  }
+  if(n.kind == EnvNodeKind.mapRange) {
+    [i32 mut] regIn{-1}
+    [i32] iw{env_graph_find_wire_to(g, n.id, 0)}
+    if(iw >= 0) {
+      regIn = eg_emit_field_node(g, g.wires[iw].fromNode, depth + 1, prog, layerConstBase, nextReg, opCount)
+    } else {
+      regIn = /std/math/clamp(nextReg, 0, 14); nextReg = nextReg + 1
+      [i32] kcOff{prog.constsF32.count() - layerConstBase}
+      prog.constsF32.push(0.5f32)
+      vol_push_op(prog.opsI32, VOL_OP_CONST(), regIn, -1, -1, -1, 0, kcOff, 1)
+      opCount = opCount + 1
+    }
+    [i32] dst{/std/math/clamp(nextReg, 0, 14)}; nextReg = nextReg + 1
+    [i32] cOff{prog.constsF32.count() - layerConstBase}
+    prog.constsF32.push(n.p0); prog.constsF32.push(n.p1); prog.constsF32.push(n.p2); prog.constsF32.push(n.p3)
+    vol_push_op(prog.opsI32, VOL_OP_MAP_RANGE(), dst, regIn, -1, -1, 0, cOff, 4)
+    opCount = opCount + 1
+    return(dst)
+  }
+  return(-1)
+}
+
+[public return<void> effects(heap_alloc)]
+env_graph_compile([EnvNodeGraph] g, [NishitaSkyConfig mut] outSky, [VolumetricEnvProgram mut] outVol) {
+  [VolumetricEnvProgram mut] prog{VolumetricEnvProgram{}}
+  prog.presetName = g.activePreset
+  prog.ambientBoost = 1.0f32
+  prog.aerialPerspective = 0.35f32
+  prog.fog = VolumetricFogSpec{[enabled] false, [density] 0.0f32, [heightFalloffKm] 1.5f32, [anisotropyG] 0.76f32, [godRayStrength] 0.0f32, [tint] Vec3{1.0f32, 0.86f32, 0.56f32}}
+
+  // Locate VolumetricEnv root sink.
+  [i32 mut] rootIdx{-1}
+  for([i32 mut] i{0}; i < g.nodes.count(); ++i) {
+    if(g.nodes[i].kind == EnvNodeKind.volumetricEnv) { rootIdx = i }
+  }
+  if(rootIdx < 0) { outVol = prog; return() }
+  [EnvNode] root{g.nodes[rootIdx]}
+  prog.ambientBoost = root.p0
+  prog.aerialPerspective = root.p1
+
+  // 1. Sky input (pin 0)
+  [i32] skyW{env_graph_find_wire_to(g, root.id, 0)}
+  if(skyW >= 0) {
+    [i32] sIdx{env_graph_find_index(g, g.wires[skyW].fromNode)}
+    if(sIdx >= 0 && g.nodes[sIdx].kind == EnvNodeKind.nishitaSky && !g.nodes[sIdx].bypassed) {
+      [EnvNode] sn{g.nodes[sIdx]}
+      outSky.enabled = true
+      outSky.sunElevationDeg = sn.p0
+      outSky.sunAzimuthDeg = sn.p1
+      outSky.turbidity = sn.p2
+      outSky.intensity = sn.p3
+    }
+  }
+
+  // 2. Fog / God-Rays input (pin 2)
+  [i32] fogW{env_graph_find_wire_to(g, root.id, 2)}
+  if(fogW >= 0) {
+    [i32] fIdx{env_graph_find_index(g, g.wires[fogW].fromNode)}
+    if(fIdx >= 0 && g.nodes[fIdx].kind == EnvNodeKind.atmosphericFog && !g.nodes[fIdx].bypassed) {
+      [EnvNode] fn{g.nodes[fIdx]}
+      prog.fog = VolumetricFogSpec{
+        [enabled] true, [density] fn.p0, [heightFalloffKm] fn.p1,
+        [anisotropyG] fn.p2, [godRayStrength] fn.p3,
+        [tint] Vec3{1.0f32, 0.84f32, 0.56f32}
+      }
+    }
+  }
+
+  // 3. CloudLayer chain walking backwards from VolumetricEnv.Clouds (pin 1) via Prev Layer (pin 0).
+  [vector<i32> mut] revLayers{vector<i32>()}
+  [i32 mut] cw{env_graph_find_wire_to(g, root.id, 1)}
+  [i32 mut] guard{0}
+  while(cw >= 0 && guard < 12) {
+    [i32] lIdx{env_graph_find_index(g, g.wires[cw].fromNode)}
+    if(lIdx < 0 || g.nodes[lIdx].kind != EnvNodeKind.cloudLayer) {
+      cw = -1
+    } else {
+      if(!g.nodes[lIdx].bypassed) { revLayers.push(lIdx) }
+      cw = env_graph_find_wire_to(g, g.nodes[lIdx].id, 0)
+    }
+    guard = guard + 1
+  }
+
+  // Reverse into base-to-top layer order and compile up to VOL_LAYER_MAX() layers.
+  for([i32 mut] ri{revLayers.count() - 1}; ri >= 0; --ri) {
+    if(prog.layers.count() < VOL_LAYER_MAX()) {
+      [EnvNode] ln{g.nodes[revLayers[ri]]}
+      [bool] isCirrus{ln.p6 >= 0.5f32}
+      [i32] opOff{prog.opsI32.count() / 8}
+      [i32] cOff{prog.constsF32.count()}
+      [i32 mut] nextReg{0}
+      [i32 mut] opCnt{0}
+
+      [i32] dw{env_graph_find_wire_to(g, ln.id, 1)}
+      if(dw >= 0) {
+        [i32] regOut{eg_emit_field_node(g, g.wires[dw].fromNode, 0, prog, cOff, nextReg, opCnt)}
+        if(regOut >= 0) {
+          vol_push_op(prog.opsI32, VOL_OP_OUTPUT(), /std/math/clamp(nextReg, 0, 15), regOut, -1, -1, 0, 0, 0)
+          opCnt = opCnt + 1
+        }
+      }
+      if(opCnt == 0) {
+        if(isCirrus) {
+          prog.constsF32.push(0.52f32); prog.constsF32.push(11.5f32); prog.constsF32.push(2.3f32)
+          prog.constsF32.push(0.85f32); prog.constsF32.push(0.72f32); prog.constsF32.push(7.0f32)
+          vol_push_op(prog.opsI32, VOL_OP_CIRRUS_CURL_3D(), 0, -1, -1, -1, 0, 0, 6)
+          vol_push_op(prog.opsI32, VOL_OP_OUTPUT(), 1, 0, -1, -1, 0, 0, 0)
+          opCnt = 2
+        } else {
+          prog.constsF32.push(0.50f32); prog.constsF32.push(0.62f32); prog.constsF32.push(11.0f32)
+          prog.constsF32.push(1.8f32); prog.constsF32.push(-1.2f32); prog.constsF32.push(3.0f32)
+          prog.constsF32.push(0.38f32); prog.constsF32.push(0.85f32); prog.constsF32.push(0.68f32)
+          prog.constsF32.push(2.2f32); prog.constsF32.push(0.50f32); prog.constsF32.push(0.0f32)
+          vol_push_op(prog.opsI32, VOL_OP_WEATHER_2D(), 0, -1, -1, -1, 0, 0, 6)
+          vol_push_op(prog.opsI32, VOL_OP_PERLIN_WORLEY_3D(), 1, 0, -1, -1, 0, 6, 6)
+          vol_push_op(prog.opsI32, VOL_OP_OUTPUT(), 2, 1, -1, -1, 0, 0, 0)
+          opCnt = 3
+        }
+      }
+      [f32] topKm{/std/math/max(ln.p0 + 0.2f32, ln.p1)}
+      [Vec3] tint{if(isCirrus) { Vec3{1.0f32, 0.88f32, 0.74f32} } else { Vec3{1.0f32, 0.96f32, 0.90f32} }}
+      prog.layers.push(CloudLayerSpec{
+        [enabled] true, [baseKm] ln.p0, [topKm] topKm, [extinction] ln.p2,
+        [dropletUm] if(isCirrus) { 26.0f32 } else { 16.0f32 },
+        [multiScatter] ln.p3, [powder] ln.p4,
+        [marchSteps] /std/math/clamp(convert<i32>(ln.p5), 8, 40),
+        [tint] tint, [opOffset] opOff, [opCount] opCnt, [constOffset] cOff
+      })
+    }
+  }
+
+  prog.enabled = (prog.layers.count() > 0 || prog.fog.enabled)
+  outVol = prog
+}
