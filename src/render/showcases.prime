@@ -96,6 +96,7 @@ ljus_preset_names() {
   names.push("iridescent-silk")
   names.push("anamorphic-studio")
   names.push("jade-volumetric")
+  names.push("caustic-glass")
   return(names)
 }
 
@@ -375,6 +376,83 @@ build_jade_volumetric_scene([f32] aspect) {
   return(sc)
 }
 
+// 9. Spectral Caustic Glass Sphere & Gold Ring Showcase
+[public return<RenderScene> effects(heap_alloc)]
+build_caustic_glass_scene([f32] aspect) {
+  [RenderScene mut] sc{RenderScene{}}
+  sc.hasSky = true
+  sc.envIntensity = 0.22
+  sc.envZenith = Vec3{0.08, 0.11, 0.18}
+  sc.envHorizon = Vec3{0.20, 0.22, 0.28}
+  sc.envGround = Vec3{0.04, 0.04, 0.05}
+  sc.camera = RenderCamera{
+    [eye] Vec3{0.25, 2.05, 4.10}, [target] Vec3{0.22, 0.40, 0.0}, [up] Vec3{0.0, 1.0, 0.0},
+    [fovYDeg] 36.0, [aspect] /std/math/max(0.05, aspect)
+  }
+
+  // 0: Warm dark slate/limestone receiver floor (matte so rainbow caustics pop vividly)
+  scene_add_material(sc,
+    OpenPbrMaterial{[baseColor] Vec3{0.34, 0.33, 0.31}, [specularWeight] 0.12, [specularRoughness] 0.85},
+    RenderMaterialMeta{[texType] TEX_CHECKERBOARD(), [texScale] 1.0, [texUseWorldXZ] true,
+      [texColorA] Vec3{0.38, 0.36, 0.34}, [texColorB] Vec3{0.25, 0.24, 0.23}})
+  // 1: Hero high-dispersion SF11 flint-glass sphere
+  scene_add_material(sc,
+    OpenPbrMaterial{[baseColor] Vec3{1.0, 1.0, 1.0}, [specularWeight] 1.0, [specularRoughness] 0.008,
+      [specularIor] 1.785, [transmissionWeight] 1.0, [transmissionColor] Vec3{0.96, 0.98, 1.0},
+      [transmissionDispersionAbbe] 23.8},
+    RenderMaterialMeta{[isGlass] true, [useGlassPreset] true, [glassPreset] GlassPreset.sf11, [mediumPriority] 20})
+  // 2: Brushed gold metallic ring (warmer roughness so overhead & fill lights gleam cleanly)
+  scene_add_material(sc,
+    OpenPbrMaterial{[baseColor] Vec3{1.0, 0.80, 0.34}, [baseMetalness] 1.0, [specularRoughness] 0.14},
+    RenderMaterialMeta{})
+  // 3: Dark studio matte backdrop wall
+  scene_add_material(sc,
+    OpenPbrMaterial{[baseColor] Vec3{0.035, 0.04, 0.055}, [specularWeight] 0.05, [specularRoughness] 0.90},
+    RenderMaterialMeta{})
+
+  [vector<RenderTri> mut] tris{vector<RenderTri>()}
+  sh_push_plane_xz(tris, 0.0, 14.0, 0)
+  // Matte backdrop wall
+  [Vec3] bn{Vec3{0.0, 0.0, 1.0}}
+  [Vec3] b0{Vec3{-10.0, 0.0, -4.2}}; [Vec3] b1{Vec3{10.0, 0.0, -4.2}}
+  [Vec3] b2{Vec3{10.0, 8.0, -4.2}}; [Vec3] b3{Vec3{-10.0, 8.0, -4.2}}
+  sh_push_tri_smooth(tris, b0, b1, b2, bn, bn, bn, Vec2{0.0, 0.0}, Vec2{1.0, 0.0}, Vec2{1.0, 1.0}, 3)
+  sh_push_tri_smooth(tris, b0, b2, b3, bn, bn, bn, Vec2{0.0, 0.0}, Vec2{1.0, 1.0}, Vec2{0.0, 1.0}, 3)
+
+  // Hero dispersive glass sphere (high tessellation for smooth caustic ribbons) & gold ring cradling its base
+  sh_push_sphere(tris, Vec3{-0.45, 0.72, 0.0}, 0.72, 72, 36, 1)
+  sh_push_torus(tris, Vec3{-0.45, 0.11, 0.0}, 0.76, 0.11, 56, 22, 2)
+  // Secondary accent gold ring resting nearby on the receiver floor
+  sh_push_torus(tris, Vec3{1.15, 0.10, 0.65}, 0.34, 0.10, 44, 18, 2)
+
+  [vector<CwbvhBlas> mut] blases{vector<CwbvhBlas>()}
+  [vector<TlasInstance> mut] insts{vector<TlasInstance>()}
+  [CwbvhBlas] blas{cwbvh_blas_build(tris)}
+  insts.push(tlas_instance_new(0, 0, mat4_identity(), blas.bounds))
+  blases.push(blas)
+  sc.tlas = cwbvh_tlas_build(blases, insts)
+
+  // Focused small bright overhead key light offset left so rainbow caustics project cleanly to the right
+  sc.lights.push(make_area_light_quad(Vec3{-2.10, 2.85, -0.35}, Vec3{0.28, 0.0, 0.0}, Vec3{0.0, 0.0, 0.28}, Vec3{1.0, 0.96, 0.90}, 105.0, -1))
+  // Broad warm-neutral fill/reflection card so curved gold rings gleam vividly
+  sc.lights.push(make_area_light_quad(Vec3{2.8, 3.0, 3.2}, Vec3{2.2, 0.0, 0.0}, Vec3{0.0, 0.0, -1.8}, Vec3{0.92, 0.94, 1.0}, 5.5, -1))
+
+  // Crisp narrow collimated spectral beam grazing across the upper lens for smooth rainbow dispersion
+  sc.hasCollimatedBeam = true
+  sc.collimatedBeam = CollimatedBeam{
+    [origin] Vec3{-3.05, 1.72, -0.18},
+    [dir] vec3_normalize(Vec3{2.60, -1.02, 0.18}),
+    [axisU] Vec3{0.0, 0.0, 1.0},
+    [axisV] vec3_normalize(Vec3{1.02, 2.60, 0.0}),
+    [halfWidthU] 0.12,
+    [halfHeightV] 0.10,
+    [power] 75.0,
+    [beamScatterSigma] 0.008
+  }
+  scene_prepare_env(sc)
+  return(sc)
+}
+
 [private return<bool> effects(none)]
 sh_eq([StringView] a, [StringView] b) {
   if(a.count() != b.count()) { return(false) }
@@ -422,6 +500,9 @@ build_ljus_preset_scene([StringView] name, [f32] aspect) {
   }
   if(sh_eq(name, "jade-volumetric")) {
     return(build_jade_volumetric_scene(asp))
+  }
+  if(sh_eq(name, "caustic-glass")) {
+    return(build_caustic_glass_scene(asp))
   }
   [RenderScene mut] fallback{build_spectral_atelier_scene()}
   fallback.camera.aspect = asp

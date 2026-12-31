@@ -213,6 +213,7 @@ RenderConfig() {
   [public u64] baseSeed{1337u64}
   [public bool] useRegion{false}; [public i32] regX0{0}; [public i32] regY0{0}; [public i32] regX1{0}; [public i32] regY1{0}
   [public bool] useAgx{true}; [public f32] exposure{0.0}
+  [public bool] enableCaustics{false}; [public i32] causticPhotonsPerPass{16384}
 }
 
 [public struct]

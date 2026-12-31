@@ -702,3 +702,20 @@ trace_area_light_caustics_gpu(
   caustic_accum_merge_into_film(film, acc)
   return(acc.hits)
 }
+
+// Convenience helper: dispatches GPU spectral caustic beam & area-light passes when configured.
+[public return<i32> effects(heap_alloc, gpu_dispatch)]
+apply_scene_caustics_gpu(
+  [RenderScene] sc, [GpuScene] gpuSc, [RenderConfig] cfg, [RenderFilm mut] film
+) {
+  [i32] photons{/std/math/max(0, cfg.causticPhotonsPerPass)}
+  if(!cfg.enableCaustics || photons <= 0) { return(0) }
+  [i32 mut] hits{0}
+  if(sc.hasCollimatedBeam) {
+    hits = hits + trace_spectral_caustic_beam_gpu(sc, gpuSc, sc.collimatedBeam, film, photons, cfg.baseSeed + 9001u64)
+  }
+  if(gpuSc.hasGlassBounds && gpuSc.lightCount > 0) {
+    hits = hits + trace_area_light_caustics_gpu(sc, gpuSc, film, photons, cfg.baseSeed + 7001u64)
+  }
+  return(hits)
+}

@@ -10,6 +10,7 @@ import<"../../src/render/prism_caustics.prime">
 import<"../../src/render/gpu_scene.prime">
 import<"../../src/render/gpu_wavefront.prime">
 import<"../../src/render/gpu_caustics.prime">
+import<"../../src/render/showcases.prime">
 
 [private return<bool> effects(none)]
 is_finite_f32([f32] x) {
@@ -77,4 +78,45 @@ test_gpu_newton_prism_caustic_dispersion_and_parity() {
   [f32] redCentroidX{redSumX / redSumW}
   [f32] blueCentroidX{blueSumX / blueSumW}
   assert(/std/math/abs(redCentroidX - blueCentroidX) > 0.25)
+}
+
+[test effects(heap_alloc, gpu_dispatch) return<void>]
+test_gpu_caustic_glass_sphere_dispersion_and_render() {
+  [i32] w{48}
+  [i32] h{30}
+  [RenderScene] sc{build_caustic_glass_scene(convert<f32>(w) / convert<f32>(h))}
+  [GpuScene] gpuSc{upload_gpu_scene(sc)}
+  assert(gpuSc.hasGlassBounds)
+  assert(gpuSc.lightCount > 0)
+
+  // Verify gpu_wavefront render_scene_to_film_gpu with enableCaustics=true vs false.
+  [RenderConfig] cfgOff{RenderConfig{
+    [width] w, [height] h, [spp] 2, [maxBounces] 6, [baseSeed] 2026u64,
+    [enableCaustics] false, [causticPhotonsPerPass] 0
+  }}
+  [RenderConfig] cfgOn{RenderConfig{
+    [width] w, [height] h, [spp] 2, [maxBounces] 6, [baseSeed] 2026u64,
+    [enableCaustics] true, [causticPhotonsPerPass] 2048
+  }}
+  [RenderFilm] filmOff{render_scene_to_film_gpu(sc, cfgOff)}
+  [RenderFilm] filmOn{render_scene_to_film_gpu(sc, cfgOn)}
+
+  [f32 mut] caustOff{0.0}
+  [f32 mut] caustOn{0.0}
+  [f32 mut] dispSum{0.0}
+  [i32] numPixels{w * h}
+  for([i32 mut] i{0}; i < numPixels; ++i) {
+    [f32] rOn{filmOn.causticR[i]}
+    [f32] gOn{filmOn.causticG[i]}
+    [f32] bOn{filmOn.causticB[i]}
+    assert(is_finite_f32(rOn) && is_finite_f32(gOn) && is_finite_f32(bOn))
+    assert(rOn >= 0.0 && gOn >= 0.0 && bOn >= 0.0)
+    caustOff = caustOff + filmOff.causticR[i] + filmOff.causticG[i] + filmOff.causticB[i]
+    caustOn = caustOn + rOn + gOn + bOn
+    dispSum = dispSum + /std/math/abs(rOn - gOn) + /std/math/abs(gOn - bOn)
+  }
+  assert(caustOn > 0.01)
+  assert(caustOn > caustOff)
+  // Dispersive SF11 glass sphere + collimated beam must produce spectrally varied R/G/B caustics.
+  assert(dispSum > 0.005)
 }
