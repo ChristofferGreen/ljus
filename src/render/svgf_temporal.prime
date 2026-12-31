@@ -1,0 +1,332 @@
+// Pure-domain SVGF temporal reprojection and variance-clamped accumulation.
+// Zero /std/ui/* or FFI imports so primec --test runs directly on the VM.
+import /std/collections/*
+import /std/math/*
+import<"../math/mat4.prime">
+import<"./film_color.prime">
+import<"./integrator_wavefront.prime">
+
+[public struct]
+SvgfTemporalHistory() {
+  [public i32] width{0}
+  [public i32] height{0}
+  [public bool] valid{false}
+  [public RenderCamera] prevCamera{RenderCamera{}}
+  [public vector<f32>] rgbF32{vector<f32>()}
+  [public vector<f32>] momentsF32{vector<f32>()}
+  [public vector<f32>] normalF32{vector<f32>()}
+  [public vector<f32>] depthF32{vector<f32>()}
+  [public vector<f32>] historyLen{vector<f32>()}
+}
+
+[public return<void> effects(heap_alloc)]
+svgf_history_reset([SvgfTemporalHistory mut] history) {
+  history.width = 0
+  history.height = 0
+  history.valid = false
+  history.rgbF32 = vector<f32>()
+  history.momentsF32 = vector<f32>()
+  history.normalF32 = vector<f32>()
+  history.depthF32 = vector<f32>()
+  history.historyLen = vector<f32>()
+}
+
+// Reprojects pixel (px, py) at linear hit distance `depth` from `curCam` onto `prevCam`.
+// Returns previous pixel-space coordinates (x, y) or (-1, -1) if sky, behind camera, or out of bounds.
+[public return<Vec2> effects(none)]
+svgf_reproject_pixel(
+  [i32] px,
+  [i32] py,
+  [i32] w,
+  [i32] h,
+  [f32] depth,
+  [RenderCamera] curCam,
+  [RenderCamera] prevCam
+) {
+  if(w <= 0 || h <= 0 || depth <= 0.0f32 || depth >= 1.0e10f32) {
+    return(Vec2{-1.0f32, -1.0f32})
+  }
+  [f32] u{(convert<f32>(px) + 0.5f32) / convert<f32>(w)}
+  [f32] v{(convert<f32>(py) + 0.5f32) / convert<f32>(h)}
+  [Ray] r{render_camera_ray(curCam, u, v)}
+  [Vec3] worldP{r.origin.add(r.dir.mulScalar(depth))}
+
+  [Vec3] fwd{vec3_normalize(prevCam.target.sub(prevCam.eye))}
+  [Vec3] right{vec3_normalize(fwd.cross(prevCam.up))}
+  [Vec3] up{vec3_normalize(right.cross(fwd))}
+  [Vec3] rel{worldP.sub(prevCam.eye)}
+  [f32] z{rel.dot(fwd)}
+  if(z <= 1.0e-4f32) {
+    return(Vec2{-1.0f32, -1.0f32})
+  }
+
+  [f32] halfH{/std/math/tan(prevCam.fovYDeg * 0.0174532925f32 * 0.5f32)}
+  [f32] halfW{halfH * /std/math/max(0.05f32, prevCam.aspect)}
+  if(halfH <= 1.0e-6f32 || halfW <= 1.0e-6f32) {
+    return(Vec2{-1.0f32, -1.0f32})
+  }
+
+  [f32] sx{rel.dot(right) / (z * halfW)}
+  [f32] sy{rel.dot(up) / (z * halfH)}
+  [f32] pu{(sx + 1.0f32) * 0.5f32}
+  [f32] pv{(1.0f32 - sy) * 0.5f32}
+  [f32] prevX{pu * convert<f32>(w) - 0.5f32}
+  [f32] prevY{pv * convert<f32>(h) - 0.5f32}
+  if(prevX < -0.5f32 || prevX > convert<f32>(w) - 0.5f32 || prevY < -0.5f32 || prevY > convert<f32>(h) - 0.5f32) {
+    return(Vec2{-1.0f32, -1.0f32})
+  }
+  return(Vec2{prevX, prevY})
+}
+
+[private return<bool> effects(none)]
+svgf_geom_consistent([f32] cnx, [f32] cny, [f32] cnz, [f32] curD, [f32] pnx, [f32] pny, [f32] pnz, [f32] prevD) {
+  if(prevD <= 0.0f32 || prevD >= 1.0e10f32) {
+    return(false)
+  }
+  [f32] ndot{cnx * pnx + cny * pny + cnz * pnz}
+  if(ndot <= 0.85f32) {
+    return(false)
+  }
+  [f32] maxDiff{0.08f32 * /std/math/max(curD, 0.1f32)}
+  return(/std/math/abs(curD - prevD) <= maxDiff)
+}
+
+// Temporally accumulates `curFilm` against `history` using screen-space reprojection,
+// geometric disocclusion rejection, and 3x3 neighborhood variance clamping.
+// Updates `history` in place and returns a resolved RenderFilm ready for A-Trous filtering.
+[public return<RenderFilm> effects(heap_alloc)]
+svgf_temporal_accumulate(
+  [RenderFilm] curFilm,
+  [RenderCamera] curCam,
+  [SvgfTemporalHistory mut] history,
+  [f32] alphaMin
+) {
+  [i32] w{curFilm.width}
+  [i32] h{curFilm.height}
+  [i32] npix{w * h}
+  [RenderFilm mut] outFilm{film_new(w, h)}
+  if(npix <= 0) {
+    svgf_history_reset(history)
+    return(outFilm)
+  }
+
+  [f32] aMin{/std/math/clamp(alphaMin, 0.01f32, 1.0f32)}
+  [bool] histOk{
+    history.valid &&
+    history.width == w &&
+    history.height == h &&
+    history.rgbF32.count() == npix * 3 &&
+    history.momentsF32.count() == npix * 2 &&
+    history.normalF32.count() == npix * 3 &&
+    history.depthF32.count() == npix &&
+    history.historyLen.count() == npix
+  }
+
+  // Normalize current frame beauty & unit normals into flat arrays.
+  [vector<f32> mut] curRgb{vector<f32>()}
+  [vector<f32> mut] curNrm{vector<f32>()}
+  for([i32 mut] i{0}; i < npix; ++i) {
+    [f32] ws{curFilm.weightSum[i]}
+    [f32] invW{if(ws > 0.0f32) { 1.0f32 / ws } else { 0.0f32 }}
+    curRgb.push(curFilm.rgbR[i] * invW)
+    curRgb.push(curFilm.rgbG[i] * invW)
+    curRgb.push(curFilm.rgbB[i] * invW)
+
+    [f32] nx{curFilm.normalX[i] * invW}
+    [f32] ny{curFilm.normalY[i] * invW}
+    [f32] nz{curFilm.normalZ[i] * invW}
+    [f32] nl{math_sqrt(nx * nx + ny * ny + nz * nz)}
+    [f32] invN{if(nl > 1.0e-6f32) { 1.0f32 / nl } else { 0.0f32 }}
+    curNrm.push(nx * invN)
+    curNrm.push(ny * invN)
+    curNrm.push(nz * invN)
+  }
+
+  [vector<f32> mut] nextRgb{vector<f32>()}
+  [vector<f32> mut] nextMoments{vector<f32>()}
+  [vector<f32> mut] nextNrm{vector<f32>()}
+  [vector<f32> mut] nextDepth{vector<f32>()}
+  [vector<f32> mut] nextLen{vector<f32>()}
+
+  for([i32 mut] py{0}; py < h; ++py) {
+    for([i32 mut] px{0}; px < w; ++px) {
+      [i32] idx{py * w + px}
+      [i32] i3{idx * 3}
+      [f32] cr{curRgb[i3]}
+      [f32] cg{curRgb[i3 + 1]}
+      [f32] cb{curRgb[i3 + 2]}
+      [f32] cnx{curNrm[i3]}
+      [f32] cny{curNrm[i3 + 1]}
+      [f32] cnz{curNrm[i3 + 2]}
+      [f32] curD{curFilm.primaryDepth[idx]}
+      [f32] curL{acescg_luminance(Vec3{cr, cg, cb})}
+
+      // 3x3 neighborhood mean and stddev for variance clamping.
+      [f32 mut] sumR{0.0f32}; [f32 mut] sumG{0.0f32}; [f32 mut] sumB{0.0f32}
+      [f32 mut] sqR{0.0f32}; [f32 mut] sqG{0.0f32}; [f32 mut] sqB{0.0f32}
+      [f32 mut] nCnt{0.0f32}
+      for([i32 mut] oy{-1}; oy <= 1; ++oy) {
+        [i32] ny{py + oy}
+        if(ny >= 0 && ny < h) {
+          for([i32 mut] ox{-1}; ox <= 1; ++ox) {
+            [i32] nx{px + ox}
+            if(nx >= 0 && nx < w) {
+              [i32] n3{(ny * w + nx) * 3}
+              [f32] vr{curRgb[n3]}
+              [f32] vg{curRgb[n3 + 1]}
+              [f32] vb{curRgb[n3 + 2]}
+              sumR = sumR + vr; sumG = sumG + vg; sumB = sumB + vb
+              sqR = sqR + vr * vr; sqG = sqG + vg * vg; sqB = sqB + vb * vb
+              nCnt = nCnt + 1.0f32
+            }
+          }
+        }
+      }
+      [f32] invCnt{if(nCnt > 0.0f32) { 1.0f32 / nCnt } else { 1.0f32 }}
+      [f32] meanR{sumR * invCnt}; [f32] meanG{sumG * invCnt}; [f32] meanB{sumB * invCnt}
+      [f32] sigR{math_sqrt(/std/math/max(0.0f32, sqR * invCnt - meanR * meanR))}
+      [f32] sigG{math_sqrt(/std/math/max(0.0f32, sqG * invCnt - meanG * meanG))}
+      [f32] sigB{math_sqrt(/std/math/max(0.0f32, sqB * invCnt - meanB * meanB))}
+      [f32] loR{meanR - 1.5f32 * sigR}; [f32] hiR{meanR + 1.5f32 * sigR}
+      [f32] loG{meanG - 1.5f32 * sigG}; [f32] hiG{meanG + 1.5f32 * sigG}
+      [f32] loB{meanB - 1.5f32 * sigB}; [f32] hiB{meanB + 1.5f32 * sigB}
+
+      [f32 mut] outR{cr}
+      [f32 mut] outG{cg}
+      [f32 mut] outB{cb}
+      [f32 mut] outMu1{curL}
+      [f32 mut] outMu2{curL * curL}
+      [f32 mut] outLen{1.0f32}
+
+      if(histOk) {
+        [Vec2] prevPos{svgf_reproject_pixel(px, py, w, h, curD, curCam, history.prevCamera)}
+        if(prevPos.x >= 0.0f32 && prevPos.y >= 0.0f32) {
+          [i32] hx{/std/math/clamp(convert<i32>(prevPos.x + 0.5f32), 0, w - 1)}
+          [i32] hy{/std/math/clamp(convert<i32>(prevPos.y + 0.5f32), 0, h - 1)}
+          [i32] hIdx{hy * w + hx}
+          [i32] h3{hIdx * 3}
+          [i32] h2{hIdx * 2}
+          [f32] pnx{history.normalF32[h3]}
+          [f32] pny{history.normalF32[h3 + 1]}
+          [f32] pnz{history.normalF32[h3 + 2]}
+          [f32] prevD{history.depthF32[hIdx]}
+
+          if(svgf_geom_consistent(cnx, cny, cnz, curD, pnx, pny, pnz, prevD)) {
+            [i32] x0{/std/math/clamp(convert<i32>(/std/math/floor(prevPos.x)), 0, w - 1)}
+            [i32] y0{/std/math/clamp(convert<i32>(/std/math/floor(prevPos.y)), 0, h - 1)}
+            [i32] x1{/std/math/min(x0 + 1, w - 1)}
+            [i32] y1{/std/math/min(y0 + 1, h - 1)}
+            [f32] fx{/std/math/clamp(prevPos.x - convert<f32>(x0), 0.0f32, 1.0f32)}
+            [f32] fy{/std/math/clamp(prevPos.y - convert<f32>(y0), 0.0f32, 1.0f32)}
+
+            [f32 mut] sumHR{0.0f32}; [f32 mut] sumHG{0.0f32}; [f32 mut] sumHB{0.0f32}
+            [f32 mut] sumM1{0.0f32}; [f32 mut] sumM2{0.0f32}; [f32 mut] sumL{0.0f32}
+            [f32 mut] sumW{0.0f32}
+
+            for([i32 mut] sy{0}; sy <= 1; ++sy) {
+              [i32] qy{if(sy == 0) { y0 } else { y1 }}
+              [f32] wy{if(sy == 0) { 1.0f32 - fy } else { fy }}
+              for([i32 mut] sx{0}; sx <= 1; ++sx) {
+                [i32] qx{if(sx == 0) { x0 } else { x1 }}
+                [f32] wx{if(sx == 0) { 1.0f32 - fx } else { fx }}
+                [f32] bw{wx * wy}
+                [i32] qIdx{qy * w + qx}
+                [i32] q3{qIdx * 3}
+                [i32] q2{qIdx * 2}
+                if(bw > 0.0f32 && svgf_geom_consistent(
+                  cnx, cny, cnz, curD,
+                  history.normalF32[q3], history.normalF32[q3 + 1], history.normalF32[q3 + 2],
+                  history.depthF32[qIdx]
+                )) {
+                  sumHR = sumHR + history.rgbF32[q3] * bw
+                  sumHG = sumHG + history.rgbF32[q3 + 1] * bw
+                  sumHB = sumHB + history.rgbF32[q3 + 2] * bw
+                  sumM1 = sumM1 + history.momentsF32[q2] * bw
+                  sumM2 = sumM2 + history.momentsF32[q2 + 1] * bw
+                  sumL = sumL + history.historyLen[qIdx] * bw
+                  sumW = sumW + bw
+                }
+              }
+            }
+
+            [f32 mut] histR{history.rgbF32[h3]}
+            [f32 mut] histG{history.rgbF32[h3 + 1]}
+            [f32 mut] histB{history.rgbF32[h3 + 2]}
+            [f32 mut] prevMu1{history.momentsF32[h2]}
+            [f32 mut] prevMu2{history.momentsF32[h2 + 1]}
+            [f32 mut] prevLen{history.historyLen[hIdx]}
+            if(sumW > 1.0e-5f32) {
+              [f32] invSW{1.0f32 / sumW}
+              histR = sumHR * invSW
+              histG = sumHG * invSW
+              histB = sumHB * invSW
+              prevMu1 = sumM1 * invSW
+              prevMu2 = sumM2 * invSW
+              prevLen = sumL * invSW
+            }
+
+            [f32] clampedR{/std/math/clamp(histR, loR, hiR)}
+            [f32] clampedG{/std/math/clamp(histG, loG, hiG)}
+            [f32] clampedB{/std/math/clamp(histB, loB, hiB)}
+            [f32] alpha{/std/math/max(aMin, 1.0f32 / (prevLen + 1.0f32))}
+
+            outR = clampedR + (cr - clampedR) * alpha
+            outG = clampedG + (cg - clampedG) * alpha
+            outB = clampedB + (cb - clampedB) * alpha
+            outMu1 = prevMu1 + (curL - prevMu1) * alpha
+            outMu2 = prevMu2 + (curL * curL - prevMu2) * alpha
+            outLen = /std/math/min(prevLen + 1.0f32, 16.0f32)
+          }
+        }
+      }
+
+      nextRgb.push(outR)
+      nextRgb.push(outG)
+      nextRgb.push(outB)
+      nextMoments.push(outMu1)
+      nextMoments.push(outMu2)
+      nextNrm.push(cnx)
+      nextNrm.push(cny)
+      nextNrm.push(cnz)
+      nextDepth.push(curD)
+      nextLen.push(outLen)
+
+      [f32] ws{curFilm.weightSum[idx]}
+      outFilm.rgbR[idx] = outR * ws
+      outFilm.rgbG[idx] = outG * ws
+      outFilm.rgbB[idx] = outB * ws
+      outFilm.weightSum[idx] = ws
+      outFilm.xyzX[idx] = curFilm.xyzX[idx]
+      outFilm.xyzY[idx] = curFilm.xyzY[idx]
+      outFilm.xyzZ[idx] = curFilm.xyzZ[idx]
+      outFilm.albedoR[idx] = curFilm.albedoR[idx]
+      outFilm.albedoG[idx] = curFilm.albedoG[idx]
+      outFilm.albedoB[idx] = curFilm.albedoB[idx]
+      outFilm.normalX[idx] = curFilm.normalX[idx]
+      outFilm.normalY[idx] = curFilm.normalY[idx]
+      outFilm.normalZ[idx] = curFilm.normalZ[idx]
+      outFilm.polarDoLP[idx] = curFilm.polarDoLP[idx]
+      outFilm.polarAoLP[idx] = curFilm.polarAoLP[idx]
+      outFilm.polarDoCP[idx] = curFilm.polarDoCP[idx]
+      outFilm.causticR[idx] = curFilm.causticR[idx]
+      outFilm.causticG[idx] = curFilm.causticG[idx]
+      outFilm.causticB[idx] = curFilm.causticB[idx]
+      outFilm.sampleCount[idx] = outLen
+      outFilm.mean[idx] = outMu1
+      outFilm.m2[idx] = outMu2
+      outFilm.variance[idx] = /std/math/max(0.0f32, outMu2 - outMu1 * outMu1)
+      outFilm.primaryDepth[idx] = curD
+    }
+  }
+
+  history.width = w
+  history.height = h
+  history.valid = true
+  history.prevCamera = curCam
+  history.rgbF32 = nextRgb
+  history.momentsF32 = nextMoments
+  history.normalF32 = nextNrm
+  history.depthF32 = nextDepth
+  history.historyLen = nextLen
+  return(outFilm)
+}

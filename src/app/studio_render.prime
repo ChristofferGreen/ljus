@@ -14,6 +14,7 @@ import<"../render/gpu_wavefront.prime">
 import<"../render/gpu_caustics.prime">
 import<"../render/gpu_denoiser.prime">
 import<"../render/gpu_tonemap.prime">
+import<"../render/svgf_temporal.prime">
 import<"../render/postfx.prime">
 import<"../render/region_state.prime">
 import<"./studio_state.prime">
@@ -39,6 +40,7 @@ LjusRenderBuffers() {
   [public RenderFilm mut] accumFilm{RenderFilm{}}
   [public RenderFilm mut] denoisedFilm{RenderFilm{}}
   [public bool mut] denoisedValid{false}
+  [public SvgfTemporalHistory mut] svgfHistory{SvgfTemporalHistory{}}
   [public CausticAccum mut] causticAccum{CausticAccum{}}
   [public bool mut] hasForwardCaustics{false}
   [public bool mut] beamTraced{false}
@@ -148,6 +150,7 @@ ljus_render_reset([LjusRenderCtrl mut] ctrl, [LjusRenderBuffers mut] buf) {
   ctrl.cameraDirty = false
   ctrl.texDirty = false
   buf.denoisedValid = false
+  svgf_history_reset(buf.svgfHistory)
   buf.beamTraced = false
   buf.areaTraced = false
   buf.hasForwardCaustics = false
@@ -236,7 +239,11 @@ ljus_render_step(
     ctrl.maxSpp = maxSpp
     ctrl.lastHash = fp
     ctrl.region.sppAccum = 0
+    [bool] wasCamDirty{ctrl.cameraDirty}
     ctrl.cameraDirty = false
+    if(needSceneUpload || ctrl.previewW != pw || ctrl.previewH != ph || !wasCamDirty) {
+      svgf_history_reset(buf.svgfHistory)
+    }
     if(needSceneUpload) {
       buf.gpuScene = upload_gpu_scene(sc)
       ctrl.lastSceneEpoch = sceneEpoch
@@ -270,6 +277,15 @@ ljus_render_step(
   render_scene_gpu_spp_batch_ex(sc, buf.gpuScene, cfg, buf.accumFilm, ctrl.region.sppAccum, batch, buf.hasForwardCaustics)
   ctrl.region.sppAccum = ctrl.region.sppAccum + batch
   buf.denoisedValid = false
+
+  if(prefs.denoise && prefs.denoiseStrength > 0.0f32 && ctrl.region.sppAccum <= 8) {
+    [RenderFilm mut] tempFilm{svgf_temporal_accumulate(buf.accumFilm, sc.camera, buf.svgfHistory, 0.1f32)}
+    if(prefs.aovMode == 0) {
+      gpu_filter_camera_film_aov(tempFilm, 3)
+      buf.denoisedFilm = tempFilm
+      buf.denoisedValid = true
+    }
+  }
 
   if(prefs.caustics) {
     if(sc.hasCollimatedBeam && !buf.beamTraced) {

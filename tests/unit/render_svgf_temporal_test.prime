@@ -1,0 +1,232 @@
+// Pure-VM unit tests for SVGF temporal reprojection and accumulation.
+import /std/collections/*
+import /std/math/*
+import<"../../src/math/mat4.prime">
+import<"../../src/render/film_color.prime">
+import<"../../src/render/integrator_wavefront.prime">
+import<"../../src/render/svgf_temporal.prime">
+
+[private return<RenderFilm> effects(heap_alloc)]
+make_uniform_film([i32] w, [i32] h, [Vec3] rgb, [Vec3] nrm, [f32] depth) {
+  [RenderFilm mut] film{film_new(w, h)}
+  for([i32 mut] y{0}; y < h; ++y) {
+    for([i32 mut] x{0}; x < w; ++x) {
+      film_add_sample(
+        film, x, y, rgb,
+        Vec3{1.0f32, 1.0f32, 1.0f32}, nrm,
+        Vec3{0.0f32, 0.0f32, 0.0f32}, Vec3{0.0f32, 0.0f32, 0.0f32},
+        0.0f32, 0.0f32
+      )
+      film.primaryDepth[y * w + x] = depth
+    }
+  }
+  return(film)
+}
+
+[test return<i32> effects(none)]
+test_svgf_reproject_tracks_known_point() {
+  [i32] w{64}
+  [i32] h{64}
+  [RenderCamera] prevCam{RenderCamera{
+    [eye] Vec3{0.0f32, 0.0f32, 5.0f32},
+    [target] Vec3{0.0f32, 0.0f32, 0.0f32},
+    [up] Vec3{0.0f32, 1.0f32, 0.0f32},
+    [fovYDeg] 60.0f32,
+    [aspect] 1.0f32
+  }}
+  [RenderCamera] curCam{RenderCamera{
+    [eye] Vec3{0.5f32, 0.0f32, 5.0f32},
+    [target] Vec3{0.1f32, 0.0f32, 0.0f32},
+    [up] Vec3{0.0f32, 1.0f32, 0.0f32},
+    [fovYDeg] 60.0f32,
+    [aspect] 1.0f32
+  }}
+
+  // World point (0, 0, 0) projects to exact center pixel (31.5, 31.5) in prevCam.
+  // Round-trip identity check with same camera.
+  [Vec2] selfPos{svgf_reproject_pixel(20, 15, w, h, 4.0f32, prevCam, prevCam)}
+  if(/std/math/abs(selfPos.x - 20.0f32) > 0.01f32 || /std/math/abs(selfPos.y - 15.0f32) > 0.01f32) {
+    return(1)
+  }
+
+  // Known point on prevCam's center ray at world origin (0, 0, 0), viewed from curCam.
+  [Vec3] worldP{Vec3{0.0f32, 0.0f32, 0.0f32}}
+  [Vec3] fwd{vec3_normalize(curCam.target.sub(curCam.eye))}
+  [Vec3] right{vec3_normalize(fwd.cross(curCam.up))}
+  [Vec3] up{vec3_normalize(right.cross(fwd))}
+  [Vec3] rel{worldP.sub(curCam.eye)}
+  [f32] z{rel.dot(fwd)}
+  [f32] halfH{/std/math/tan(curCam.fovYDeg * 0.0174532925f32 * 0.5f32)}
+  [f32] halfW{halfH * curCam.aspect}
+  [f32] sx{rel.dot(right) / (z * halfW)}
+  [f32] sy{rel.dot(up) / (z * halfH)}
+  [f32] u{(sx + 1.0f32) * 0.5f32}
+  [f32] v{(1.0f32 - sy) * 0.5f32}
+  [i32] cpx{convert<i32>(u * convert<f32>(w))}
+  [i32] cpy{convert<i32>(v * convert<f32>(h))}
+  [f32] curDepth{vec3_length(worldP.sub(curCam.eye))}
+
+  [Vec2] reproj{svgf_reproject_pixel(cpx, cpy, w, h, curDepth, curCam, prevCam)}
+  if(reproj.x < 0.0f32 || reproj.y < 0.0f32) { return(2) }
+  // Should land near prevCam center (31.5, 31.5), within 1.5 pixels due to integer pixel quantization of cpx.
+  if(/std/math/abs(reproj.x - 31.5f32) > 1.5f32 || /std/math/abs(reproj.y - 31.5f32) > 1.5f32) {
+    return(3)
+  }
+
+  // Sky / invalid depth must return (-1, -1).
+  [Vec2] skyPos{svgf_reproject_pixel(10, 10, w, h, 1.0e20f32, curCam, prevCam)}
+  if(skyPos.x >= 0.0f32 || skyPos.y >= 0.0f32) { return(4) }
+
+  // Point behind prevCam must return (-1, -1).
+  [RenderCamera] oppCam{RenderCamera{
+    [eye] Vec3{0.0f32, 0.0f32, 5.0f32},
+    [target] Vec3{0.0f32, 0.0f32, 10.0f32},
+    [up] Vec3{0.0f32, 1.0f32, 0.0f32},
+    [fovYDeg] 60.0f32,
+    [aspect] 1.0f32
+  }}
+  [Vec2] behind{svgf_reproject_pixel(32, 32, w, h, 5.0f32, prevCam, oppCam)}
+  if(behind.x >= 0.0f32 || behind.y >= 0.0f32) { return(5) }
+  return(0)
+}
+
+[test return<i32> effects(heap_alloc)]
+test_svgf_disocclusion_resets_history() {
+  [i32] w{8}
+  [i32] h{8}
+  [RenderCamera] cam{RenderCamera{
+    [eye] Vec3{0.0f32, 0.0f32, 5.0f32},
+    [target] Vec3{0.0f32, 0.0f32, 0.0f32},
+    [up] Vec3{0.0f32, 1.0f32, 0.0f32},
+    [fovYDeg] 45.0f32,
+    [aspect] 1.0f32
+  }}
+  [SvgfTemporalHistory mut] hist{SvgfTemporalHistory{}}
+  [Vec3] nFront{Vec3{0.0f32, 0.0f32, 1.0f32}}
+  [Vec3] nFlip{Vec3{0.0f32, 0.0f32, -1.0f32}}
+
+  // Frame 1: seed history.
+  [RenderFilm] f1{make_uniform_film(w, h, Vec3{1.0f32, 1.0f32, 1.0f32}, nFront, 4.0f32)}
+  [RenderFilm] o1{svgf_temporal_accumulate(f1, cam, hist, 0.1f32)}
+  if(hist.historyLen[0] != 1.0f32 || !hist.valid) { return(1) }
+
+  // Frame 2: consistent surface -> historyLen grows to 2.0.
+  [RenderFilm] f2{make_uniform_film(w, h, Vec3{1.0f32, 1.0f32, 1.0f32}, nFront, 4.0f32)}
+  [RenderFilm] o2{svgf_temporal_accumulate(f2, cam, hist, 0.1f32)}
+  if(/std/math/abs(hist.historyLen[27] - 2.0f32) > 0.01f32) { return(2) }
+
+  // Frame 3: flip normal at center pixel (3, 3) -> must reset historyLen to 1.0.
+  [RenderFilm mut] f3{make_uniform_film(w, h, Vec3{1.0f32, 1.0f32, 1.0f32}, nFront, 4.0f32)}
+  [i32] cIdx{3 * w + 3}
+  [f32] cWs{f3.weightSum[cIdx]}
+  f3.normalX[cIdx] = nFlip.x * cWs
+  f3.normalY[cIdx] = nFlip.y * cWs
+  f3.normalZ[cIdx] = nFlip.z * cWs
+  [RenderFilm] o3{svgf_temporal_accumulate(f3, cam, hist, 0.1f32)}
+  if(/std/math/abs(hist.historyLen[cIdx] - 1.0f32) > 0.01f32) { return(3) }
+  // Unflipped neighbor should still accumulate to 3.0.
+  if(/std/math/abs(hist.historyLen[0] - 3.0f32) > 0.01f32) { return(4) }
+
+  // Frame 4: depth jump at pixel (5, 5) -> must reset historyLen to 1.0.
+  [RenderFilm mut] f4{make_uniform_film(w, h, Vec3{1.0f32, 1.0f32, 1.0f32}, nFront, 4.0f32)}
+  [i32] dIdx{5 * w + 5}
+  f4.primaryDepth[dIdx] = 6.5f32
+  [RenderFilm] o4{svgf_temporal_accumulate(f4, cam, hist, 0.1f32)}
+  if(/std/math/abs(hist.historyLen[dIdx] - 1.0f32) > 0.01f32) { return(5) }
+  return(0)
+}
+
+[test return<i32> effects(heap_alloc)]
+test_svgf_neighborhood_clamp_kills_ghosting() {
+  [i32] w{6}
+  [i32] h{6}
+  [RenderCamera] cam{RenderCamera{
+    [eye] Vec3{0.0f32, 0.0f32, 5.0f32},
+    [target] Vec3{0.0f32, 0.0f32, 0.0f32},
+    [up] Vec3{0.0f32, 1.0f32, 0.0f32},
+    [fovYDeg] 45.0f32,
+    [aspect] 1.0f32
+  }}
+  [SvgfTemporalHistory mut] hist{SvgfTemporalHistory{}}
+  [Vec3] nFront{Vec3{0.0f32, 0.0f32, 1.0f32}}
+
+  // Frame 1: bright white history (10.0) across the whole frame.
+  [RenderFilm] f1{make_uniform_film(w, h, Vec3{10.0f32, 10.0f32, 10.0f32}, nFront, 4.0f32)}
+  [RenderFilm] o1{svgf_temporal_accumulate(f1, cam, hist, 0.1f32)}
+
+  // Frame 2: sudden shift to uniform dark gray (0.2) -> sigma is 0, so clamped history MUST equal 0.2.
+  [RenderFilm] f2{make_uniform_film(w, h, Vec3{0.2f32, 0.2f32, 0.2f32}, nFront, 4.0f32)}
+  [RenderFilm] o2{svgf_temporal_accumulate(f2, cam, hist, 0.1f32)}
+  [i32] idx{2 * w + 2}
+  [f32] r{o2.rgbR[idx] / o2.weightSum[idx]}
+  if(/std/math/abs(r - 0.2f32) > 0.01f32) { return(1) }
+  if(/std/math/abs(hist.rgbF32[idx * 3] - 0.2f32) > 0.01f32) { return(2) }
+  return(0)
+}
+
+[test return<i32> effects(heap_alloc)]
+test_svgf_reduces_variance_over_6_frames() {
+  [i32] w{8}
+  [i32] h{8}
+  [RenderCamera] cam{RenderCamera{
+    [eye] Vec3{0.0f32, 0.0f32, 5.0f32},
+    [target] Vec3{0.0f32, 0.0f32, 0.0f32},
+    [up] Vec3{0.0f32, 1.0f32, 0.0f32},
+    [fovYDeg] 45.0f32,
+    [aspect] 1.0f32
+  }}
+  [SvgfTemporalHistory mut] hist{SvgfTemporalHistory{}}
+  [Vec3] nFront{Vec3{0.0f32, 0.0f32, 1.0f32}}
+  [f32] baseVal{1.0f32}
+
+  [f32 mut] singleVarSum{0.0f32}
+  [f32 mut] lastOutVar{0.0f32}
+
+  for([i32 mut] f{0}; f < 6; ++f) {
+    [RenderFilm mut] film{film_new(w, h)}
+    [f32 mut] frameSum{0.0f32}
+    [f32 mut] frameSq{0.0f32}
+    for([i32 mut] y{0}; y < h; ++y) {
+      for([i32 mut] x{0}; x < w; ++x) {
+        // Deterministic zero-mean spatial+temporal noise around baseVal = 1.0.
+        [i32] hRaw{x * 733 + y * 1511 + f * 3137 + x * y * 97 + x * f * 193 + y * f * 257}
+        [i32] hPos{if(hRaw < 0) { -hRaw } else { hRaw }}
+        [i32] bucket{hPos - (hPos / 101) * 101}
+        [f32] noise{(convert<f32>(bucket) / 50.0f32 - 1.0f32) * 0.45f32}
+        [f32] v{baseVal + noise}
+        film_add_sample(
+          film, x, y, Vec3{v, v, v},
+          Vec3{1.0f32, 1.0f32, 1.0f32}, nFront,
+          Vec3{0.0f32, 0.0f32, 0.0f32}, Vec3{0.0f32, 0.0f32, 0.0f32},
+          0.0f32, 0.0f32
+        )
+        film.primaryDepth[y * w + x] = 4.0f32
+        frameSum = frameSum + v
+        frameSq = frameSq + v * v
+      }
+    }
+    [f32] invN{1.0f32 / convert<f32>(w * h)}
+    [f32] fm{frameSum * invN}
+    [f32] fv{/std/math/max(0.0f32, frameSq * invN - fm * fm)}
+    singleVarSum = singleVarSum + fv
+
+    [RenderFilm] outF{svgf_temporal_accumulate(film, cam, hist, 0.1f32)}
+    if(f == 5) {
+      [f32 mut] oSum{0.0f32}
+      [f32 mut] oSq{0.0f32}
+      for([i32 mut] i{0}; i < w * h; ++i) {
+        [f32] r{outF.rgbR[i] / outF.weightSum[i]}
+        oSum = oSum + r
+        oSq = oSq + r * r
+      }
+      [f32] om{oSum * invN}
+      lastOutVar = /std/math/max(0.0f32, oSq * invN - om * om)
+    }
+  }
+
+  [f32] avgSingleVar{singleVarSum / 6.0f32}
+  if(avgSingleVar <= 0.01f32) { return(1) }
+  if(lastOutVar * 2.0f32 >= avgSingleVar) { return(2) }
+  if(/std/math/abs(hist.historyLen[27] - 6.0f32) > 0.01f32) { return(3) }
+  return(0)
+}
