@@ -235,8 +235,8 @@ studio_draw_ui(
     canvas.text(px0, ry + 13.5, 10.5, 500, c_text_dim(), TextAlign.left, "Preview")
     [f64] rx{px0 + 52.0}
     [f64] rbw{(rw - 56.0) * 0.5}
-    ui_button(canvas, hits, rx, ry, rbw, 20.0, "Fast 240", StudioAction.resFast, !prefs.resHd, false)
-    ui_button(canvas, hits, rx + rbw + 4.0, ry, rbw, 20.0, "HD 384", StudioAction.resHd, prefs.resHd, false)
+    ui_button(canvas, hits, rx, ry, rbw, 20.0, "Fast 480", StudioAction.resFast, !prefs.resHd, false)
+    ui_button(canvas, hits, rx + rbw + 4.0, ry, rbw, 20.0, "HD 800", StudioAction.resHd, prefs.resHd, false)
     ry = ry + 26.0
 
     canvas.text(px0, ry + 13.5, 10.5, 500, c_text_dim(), TextAlign.left, "SPP")
@@ -274,7 +274,7 @@ studio_draw_ui(
       t1.append("   ·   Inst: "); t1.appendI64(convert<i64>(sc.tlas.instances.count()))
       [String mut] t2{stringFrom("Mats: ")}; t2.appendI64(convert<i64>(sc.materials.count()))
       t2.append("   ·   Lights: "); t2.appendI64(convert<i64>(sc.lights.count()))
-      [String mut] t3{stringFrom("Beam: ")}; t3.append(if(sc.hasCollimatedBeam) { "Active" } else { "Off" })
+      [String mut] t3{stringFrom("Beam: ")}; t3.append(if(sc.hasCollimatedBeam) { "On" } else { "Off" })
       t3.append("   ·   HDRI: "); t3.append(if(sc.envMap.enabled) { "Loaded" } else { "Sky" })
       canvas.text(px0, cy + 38.0, 10.5, 500, c_text(), TextAlign.left, t1)
       canvas.text(px0, cy + 56.0, 10.5, 500, c_text(), TextAlign.left, t2)

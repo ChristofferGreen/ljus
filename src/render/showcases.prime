@@ -286,11 +286,15 @@ build_ljus_preset_scene([StringView] name, [f32] aspect) {
   if(sh_eq(name, "atelier")) {
     [RenderScene mut] sc{build_spectral_atelier_scene()}
     sc.camera.aspect = asp
+    sc.hasCollimatedBeam = true
+    sc.collimatedBeam = spectral_atelier_default_beam()
     return(sc)
   }
   if(sh_eq(name, "newton-prism")) {
     [RenderScene mut] sc{build_newton_prism_scene()}
     sc.camera.aspect = asp
+    sc.hasCollimatedBeam = true
+    sc.collimatedBeam = newton_prism_default_beam()
     return(sc)
   }
   if(sh_eq(name, "bokeh-hdri")) {

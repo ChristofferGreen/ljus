@@ -20,8 +20,8 @@ import<"./studio_state.prime">
 LjusRenderCtrl() {
   [public RenderRegionState mut] region{RenderRegionState{}}
   [public bool mut] timerRunning{false}
-  [public i32 mut] previewW{240}
-  [public i32 mut] previewH{150}
+  [public i32 mut] previewW{480}
+  [public i32 mut] previewH{300}
   [public i32 mut] maxSpp{64}
   [public u64 mut] lastHash{0u64}
   [bool mut] initialized{false}
@@ -161,7 +161,7 @@ ljus_render_step(
   if(!fullMode && !ctrl.region.active) { return(false) }
 
   [f32] aspect{/std/math/max(0.25f32, sc.camera.aspect)}
-  [i32 mut] baseW{if(prefs.resHd) { 384 } else { 240 }}
+  [i32 mut] baseW{if(prefs.resHd) { 800 } else { 480 }}
   if(!fullMode) {
     [f32] scale{0.45f32 + 0.55f32 * /std/math/clamp(ctrl.region.quality, 0.0f32, 1.0f32)}
     baseW = /std/math/max(128, convert<i32>(convert<f32>(baseW) * scale))
