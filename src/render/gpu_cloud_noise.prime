@@ -1,0 +1,181 @@
+// Precomputed Tileable 3D Perlin-Worley & 3D Worley Erosion Noise Generator (Metal [compute]).
+// 100% Pure PrimeStruct, zero bitwise ops, zero structs/vectors/AddressOfLocal inside [compute]
+// kernels so Apple Metal 3.0 lowers every kernel natively with cpu_fallbacks=0.
+//
+// Pure domain module (zero /std/ui/* or FFI imports) so primec --test runs on the VM.
+import /std/collections/*
+import /std/math/*
+
+[public return<i32> effects(none)] GCN_SHAPE_SIZE() { return(64) }
+[public return<i32> effects(none)] GCN_DETAIL_SIZE() { return(32) }
+[public return<i32> effects(none)] gcn_shape_voxel_count() { return(64 * 64 * 64) }
+[public return<i32> effects(none)] gcn_shape_float_count() { return(64 * 64 * 64 * 4) }
+[public return<i32> effects(none)] gcn_detail_voxel_count() { return(32 * 32 * 32) }
+[public return<i32> effects(none)] gcn_detail_float_count() { return(32 * 32 * 32 * 3) }
+
+[public return<f32> effects(none)]
+gcn_remap([f32] v, [f32] lo, [f32] hi, [f32] nlo, [f32] nhi) {
+  [f32] denom{/std/gpu/max(1.0e-5f32, hi - lo)}
+  return(nlo + (v - lo) / denom * (nhi - nlo))
+}
+
+[public return<i32> effects(none)]
+gcn_wrap_i([i32] v, [i32] p) {
+  [i32] q{v / p}
+  [i32 mut] r{v - q * p}
+  if(r < 0) { r = r + p }
+  return(r)
+}
+
+[private return<f32> effects(none)]
+gcn_h3([i32] ix, [i32] iy, [i32] iz, [f32] salt) {
+  [f32] s{/std/gpu/sin(convert<f32>(ix) * 127.1f32 + convert<f32>(iy) * 311.7f32 + convert<f32>(iz) * 74.7f32 + salt * 19.37f32) * 43758.5453f32}
+  return(s - /std/gpu/floor(s))
+}
+
+[private return<f32> effects(none)]
+gcn_fade([f32] t) {
+  return(t * t * t * (t * (t * 6.0f32 - 15.0f32) + 10.0f32))
+}
+
+[private return<f32> effects(none)]
+gcn_grad3([i32] ix, [i32] iy, [i32] iz, [f32] dx, [f32] dy, [f32] dz, [f32] salt) {
+  [f32] gx{gcn_h3(ix, iy, iz, salt) * 2.0f32 - 1.0f32}
+  [f32] gy{gcn_h3(ix, iy, iz, salt + 13.71f32) * 2.0f32 - 1.0f32}
+  [f32] gz{gcn_h3(ix, iy, iz, salt + 37.93f32) * 2.0f32 - 1.0f32}
+  [f32] invL{1.0f32 / /std/gpu/sqrt(gx * gx + gy * gy + gz * gz + 1.0e-5f32)}
+  return((gx * dx + gy * dy + gz * dz) * invL)
+}
+
+// Seamless tileable 3D inverted Worley cellular F1 noise in [0, 1].
+[private return<f32> effects(none)]
+gcn_worley3_tileable([f32] ux, [f32] uy, [f32] uz, [i32] freq, [f32] salt) {
+  [f32] ff{convert<f32>(freq)}
+  [f32] px{ux * ff}; [f32] py{uy * ff}; [f32] pz{uz * ff}
+  [f32] fcx{/std/gpu/floor(px)}; [f32] fcy{/std/gpu/floor(py)}; [f32] fcz{/std/gpu/floor(pz)}
+  [i32] cx{convert<i32>(fcx)}; [i32] cy{convert<i32>(fcy)}; [i32] cz{convert<i32>(fcz)}
+  [f32 mut] minD2{9.0f32}
+  for([i32 mut] dz{-1}; dz <= 1; ++dz) {
+    [i32] wz{gcn_wrap_i(cz + dz, freq)}
+    [f32] oz0{convert<f32>(cz + dz) - pz}
+    for([i32 mut] dy{-1}; dy <= 1; ++dy) {
+      [i32] wy{gcn_wrap_i(cy + dy, freq)}
+      [f32] oy0{convert<f32>(cy + dy) - py}
+      for([i32 mut] dx{-1}; dx <= 1; ++dx) {
+        [i32] wx{gcn_wrap_i(cx + dx, freq)}
+        [f32] ox{convert<f32>(cx + dx) + gcn_h3(wx, wy, wz, salt) - px}
+        [f32] oy{oy0 + gcn_h3(wx, wy, wz, salt + 17.31f32)}
+        [f32] oz{oz0 + gcn_h3(wx, wy, wz, salt + 41.73f32)}
+        [f32] d2{ox * ox + oy * oy + oz * oz}
+        if(d2 < minD2) { minD2 = d2 }
+      }
+    }
+  }
+  return(/std/gpu/clamp(1.0f32 - /std/gpu/sqrt(minD2), 0.0f32, 1.0f32))
+}
+
+// Seamless tileable 3D gradient Perlin noise in [0, 1].
+[private return<f32> effects(none)]
+gcn_perlin3_tileable([f32] ux, [f32] uy, [f32] uz, [i32] freq, [f32] salt) {
+  [f32] ff{convert<f32>(freq)}
+  [f32] px{ux * ff}; [f32] py{uy * ff}; [f32] pz{uz * ff}
+  [f32] fcx{/std/gpu/floor(px)}; [f32] fcy{/std/gpu/floor(py)}; [f32] fcz{/std/gpu/floor(pz)}
+  [i32] ix0{gcn_wrap_i(convert<i32>(fcx), freq)}; [i32] ix1{gcn_wrap_i(ix0 + 1, freq)}
+  [i32] iy0{gcn_wrap_i(convert<i32>(fcy), freq)}; [i32] iy1{gcn_wrap_i(iy0 + 1, freq)}
+  [i32] iz0{gcn_wrap_i(convert<i32>(fcz), freq)}; [i32] iz1{gcn_wrap_i(iz0 + 1, freq)}
+  [f32] lx{px - fcx}; [f32] ly{py - fcy}; [f32] lz{pz - fcz}
+  [f32] fx{gcn_fade(lx)}; [f32] fy{gcn_fade(ly)}; [f32] fz{gcn_fade(lz)}
+
+  [f32] n000{gcn_grad3(ix0, iy0, iz0, lx, ly, lz, salt)}
+  [f32] n100{gcn_grad3(ix1, iy0, iz0, lx - 1.0f32, ly, lz, salt)}
+  [f32] n010{gcn_grad3(ix0, iy1, iz0, lx, ly - 1.0f32, lz, salt)}
+  [f32] n110{gcn_grad3(ix1, iy1, iz0, lx - 1.0f32, ly - 1.0f32, lz, salt)}
+  [f32] n001{gcn_grad3(ix0, iy0, iz1, lx, ly, lz - 1.0f32, salt)}
+  [f32] n101{gcn_grad3(ix1, iy0, iz1, lx - 1.0f32, ly, lz - 1.0f32, salt)}
+  [f32] n011{gcn_grad3(ix0, iy1, iz1, lx, ly - 1.0f32, lz - 1.0f32, salt)}
+  [f32] n111{gcn_grad3(ix1, iy1, iz1, lx - 1.0f32, ly - 1.0f32, lz - 1.0f32, salt)}
+
+  [f32] x00{n000 + (n100 - n000) * fx}; [f32] x10{n010 + (n110 - n010) * fx}
+  [f32] x01{n001 + (n101 - n001) * fx}; [f32] x11{n011 + (n111 - n011) * fx}
+  [f32] y0{x00 + (x10 - x00) * fy}; [f32] y1{x01 + (x11 - x01) * fy}
+  return(/std/gpu/clamp((y0 + (y1 - y0) * fz) * 0.5f32 + 0.5f32, 0.0f32, 1.0f32))
+}
+
+[private return<f32> effects(none)]
+gcn_perlin_fbm3([f32] ux, [f32] uy, [f32] uz, [i32] baseFreq, [f32] salt) {
+  [f32] o0{gcn_perlin3_tileable(ux, uy, uz, baseFreq, salt)}
+  [f32] o1{gcn_perlin3_tileable(ux, uy, uz, baseFreq * 2, salt + 31.0f32)}
+  [f32] o2{gcn_perlin3_tileable(ux, uy, uz, baseFreq * 4, salt + 67.0f32)}
+  [f32] o3{gcn_perlin3_tileable(ux, uy, uz, baseFreq * 8, salt + 113.0f32)}
+  [f32] sum{(o0 * 0.50f32 + o1 * 0.25f32 + o2 * 0.125f32 + o3 * 0.0625f32) / 0.9375f32}
+  // Gently expand mid-range contrast so Perlin-Worley carves crisp billowy domes.
+  return(/std/gpu/clamp((sum - 0.5f32) * 1.65f32 + 0.55f32, 0.0f32, 1.0f32))
+}
+
+// Kernel: Generate tileable 64^3 4-channel Perlin-Worley shape texture.
+// R = Perlin-Worley base, G = Worley freq 4, B = Worley freq 8, A = Worley freq 16.
+[compute workgroup_size(64, 1, 1)]
+/gpu_gen_cloud_shape_3d([Buffer<f32>] outShapeF32, [i32] size) {
+  [i32] gid{/std/gpu/global_id_x()}
+  [i32] total{size * size * size}
+  if(gid >= total) { return() }
+  [i32] s2{size * size}
+  [i32] iz{gid / s2}
+  [i32] rem{gid - iz * s2}
+  [i32] iy{rem / size}
+  [i32] ix{rem - iy * size}
+  [f32] invN{1.0f32 / convert<f32>(size)}
+  [f32] ux{(convert<f32>(ix) + 0.5f32) * invN}
+  [f32] uy{(convert<f32>(iy) + 0.5f32) * invN}
+  [f32] uz{(convert<f32>(iz) + 0.5f32) * invN}
+
+  [f32] w4{gcn_worley3_tileable(ux, uy, uz, 4, 11.0f32)}
+  [f32] w8{gcn_worley3_tileable(ux, uy, uz, 8, 29.0f32)}
+  [f32] w16{gcn_worley3_tileable(ux, uy, uz, 16, 53.0f32)}
+  [f32] pFbm{gcn_perlin_fbm3(ux, uy, uz, 4, 7.0f32)}
+  [f32] pw{/std/gpu/clamp(gcn_remap(pFbm, 1.0f32 - w4, 1.0f32, 0.0f32, 1.0f32), 0.0f32, 1.0f32)}
+
+  [i32] o{gid * 4}
+  /std/gpu/buffer_store(outShapeF32, o, pw)
+  /std/gpu/buffer_store(outShapeF32, o + 1, w4)
+  /std/gpu/buffer_store(outShapeF32, o + 2, w8)
+  /std/gpu/buffer_store(outShapeF32, o + 3, w16)
+}
+
+// Kernel: Generate tileable 32^3 3-channel inverted Worley erosion detail texture.
+// R = Worley freq 4, G = Worley freq 8, B = Worley freq 16.
+[compute workgroup_size(64, 1, 1)]
+/gpu_gen_cloud_detail_3d([Buffer<f32>] outDetailF32, [i32] size) {
+  [i32] gid{/std/gpu/global_id_x()}
+  [i32] total{size * size * size}
+  if(gid >= total) { return() }
+  [i32] s2{size * size}
+  [i32] iz{gid / s2}
+  [i32] rem{gid - iz * s2}
+  [i32] iy{rem / size}
+  [i32] ix{rem - iy * size}
+  [f32] invN{1.0f32 / convert<f32>(size)}
+  [f32] ux{(convert<f32>(ix) + 0.5f32) * invN}
+  [f32] uy{(convert<f32>(iy) + 0.5f32) * invN}
+  [f32] uz{(convert<f32>(iz) + 0.5f32) * invN}
+
+  [f32] w4{gcn_worley3_tileable(ux, uy, uz, 4, 101.0f32)}
+  [f32] w8{gcn_worley3_tileable(ux, uy, uz, 8, 149.0f32)}
+  [f32] w16{gcn_worley3_tileable(ux, uy, uz, 16, 197.0f32)}
+
+  [i32] o{gid * 3}
+  /std/gpu/buffer_store(outDetailF32, o, w4)
+  /std/gpu/buffer_store(outDetailF32, o + 1, w8)
+  /std/gpu/buffer_store(outDetailF32, o + 2, w16)
+}
+
+// Host helper: generate both 3D noise textures on Metal GPU and read back for tests/inspection.
+[public return<void> effects(heap_alloc, gpu_dispatch)]
+generate_cloud_noise_gpu([vector<f32> mut] shapeOut, [vector<f32> mut] detailOut) {
+  [Buffer<f32>] sBuf{/std/gpu/buffer<f32>(gcn_shape_float_count())}
+  [Buffer<f32>] dBuf{/std/gpu/buffer<f32>(gcn_detail_float_count())}
+  /std/gpu/dispatch(/gpu_gen_cloud_shape_3d, gcn_shape_voxel_count(), 1, 1, sBuf, GCN_SHAPE_SIZE())
+  /std/gpu/dispatch(/gpu_gen_cloud_detail_3d, gcn_detail_voxel_count(), 1, 1, dBuf, GCN_DETAIL_SIZE())
+  shapeOut = /std/gpu/readback_vector(sBuf)
+  detailOut = /std/gpu/readback_vector(dBuf)
+}
