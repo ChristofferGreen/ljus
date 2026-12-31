@@ -4,3 +4,6 @@ build/
 *.dSYM/
 .DS_Store
 .worktrees/
+.ps/
+__pycache__/
+*.pyc

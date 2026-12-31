@@ -1,0 +1,266 @@
+// Progressive GPU spectral raytracing & Render Region controller for Ljus.app.
+import /std/collections/*
+import /std/gfx/viewport/*
+import /std/math/*
+import /std/text/*
+import /std/ui/native/*
+import<"../gfx/viewport.prime">
+import<"../render/film_color.prime">
+import<"../render/integrator_wavefront.prime">
+import<"../render/prism_caustics.prime">
+import<"../render/gpu_scene.prime">
+import<"../render/gpu_wavefront.prime">
+import<"../render/gpu_caustics.prime">
+import<"../render/gpu_denoiser.prime">
+import<"../render/gpu_tonemap.prime">
+import<"../render/region_state.prime">
+import<"./studio_state.prime">
+
+[public struct]
+LjusRenderCtrl() {
+  [public RenderRegionState mut] region{RenderRegionState{}}
+  [public bool mut] timerRunning{false}
+  [public i32 mut] previewW{240}
+  [public i32 mut] previewH{150}
+  [public i32 mut] maxSpp{64}
+  [public u64 mut] lastHash{0u64}
+  [bool mut] initialized{false}
+  [public i32 mut] gpuTexToken{0i32}
+  [public bool mut] texDirty{false}
+}
+
+[public struct]
+LjusRenderBuffers() {
+  [public GpuScene mut] gpuScene{GpuScene{}}
+  [public RenderFilm mut] accumFilm{RenderFilm{}}
+  [public CausticAccum mut] causticAccum{CausticAccum{}}
+  [public bool mut] hasForwardCaustics{false}
+  [public bool mut] beamTraced{false}
+  [public bool mut] areaTraced{false}
+  [public vector<i32> mut] rgbaBytes{vector<i32>()}
+}
+
+[private return<RenderFilm> effects(heap_alloc)]
+ljr_clone_film([RenderFilm] src) {
+  [i32] npix{src.width * src.height}
+  [RenderFilm mut] dst{film_new(src.width, src.height)}
+  for([i32 mut] i{0}; i < npix; ++i) {
+    dst.rgbR[i] = src.rgbR[i]
+    dst.rgbG[i] = src.rgbG[i]
+    dst.rgbB[i] = src.rgbB[i]
+    dst.weightSum[i] = src.weightSum[i]
+    dst.xyzX[i] = src.xyzX[i]
+    dst.xyzY[i] = src.xyzY[i]
+    dst.xyzZ[i] = src.xyzZ[i]
+    dst.albedoR[i] = src.albedoR[i]
+    dst.albedoG[i] = src.albedoG[i]
+    dst.albedoB[i] = src.albedoB[i]
+    dst.normalX[i] = src.normalX[i]
+    dst.normalY[i] = src.normalY[i]
+    dst.normalZ[i] = src.normalZ[i]
+    dst.causticR[i] = src.causticR[i]
+    dst.causticG[i] = src.causticG[i]
+    dst.causticB[i] = src.causticB[i]
+    dst.sampleCount[i] = src.sampleCount[i]
+    dst.mean[i] = src.mean[i]
+    dst.m2[i] = src.m2[i]
+    dst.variance[i] = src.variance[i]
+    dst.primaryDepth[i] = src.primaryDepth[i]
+  }
+  return(dst)
+}
+
+[private return<void> effects(none)]
+ljr_add_caustic_accum([CausticAccum mut] dst, [CausticAccum] src) {
+  if(dst.width != src.width || dst.height != src.height) { return() }
+  [i32] n{dst.width * dst.height}
+  for([i32 mut] i{0}; i < n; ++i) {
+    dst.r[i] = dst.r[i] + src.r[i]
+    dst.g[i] = dst.g[i] + src.g[i]
+    dst.b[i] = dst.b[i] + src.b[i]
+  }
+  dst.hits = dst.hits + src.hits
+}
+
+[private return<u64> effects(none)]
+ljr_mix([u64] h, [i32] v) {
+  return(h * 1099511628211u64 + convert<u64>(v + 1000000) + 14695981039346656037u64)
+}
+
+[private return<u64> effects(none)]
+ljr_mix_f([u64] h, [f32] f) {
+  return(ljr_mix(h, convert<i32>(f * 200.0f32)))
+}
+
+[public return<u64> effects(none)]
+ljus_render_fingerprint(
+  [RenderScene] sc, [i32] sceneEpoch, [bool] fullMode,
+  [RenderRegionState] reg, [i32] pw, [i32] ph, [StudioPrefs] prefs
+) {
+  [u64 mut] h{14695981039346656037u64}
+  h = ljr_mix(h, sceneEpoch)
+  h = ljr_mix_f(h, sc.camera.eye.x)
+  h = ljr_mix_f(h, sc.camera.eye.y)
+  h = ljr_mix_f(h, sc.camera.eye.z)
+  h = ljr_mix_f(h, sc.camera.target.x)
+  h = ljr_mix_f(h, sc.camera.target.y)
+  h = ljr_mix_f(h, sc.camera.target.z)
+  h = ljr_mix_f(h, sc.camera.fovYDeg)
+  h = ljr_mix_f(h, sc.camera.aspect)
+  h = ljr_mix_f(h, sc.camera.apertureRadius)
+  h = ljr_mix_f(h, sc.camera.focusDistance)
+  h = ljr_mix(h, sc.camera.apertureBlades)
+  h = ljr_mix_f(h, sc.camera.anamorphicRatio)
+  h = ljr_mix(h, if(fullMode) { 1 } else { 0 })
+  h = ljr_mix(h, pw)
+  h = ljr_mix(h, ph)
+  h = ljr_mix(h, prefs.targetSpp)
+  h = ljr_mix(h, prefs.maxBounces)
+  h = ljr_mix(h, if(prefs.caustics) { 1 } else { 0 })
+  h = ljr_mix(h, if(sc.envMap.enabled) { 1 } else { 0 })
+  if(!fullMode) {
+    h = ljr_mix_f(h, reg.u0)
+    h = ljr_mix_f(h, reg.v0)
+    h = ljr_mix_f(h, reg.u1)
+    h = ljr_mix_f(h, reg.v1)
+  }
+  return(h)
+}
+
+[public return<void> effects(heap_alloc)]
+ljus_render_reset([LjusRenderCtrl mut] ctrl, [LjusRenderBuffers mut] buf) {
+  ctrl.region.sppAccum = 0
+  ctrl.initialized = false
+  ctrl.texDirty = false
+  buf.beamTraced = false
+  buf.areaTraced = false
+  buf.hasForwardCaustics = false
+  buf.rgbaBytes = vector<i32>()
+}
+
+// Re-tonemaps the existing accumulated film (fast, no raytracing reset) when Exposure or Denoise toggles.
+[public return<void> effects(heap_alloc, gpu_dispatch)]
+ljus_render_retonemap([LjusRenderCtrl mut] ctrl, [LjusRenderBuffers mut] buf, [StudioPrefs] prefs) {
+  if(!ctrl.initialized || ctrl.region.sppAccum <= 0) { return() }
+  [RenderFilm mut] disp{ljr_clone_film(buf.accumFilm)}
+  if(prefs.denoise) {
+    gpu_filter_camera_film_aov(disp, 3)
+  }
+  if(buf.beamTraced || buf.areaTraced) {
+    caustic_accum_merge_into_film(disp, buf.causticAccum)
+  }
+  buf.rgbaBytes = film_to_rgba8_bytes_gpu(disp, prefs.exposure, true)
+  ctrl.texDirty = true
+}
+
+[public return<bool> effects(heap_alloc, gpu_dispatch)]
+ljus_render_step(
+  [RenderScene] sc, [i32] sceneEpoch, [bool] fullMode,
+  [StudioPrefs] prefs, [LjusRenderCtrl mut] ctrl, [LjusRenderBuffers mut] buf
+) {
+  if(!fullMode && !ctrl.region.active) { return(false) }
+
+  [f32] aspect{/std/math/max(0.25f32, sc.camera.aspect)}
+  [i32 mut] baseW{if(prefs.resHd) { 384 } else { 240 }}
+  if(!fullMode) {
+    [f32] scale{0.45f32 + 0.55f32 * /std/math/clamp(ctrl.region.quality, 0.0f32, 1.0f32)}
+    baseW = /std/math/max(128, convert<i32>(convert<f32>(baseW) * scale))
+  }
+  [i32] pw{/std/math/max(64, baseW)}
+  [i32] ph{/std/math/max(48, convert<i32>(convert<f32>(pw) / aspect + 0.5f32))}
+  [i32] maxSpp{/std/math/max(1, prefs.targetSpp)}
+
+  [u64] fp{ljus_render_fingerprint(sc, sceneEpoch, fullMode, ctrl.region, pw, ph, prefs)}
+  if(!ctrl.initialized || fp != ctrl.lastHash || ctrl.previewW != pw || ctrl.previewH != ph) {
+    ctrl.previewW = pw
+    ctrl.previewH = ph
+    ctrl.maxSpp = maxSpp
+    ctrl.lastHash = fp
+    ctrl.region.sppAccum = 0
+    ctrl.initialized = true
+    buf.gpuScene = upload_gpu_scene(sc)
+    buf.hasForwardCaustics = prefs.caustics && (sc.hasCollimatedBeam || (buf.gpuScene.hasGlassBounds && buf.gpuScene.lightCount > 0))
+    buf.accumFilm = film_new(pw, ph)
+    buf.causticAccum = caustic_accum_new(pw, ph)
+    buf.beamTraced = false
+    buf.areaTraced = false
+  }
+
+  if(ctrl.region.sppAccum >= ctrl.maxSpp) { return(false) }
+
+  [i32] remaining{ctrl.maxSpp - ctrl.region.sppAccum}
+  [i32] batch{/std/math/min(remaining, if(ctrl.region.sppAccum < 4) { 2 } else { 4 })}
+
+  [RenderConfig mut] cfg{RenderConfig{
+    [width] pw, [height] ph, [spp] batch, [maxBounces] /std/math/max(2, prefs.maxBounces),
+    [baseSeed] 4242u64, [useAgx] true, [exposure] prefs.exposure
+  }}
+  if(!fullMode) {
+    cfg.useRegion = true
+    cfg.regX0 = /std/math/clamp(convert<i32>(ctrl.region.u0 * convert<f32>(pw)), 0, pw - 1)
+    cfg.regY0 = /std/math/clamp(convert<i32>(ctrl.region.v0 * convert<f32>(ph)), 0, ph - 1)
+    cfg.regX1 = /std/math/clamp(convert<i32>(ctrl.region.u1 * convert<f32>(pw)), cfg.regX0, pw - 1)
+    cfg.regY1 = /std/math/clamp(convert<i32>(ctrl.region.v1 * convert<f32>(ph)), cfg.regY0, ph - 1)
+  }
+
+  render_scene_gpu_spp_batch_ex(sc, buf.gpuScene, cfg, buf.accumFilm, ctrl.region.sppAccum, batch, buf.hasForwardCaustics)
+  ctrl.region.sppAccum = ctrl.region.sppAccum + batch
+
+  if(prefs.caustics) {
+    if(sc.hasCollimatedBeam && !buf.beamTraced) {
+      [CausticAccum mut] beamAcc{trace_spectral_caustic_beam_to_accum_gpu(sc, buf.gpuScene, sc.collimatedBeam, buf.accumFilm, 180000, 9101u64)}
+      gpu_smooth_caustic_accum(buf.accumFilm, beamAcc)
+      ljr_add_caustic_accum(buf.causticAccum, beamAcc)
+      buf.beamTraced = true
+    }
+    if(buf.gpuScene.hasGlassBounds && buf.gpuScene.lightCount > 0 && !buf.areaTraced) {
+      [CausticAccum mut] areaAcc{trace_area_light_caustics_to_accum_gpu(sc, buf.gpuScene, buf.accumFilm, 80000, 7101u64)}
+      gpu_smooth_arealight_caustic_accum(buf.accumFilm, areaAcc, 3)
+      ljr_add_caustic_accum(buf.causticAccum, areaAcc)
+      buf.areaTraced = true
+    }
+  }
+
+  [RenderFilm mut] disp{ljr_clone_film(buf.accumFilm)}
+  if(prefs.denoise) {
+    gpu_filter_camera_film_aov(disp, 3)
+  }
+  if(buf.beamTraced || buf.areaTraced) {
+    caustic_accum_merge_into_film(disp, buf.causticAccum)
+  }
+  buf.rgbaBytes = film_to_rgba8_bytes_gpu(disp, prefs.exposure, true)
+  ctrl.texDirty = true
+  return(true)
+}
+
+[public return<void> effects(heap_alloc, ffi)]
+ljus_render_sync_tex([LjusViewport] vp, [LjusRenderCtrl mut] ctrl, [LjusRenderBuffers] buf) {
+  if(!ctrl.texDirty || !vp.isValid()) { return() }
+  if(buf.rgbaBytes.count() != ctrl.previewW * ctrl.previewH * 4) { return() }
+  if(ctrl.gpuTexToken > 0i32) {
+    vp.destroyTexture(ctrl.gpuTexToken)
+    ctrl.gpuTexToken = 0i32
+  }
+  [vector<u8> mut] u8Buf{vector<u8>()}
+  for([i32 mut] i{0}; i < buf.rgbaBytes.count(); ++i) {
+    u8Buf.push(convert<u8>(buf.rgbaBytes[i]))
+  }
+  [Texture] t{vp.textureFromRgba8(u8Buf.slice(), ctrl.previewW, ctrl.previewH)}
+  if(t.token > 0i32) {
+    ctrl.gpuTexToken = t.token
+  }
+  ctrl.texDirty = false
+}
+
+[public return<void> effects(ffi)]
+ljus_render_sync_timer([LjusRenderCtrl mut] ctrl, [bool] fullMode, [bool] isHeadless, [i32] tickCmd) {
+  [bool] want{(fullMode || ctrl.region.active) && !isHeadless}
+  if(want && !ctrl.timerRunning) {
+    ps_ui_timer_set(33i32, tickCmd)
+    ctrl.timerRunning = true
+  }
+  if(!want && ctrl.timerRunning) {
+    ps_ui_timer_set(0i32, 0i32)
+    ctrl.timerRunning = false
+  }
+}

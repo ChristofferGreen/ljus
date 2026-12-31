@@ -1,0 +1,314 @@
+// Pure-domain data types, action IDs, layout metrics, and preview mesh builder for Ljus.app.
+import /std/collections/*
+import /std/gfx/viewport/*
+import /std/math/*
+import /std/text/*
+import /std/ui/canvas/*
+import<"../math/mat4.prime">
+import<"../render/bvh_cwbvh.prime">
+import<"../render/bsdf_layered.prime">
+import<"../render/integrator_wavefront.prime">
+import<"../render/region_state.prime">
+import<"../io/scene_helpers.prime">
+
+[public enum]
+StudioAction() {
+  none,
+  openScene,
+  saveScene,
+  loadHdri,
+  renderToFile,
+  quit,
+
+  modeShaded,
+  modeRaytraced,
+  toggleRegion,
+  toggleInspector,
+  frameScene,
+  restartRender,
+  stepRender,
+
+  presetAtelier,
+  presetNewtonPrism,
+  presetBokehHdri,
+  presetGlassSphere,
+  presetCornellBox,
+  presetIridescentSilk,
+  presetAnamorphicStudio,
+
+  camFovDec,
+  camFovInc,
+  exposureDec,
+  exposureInc,
+  apertureDec,
+  apertureInc,
+  focusDec,
+  focusInc,
+  bladesCircle,
+  bladesHex,
+  bladesOct,
+  anamorphic1x,
+  anamorphic2x,
+  toggleStudioHdri,
+
+  resFast,
+  resHd,
+  spp16,
+  spp64,
+  spp256,
+  spp512,
+  bouncesDec,
+  bouncesInc,
+  toggleDenoise,
+  toggleCaustics
+}
+
+[public return<i32> effects(none)]
+studio_action_code([StudioAction] a) {
+  if(a == StudioAction.openScene) { return(1) }
+  if(a == StudioAction.saveScene) { return(2) }
+  if(a == StudioAction.loadHdri) { return(3) }
+  if(a == StudioAction.renderToFile) { return(4) }
+  if(a == StudioAction.quit) { return(5) }
+  if(a == StudioAction.modeShaded) { return(10) }
+  if(a == StudioAction.modeRaytraced) { return(11) }
+  if(a == StudioAction.toggleRegion) { return(12) }
+  if(a == StudioAction.toggleInspector) { return(13) }
+  if(a == StudioAction.frameScene) { return(14) }
+  if(a == StudioAction.restartRender) { return(15) }
+  if(a == StudioAction.stepRender) { return(16) }
+  if(a == StudioAction.presetAtelier) { return(20) }
+  if(a == StudioAction.presetNewtonPrism) { return(21) }
+  if(a == StudioAction.presetBokehHdri) { return(22) }
+  if(a == StudioAction.presetGlassSphere) { return(23) }
+  if(a == StudioAction.presetCornellBox) { return(24) }
+  if(a == StudioAction.presetIridescentSilk) { return(25) }
+  if(a == StudioAction.presetAnamorphicStudio) { return(26) }
+  if(a == StudioAction.camFovDec) { return(30) }
+  if(a == StudioAction.camFovInc) { return(31) }
+  if(a == StudioAction.exposureDec) { return(32) }
+  if(a == StudioAction.exposureInc) { return(33) }
+  if(a == StudioAction.apertureDec) { return(34) }
+  if(a == StudioAction.apertureInc) { return(35) }
+  if(a == StudioAction.focusDec) { return(36) }
+  if(a == StudioAction.focusInc) { return(37) }
+  if(a == StudioAction.bladesCircle) { return(38) }
+  if(a == StudioAction.bladesHex) { return(39) }
+  if(a == StudioAction.bladesOct) { return(40) }
+  if(a == StudioAction.anamorphic1x) { return(41) }
+  if(a == StudioAction.anamorphic2x) { return(42) }
+  if(a == StudioAction.toggleStudioHdri) { return(43) }
+  if(a == StudioAction.resFast) { return(50) }
+  if(a == StudioAction.resHd) { return(51) }
+  if(a == StudioAction.spp16) { return(52) }
+  if(a == StudioAction.spp64) { return(53) }
+  if(a == StudioAction.spp256) { return(54) }
+  if(a == StudioAction.spp512) { return(55) }
+  if(a == StudioAction.bouncesDec) { return(56) }
+  if(a == StudioAction.bouncesInc) { return(57) }
+  if(a == StudioAction.toggleDenoise) { return(58) }
+  if(a == StudioAction.toggleCaustics) { return(59) }
+  return(0)
+}
+
+[public return<StudioAction> effects(none)]
+studio_action_from_code([i32] code) {
+  if(code == 1) { return(StudioAction.openScene) }
+  if(code == 2) { return(StudioAction.saveScene) }
+  if(code == 3) { return(StudioAction.loadHdri) }
+  if(code == 4) { return(StudioAction.renderToFile) }
+  if(code == 5) { return(StudioAction.quit) }
+  if(code == 10) { return(StudioAction.modeShaded) }
+  if(code == 11) { return(StudioAction.modeRaytraced) }
+  if(code == 12) { return(StudioAction.toggleRegion) }
+  if(code == 13) { return(StudioAction.toggleInspector) }
+  if(code == 14) { return(StudioAction.frameScene) }
+  if(code == 15) { return(StudioAction.restartRender) }
+  if(code == 16) { return(StudioAction.stepRender) }
+  if(code == 20) { return(StudioAction.presetAtelier) }
+  if(code == 21) { return(StudioAction.presetNewtonPrism) }
+  if(code == 22) { return(StudioAction.presetBokehHdri) }
+  if(code == 23) { return(StudioAction.presetGlassSphere) }
+  if(code == 24) { return(StudioAction.presetCornellBox) }
+  if(code == 25) { return(StudioAction.presetIridescentSilk) }
+  if(code == 26) { return(StudioAction.presetAnamorphicStudio) }
+  if(code == 30) { return(StudioAction.camFovDec) }
+  if(code == 31) { return(StudioAction.camFovInc) }
+  if(code == 32) { return(StudioAction.exposureDec) }
+  if(code == 33) { return(StudioAction.exposureInc) }
+  if(code == 34) { return(StudioAction.apertureDec) }
+  if(code == 35) { return(StudioAction.apertureInc) }
+  if(code == 36) { return(StudioAction.focusDec) }
+  if(code == 37) { return(StudioAction.focusInc) }
+  if(code == 38) { return(StudioAction.bladesCircle) }
+  if(code == 39) { return(StudioAction.bladesHex) }
+  if(code == 40) { return(StudioAction.bladesOct) }
+  if(code == 41) { return(StudioAction.anamorphic1x) }
+  if(code == 42) { return(StudioAction.anamorphic2x) }
+  if(code == 43) { return(StudioAction.toggleStudioHdri) }
+  if(code == 50) { return(StudioAction.resFast) }
+  if(code == 51) { return(StudioAction.resHd) }
+  if(code == 52) { return(StudioAction.spp16) }
+  if(code == 53) { return(StudioAction.spp64) }
+  if(code == 54) { return(StudioAction.spp256) }
+  if(code == 55) { return(StudioAction.spp512) }
+  if(code == 56) { return(StudioAction.bouncesDec) }
+  if(code == 57) { return(StudioAction.bouncesInc) }
+  if(code == 58) { return(StudioAction.toggleDenoise) }
+  if(code == 59) { return(StudioAction.toggleCaustics) }
+  return(StudioAction.none)
+}
+
+[public struct]
+StudioRect() {
+  [public f64] x{0.0}
+  [public f64] y{0.0}
+  [public f64] w{0.0}
+  [public f64] h{0.0}
+}
+
+[public struct]
+StudioHitRect() {
+  [public StudioRect] rect{StudioRect{}}
+  [public StudioAction] action{StudioAction.none}
+}
+
+[public struct]
+StudioPrefs() {
+  [public bool mut] resHd{false}
+  [public i32 mut] targetSpp{64}
+  [public i32 mut] maxBounces{8}
+  [public f32 mut] exposure{0.0f32}
+  [public bool mut] denoise{true}
+  [public bool mut] caustics{true}
+  [public bool mut] useStudioHdri{false}
+}
+
+[public struct]
+StudioMetrics() {
+  [public f64] winW{1280.0}
+  [public f64] winH{800.0}
+  [public f64] headerH{44.0}
+  [public f64] footerH{26.0}
+  [public f64] inspectorW{290.0}
+  [public f64] vpX{0.0}
+  [public f64] vpY{44.0}
+  [public f64] vpW{990.0}
+  [public f64] vpH{730.0}
+  [public f64] inspX{990.0}
+  [public f64] inspY{44.0}
+  [public f64] inspH{730.0}
+}
+
+[public return<StudioMetrics> effects(none)]
+studio_compute_metrics([f64] winW, [f64] winH, [bool] showInspector) {
+  [f64] w{/std/math/max(640.0f64, winW)}
+  [f64] h{/std/math/max(420.0f64, winH)}
+  [f64] headerH{44.0f64}
+  [f64] footerH{26.0f64}
+  [f64] inspW{if(showInspector) { 290.0f64 } else { 0.0f64 }}
+  [f64] vpW{/std/math/max(200.0f64, w - inspW)}
+  [f64] vpH{/std/math/max(160.0f64, h - headerH - footerH)}
+  return(StudioMetrics{
+    [winW] w, [winH] h,
+    [headerH] headerH, [footerH] footerH, [inspectorW] inspW,
+    [vpX] 0.0, [vpY] headerH, [vpW] vpW, [vpH] vpH,
+    [inspX] vpW, [inspY] headerH, [inspH] vpH
+  })
+}
+
+[public return<bool> effects(none)]
+studio_rect_contains([StudioRect] r, [f64] x, [f64] y) {
+  return(x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h)
+}
+
+[public return<StudioAction> effects(none)]
+studio_hit_action_at([vector<StudioHitRect>] rects, [f64] x, [f64] y) {
+  for([i32 mut] i{rects.count() - 1}; i >= 0; --i) {
+    if(studio_rect_contains(rects[i].rect, x, y)) {
+      return(rects[i].action)
+    }
+  }
+  return(StudioAction.none)
+}
+
+[public struct]
+PreviewMeshData() {
+  [public vector<MeshVertex>] opaqueVerts{vector<MeshVertex>()}
+  [public vector<MeshVertex>] glassVerts{vector<MeshVertex>()}
+}
+
+[private return<f32> effects(none)]
+st_clamp01([f32] x) {
+  if(x < 0.0f32) { return(0.0f32) }
+  if(x > 1.0f32) { return(1.0f32) }
+  return(x)
+}
+
+// Converts RenderScene TLAS/BLAS instances into shaded opaque + translucent glass preview vertices.
+[public return<PreviewMeshData> effects(heap_alloc)]
+build_preview_meshes([RenderScene] sc) {
+  [PreviewMeshData mut] out{PreviewMeshData{}}
+  for([i32 mut] ii{0}; ii < sc.tlas.instances.count(); ++ii) {
+    [TlasInstance] inst{sc.tlas.instances[ii]}
+    [i32] bIdx{inst.blasIndex}
+    if(bIdx >= 0 && bIdx < sc.tlas.blases.count()) {
+      [Mat4] m{inst.objectToWorld}
+      [CwbvhBlas] blas{sc.tlas.blases[bIdx]}
+      for([i32 mut] ti{0}; ti < blas.tris.count(); ++ti) {
+        [RenderTri] tri{blas.tris[ti]}
+        [i32] matId{tri.materialId}
+        [f32 mut] r{0.72f32}; [f32 mut] g{0.74f32}; [f32 mut] b{0.78f32}; [f32 mut] a{1.0f32}
+        [bool mut] isGlass{false}
+        if(matId >= 0 && matId < sc.materials.count()) {
+          [OpenPbrMaterial] mat{sc.materials[matId]}
+          if(mat.transmissionWeight > 0.35f32) {
+            isGlass = true
+            r = st_clamp01(0.45f32 + 0.45f32 * mat.transmissionColor.x)
+            g = st_clamp01(0.55f32 + 0.40f32 * mat.transmissionColor.y)
+            b = st_clamp01(0.68f32 + 0.30f32 * mat.transmissionColor.z)
+            a = 0.48f32
+          } else {
+            if(mat.emissionLuminance > 0.5f32) {
+              r = st_clamp01(0.35f32 + 0.65f32 * mat.emissionColor.x)
+              g = st_clamp01(0.35f32 + 0.65f32 * mat.emissionColor.y)
+              b = st_clamp01(0.35f32 + 0.65f32 * mat.emissionColor.z)
+            } else {
+              r = st_clamp01(0.10f32 + 0.88f32 * mat.baseColor.x)
+              g = st_clamp01(0.10f32 + 0.88f32 * mat.baseColor.y)
+              b = st_clamp01(0.10f32 + 0.88f32 * mat.baseColor.z)
+            }
+          }
+        }
+        [Vec3] p0{mat4_transform_point(m, tri.v0)}
+        [Vec3] p1{mat4_transform_point(m, tri.v1)}
+        [Vec3] p2{mat4_transform_point(m, tri.v2)}
+        [Vec3] n0{vec3_normalize(mat4_transform_dir(m, tri.n0))}
+        [Vec3] n1{vec3_normalize(mat4_transform_dir(m, tri.n1))}
+        [Vec3] n2{vec3_normalize(mat4_transform_dir(m, tri.n2))}
+        if(isGlass) {
+          out.glassVerts.push(MeshVertex{[px] p0.x, [py] p0.y, [pz] p0.z, [nx] n0.x, [ny] n0.y, [nz] n0.z, [u] tri.uv0.x, [v] tri.uv0.y, [r] r, [g] g, [b] b, [a] a})
+          out.glassVerts.push(MeshVertex{[px] p1.x, [py] p1.y, [pz] p1.z, [nx] n1.x, [ny] n1.y, [nz] n1.z, [u] tri.uv1.x, [v] tri.uv1.y, [r] r, [g] g, [b] b, [a] a})
+          out.glassVerts.push(MeshVertex{[px] p2.x, [py] p2.y, [pz] p2.z, [nx] n2.x, [ny] n2.y, [nz] n2.z, [u] tri.uv2.x, [v] tri.uv2.y, [r] r, [g] g, [b] b, [a] a})
+        } else {
+          out.opaqueVerts.push(MeshVertex{[px] p0.x, [py] p0.y, [pz] p0.z, [nx] n0.x, [ny] n0.y, [nz] n0.z, [u] tri.uv0.x, [v] tri.uv0.y, [r] r, [g] g, [b] b, [a] a})
+          out.opaqueVerts.push(MeshVertex{[px] p1.x, [py] p1.y, [pz] p1.z, [nx] n1.x, [ny] n1.y, [nz] n1.z, [u] tri.uv1.x, [v] tri.uv1.y, [r] r, [g] g, [b] b, [a] a})
+          out.opaqueVerts.push(MeshVertex{[px] p2.x, [py] p2.y, [pz] p2.z, [nx] n2.x, [ny] n2.y, [nz] n2.z, [u] tri.uv2.x, [v] tri.uv2.y, [r] r, [g] g, [b] b, [a] a})
+        }
+      }
+    }
+  }
+  return(out)
+}
+
+[public return<String> effects(heap_alloc)]
+studio_preset_label([StringView] key) {
+  if(ljus_str_eq(key, "atelier")) { return(stringFrom("Spectral Atelier")) }
+  if(ljus_str_eq(key, "newton-prism")) { return(stringFrom("Newton SF11 Prism")) }
+  if(ljus_str_eq(key, "bokeh-hdri")) { return(stringFrom("Bokeh + Studio HDRI")) }
+  if(ljus_str_eq(key, "glass-sphere")) { return(stringFrom("Glass Sphere")) }
+  if(ljus_str_eq(key, "cornell-box")) { return(stringFrom("Cornell Box")) }
+  if(ljus_str_eq(key, "iridescent-silk")) { return(stringFrom("Iridescent Silk")) }
+  if(ljus_str_eq(key, "anamorphic-studio")) { return(stringFrom("Anamorphic Studio")) }
+  return(stringFrom("Custom Scene"))
+}

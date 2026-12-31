@@ -1,0 +1,247 @@
+// Pure-domain scene helpers shared by `ljus` CLI and `Ljus.app` studio.
+// Provides OBJ-to-RenderScene framing (floor + 3-point AreaLight studio rig),
+// TLAS/BLAS bounding box computation, camera framing, telemetry counts, and
+// case-insensitive file extension checks.
+// Zero /std/ui/* or FFI imports so primec --test runs directly on the VM.
+import /std/collections/*
+import /std/math/*
+import /std/text/*
+import /std/text/view/*
+import<"../math/mat4.prime">
+import<"../math/geometry.prime">
+import<"../render/bvh_cwbvh.prime">
+import<"../render/bsdf_layered.prime">
+import<"../render/integrator_wavefront.prime">
+import<"../render/gpu_env_dof.prime">
+import<"./obj_tri.prime">
+
+[private return<i32> effects(none)]
+sh_ascii_lower([i32] b) {
+  if(b >= 65 && b <= 90) { return(b + 32) }
+  return(b)
+}
+
+[public return<bool> effects(none)]
+ljus_ends_with_ci([StringView] path, [StringView] suffix) {
+  [i32] n{path.count()}
+  [i32] m{suffix.count()}
+  if(n < m || m <= 0) { return(false) }
+  for([i32 mut] i{0}; i < m; ++i) {
+    [i32] a{sh_ascii_lower(convert<i32>(path.byteAt(n - m + i)))}
+    [i32] b{sh_ascii_lower(convert<i32>(suffix.byteAt(i)))}
+    if(a != b) { return(false) }
+  }
+  return(true)
+}
+
+[public return<bool> effects(none)]
+ljus_str_eq([StringView] a, [StringView] b) {
+  if(a.count() != b.count()) { return(false) }
+  for([i32 mut] i{0}; i < a.count(); ++i) {
+    if(a.byteAt(i) != b.byteAt(i)) { return(false) }
+  }
+  return(true)
+}
+
+[public return<i32> effects(none)]
+ljus_scene_tri_count([RenderScene] sc) {
+  [i32 mut] total{0}
+  for([i32 mut] i{0}; i < sc.tlas.instances.count(); ++i) {
+    [i32] bIdx{sc.tlas.instances[i].blasIndex}
+    if(bIdx >= 0 && bIdx < sc.tlas.blases.count()) {
+      total = total + sc.tlas.blases[bIdx].tris.count()
+    }
+  }
+  return(total)
+}
+
+[public return<AABB> effects(none)]
+ljus_scene_bounds([RenderScene] sc) {
+  [AABB mut] b{aabb_empty()}
+  for([i32 mut] i{0}; i < sc.tlas.instances.count(); ++i) {
+    [AABB] ib{sc.tlas.instances[i].worldBounds}
+    if(aabb_is_valid(ib)) {
+      b = aabb_expand_point(b, ib.minPt)
+      b = aabb_expand_point(b, ib.maxPt)
+    }
+  }
+  if(!aabb_is_valid(b)) {
+    b = aabb_expand_point(b, Vec3{-1.0f32, 0.0f32, -1.0f32})
+    b = aabb_expand_point(b, Vec3{1.0f32, 1.5f32, 1.0f32})
+  }
+  return(b)
+}
+
+[public return<void> effects(none)]
+ljus_frame_camera_to_bounds([RenderCamera mut] cam, [AABB] bounds) {
+  [Vec3] center{Vec3{
+    0.5f32 * (bounds.minPt.x + bounds.maxPt.x),
+    0.5f32 * (bounds.minPt.y + bounds.maxPt.y),
+    0.5f32 * (bounds.minPt.z + bounds.maxPt.z)
+  }}
+  [f32] ex{bounds.maxPt.x - bounds.minPt.x}
+  [f32] ey{bounds.maxPt.y - bounds.minPt.y}
+  [f32] ez{bounds.maxPt.z - bounds.minPt.z}
+  [f32] diag{math_sqrt(ex * ex + ey * ey + ez * ez)}
+  [f32] radius{/std/math/max(0.5f32, diag * 0.5f32)}
+  [f32] halfFovRad{/std/math/max(0.15f32, cam.fovYDeg * 0.5f32 * 0.0174532925f32)}
+  [f32] tanHalf{/std/math/sin(halfFovRad) / /std/math/max(0.05f32, /std/math/cos(halfFovRad))}
+  [f32] dist{/std/math/max(1.8f32, (radius / /std/math/max(0.1f32, tanHalf)) * 1.45f32)}
+  [Vec3 mut] viewDir{cam.eye.sub(cam.target)}
+  if(vec3_length(viewDir) < 1.0e-4f32) {
+    viewDir = Vec3{0.55f32, 0.38f32, 0.74f32}
+  }
+  [Vec3] dirN{vec3_normalize(viewDir)}
+  cam.target = center
+  cam.eye = center.add(dirN.mulScalar(dist))
+  cam.focusDistance = dist
+}
+
+[public return<void> effects(none)]
+ljus_frame_scene_camera([RenderScene mut] sc) {
+  [AABB mut] objBounds{aabb_empty()}
+  for([i32 mut] i{0}; i < sc.tlas.instances.count(); ++i) {
+    [AABB] ib{sc.tlas.instances[i].worldBounds}
+    if(aabb_is_valid(ib)) {
+      [f32] span{/std/math/max(ib.maxPt.x - ib.minPt.x, ib.maxPt.z - ib.minPt.z)}
+      // Skip oversized studio ground planes when framing hero objects if possible.
+      if(span < 12.0f32 || sc.tlas.instances.count() == 1) {
+        objBounds = aabb_expand_point(objBounds, ib.minPt)
+        objBounds = aabb_expand_point(objBounds, ib.maxPt)
+      }
+    }
+  }
+  if(!aabb_is_valid(objBounds)) {
+    objBounds = ljus_scene_bounds(sc)
+  }
+  ljus_frame_camera_to_bounds(sc.camera, objBounds)
+}
+
+[private return<void> effects(heap_alloc)]
+sh_push_floor_quad([vector<RenderTri> mut] out, [f32] y, [f32] halfExt, [i32] matId) {
+  [Vec3] n{Vec3{0.0f32, 1.0f32, 0.0f32}}
+  [Vec3] p0{Vec3{-halfExt, y, -halfExt}}
+  [Vec3] p1{Vec3{halfExt, y, -halfExt}}
+  [Vec3] p2{Vec3{halfExt, y, halfExt}}
+  [Vec3] p3{Vec3{-halfExt, y, halfExt}}
+  [i32] i0{out.count()}
+  out.push(RenderTri{[v0] p0, [v1] p3, [v2] p2, [n0] n, [n1] n, [n2] n,
+    [uv0] Vec2{0.0f32, 0.0f32}, [uv1] Vec2{0.0f32, 1.0f32}, [uv2] Vec2{1.0f32, 1.0f32},
+    [primId] i0, [materialId] matId})
+  out.push(RenderTri{[v0] p0, [v1] p2, [v2] p1, [n0] n, [n1] n, [n2] n,
+    [uv0] Vec2{0.0f32, 0.0f32}, [uv1] Vec2{1.0f32, 1.0f32}, [uv2] Vec2{1.0f32, 0.0f32},
+    [primId] i0 + 1, [materialId] matId})
+}
+
+// Wraps Wavefront OBJ triangles in a studio RenderScene with auto-framed camera,
+// subtle checkerboard floor, and a 3-point AreaLight rig.
+[public return<RenderScene> effects(heap_alloc)]
+build_scene_from_obj_text([StringView] objText, [f32] aspect) {
+  [RenderScene mut] sc{RenderScene{}}
+  sc.hasSky = true
+  [vector<RenderTri> mut] tris{load_obj_render_tris(objText, 0)}
+
+  [AABB mut] b{aabb_empty()}
+  for([i32 mut] i{0}; i < tris.count(); ++i) {
+    b = aabb_expand_point(b, tris[i].v0)
+    b = aabb_expand_point(b, tris[i].v1)
+    b = aabb_expand_point(b, tris[i].v2)
+  }
+  if(!aabb_is_valid(b)) {
+    b = aabb_expand_point(b, Vec3{-0.5f32, 0.0f32, -0.5f32})
+    b = aabb_expand_point(b, Vec3{0.5f32, 1.0f32, 0.5f32})
+  }
+
+  [Vec3] center{Vec3{
+    0.5f32 * (b.minPt.x + b.maxPt.x),
+    0.5f32 * (b.minPt.y + b.maxPt.y),
+    0.5f32 * (b.minPt.z + b.maxPt.z)
+  }}
+  [f32] ex{b.maxPt.x - b.minPt.x}
+  [f32] ey{b.maxPt.y - b.minPt.y}
+  [f32] ez{b.maxPt.z - b.minPt.z}
+  [f32] radius{/std/math/max(0.5f32, math_sqrt(ex * ex + ey * ey + ez * ez) * 0.5f32)}
+
+  // 0: Hero satin ceramic / warm metallic-dielectric hybrid
+  scene_add_material(sc,
+    OpenPbrMaterial{
+      [baseColor] Vec3{0.78f32, 0.74f32, 0.68f32},
+      [baseMetalness] 0.12f32,
+      [specularWeight] 0.85f32,
+      [specularRoughness] 0.24f32,
+      [coatWeight] 0.35f32,
+      [coatRoughness] 0.08f32
+    },
+    RenderMaterialMeta{})
+  // 1: Studio checkerboard floor
+  scene_add_material(sc,
+    OpenPbrMaterial{
+      [baseColor] Vec3{0.20f32, 0.21f32, 0.24f32},
+      [specularWeight] 0.55f32,
+      [specularRoughness] 0.26f32
+    },
+    RenderMaterialMeta{
+      [texType] TEX_CHECKERBOARD(),
+      [texScale] /std/math/max(0.5f32, 1.5f32 / radius),
+      [texUseWorldXZ] true,
+      [texColorA] Vec3{0.20f32, 0.21f32, 0.24f32},
+      [texColorB] Vec3{0.10f32, 0.105f32, 0.12f32}
+    })
+
+  // Floor plane positioned cleanly under the mesh base
+  [vector<RenderTri> mut] floorTris{vector<RenderTri>()}
+  [f32] floorExt{/std/math/max(12.0f32, radius * 12.0f32)}
+  sh_push_floor_quad(floorTris, b.minPt.y, floorExt, 1)
+
+  [vector<CwbvhBlas> mut] blases{vector<CwbvhBlas>()}
+  [vector<TlasInstance> mut] insts{vector<TlasInstance>()}
+  if(tris.count() > 0) {
+    [CwbvhBlas] meshBlas{cwbvh_blas_build(tris)}
+    insts.push(tlas_instance_new(0, 0, mat4_identity(), meshBlas.bounds))
+    blases.push(meshBlas)
+  }
+  [CwbvhBlas] floorBlas{cwbvh_blas_build(floorTris)}
+  [i32] floorIdx{blases.count()}
+  insts.push(tlas_instance_new(floorIdx, floorIdx, mat4_identity(), floorBlas.bounds))
+  blases.push(floorBlas)
+  sc.tlas = cwbvh_tlas_build(blases, insts)
+
+  // Auto-frame camera
+  sc.camera = RenderCamera{
+    [eye] center.add(Vec3{radius * 2.2f32, radius * 1.45f32, radius * 2.9f32}),
+    [target] center,
+    [up] Vec3{0.0f32, 1.0f32, 0.0f32},
+    [fovYDeg] 38.0f32,
+    [aspect] /std/math/max(0.05f32, aspect),
+    [apertureRadius] 0.0f32,
+    [focusDistance] radius * 3.9f32
+  }
+  ljus_frame_camera_to_bounds(sc.camera, b)
+
+  // 3-point studio AreaLight rig scaled to object bounds
+  [f32] ls{/std/math/max(0.8f32, radius * 1.2f32)}
+  // Key light (warm softbox front-right-high)
+  sc.lights.push(make_area_light_quad(
+    center.add(Vec3{radius * 2.4f32, radius * 2.6f32, radius * 2.0f32}),
+    Vec3{ls, 0.0f32, -ls * 0.4f32},
+    Vec3{0.0f32, 0.0f32, -ls},
+    Vec3{1.0f32, 0.94f32, 0.86f32},
+    18.0f32, -1))
+  // Fill light (cool softbox left)
+  sc.lights.push(make_area_light_quad(
+    center.add(Vec3{-radius * 2.6f32, radius * 1.9f32, radius * 1.6f32}),
+    Vec3{ls * 0.9f32, 0.0f32, ls * 0.4f32},
+    Vec3{0.0f32, 0.0f32, -ls * 0.9f32},
+    Vec3{0.72f32, 0.84f32, 1.0f32},
+    7.5f32, -1))
+  // Rim light (crisp accent back-high)
+  sc.lights.push(make_area_light_quad(
+    center.add(Vec3{0.0f32, radius * 2.8f32, -radius * 2.8f32}),
+    Vec3{ls * 1.2f32, 0.0f32, 0.0f32},
+    Vec3{0.0f32, -ls * 0.5f32, ls * 0.8f32},
+    Vec3{1.0f32, 0.98f32, 0.95f32},
+    14.0f32, -1))
+
+  scene_prepare_env(sc)
+  return(sc)
+}

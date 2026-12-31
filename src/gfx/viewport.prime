@@ -1,0 +1,195 @@
+// Pure-PrimeStruct 3D viewport wrapper over /std/gfx/viewport and Ljus shaders.
+import /std/collections/*
+import /std/gfx/viewport/*
+import /std/text/*
+import /std/ui/canvas/*
+import<"../math/mat4.prime">
+import<"./shaders.prime">
+
+[public return<TransformMat4> effects(none)]
+ljus_mat4_to_transform([Mat4] m) {
+  return(TransformMat4{
+      [m00] m.m00, [m01] m.m01, [m02] m.m02, [m03] m.m03,
+      [m10] m.m10, [m11] m.m11, [m12] m.m12, [m13] m.m13,
+      [m20] m.m20, [m21] m.m21, [m22] m.m22, [m23] m.m23,
+      [m30] m.m30, [m31] m.m31, [m32] m.m32, [m33] m.m33})
+}
+
+[struct]
+LjusCachedCam() {
+  [public f32] vp00{1.0f32}
+  [public f32] vp01{0.0f32}
+  [public f32] vp02{0.0f32}
+  [public f32] vp03{0.0f32}
+  [public f32] vp10{0.0f32}
+  [public f32] vp11{1.0f32}
+  [public f32] vp12{0.0f32}
+  [public f32] vp13{0.0f32}
+  [public f32] vp20{0.0f32}
+  [public f32] vp21{0.0f32}
+  [public f32] vp22{1.0f32}
+  [public f32] vp23{0.0f32}
+  [public f32] vp30{0.0f32}
+  [public f32] vp31{0.0f32}
+  [public f32] vp32{0.0f32}
+  [public f32] vp33{1.0f32}
+  [public f32] eyeX{0.0f32}
+  [public f32] eyeY{1.5f32}
+  [public f32] eyeZ{4.0f32}
+  [public f32] lightDirX{0.48f32}
+  [public f32] lightDirY{0.76f32}
+  [public f32] lightDirZ{0.44f32}
+}
+
+[public struct]
+LjusViewport() {
+  [public Viewport mut] vp{Viewport{}}
+  [public Pipeline mut] shadedPipe{Pipeline{}}
+  [public Pipeline mut] glassPipe{Pipeline{}}
+  [public Pipeline mut] blitPipe{Pipeline{}}
+  [public LjusCachedCam mut] lastCam{LjusCachedCam{}}
+
+  [public mut effects(ffi)]
+  init([u64] windowHandle, [i32] width, [i32] height) {
+    this.reset()
+    this.vp = Viewport.create(windowHandle, width, height)
+    if(this.vp.isValid()) {
+      this.shadedPipe = this.vp.createPipeline(
+          ljus_surface_vert, ljus_surface_frag, PrimitiveKind.triangles, SampleCount.msaa4, true, BlendMode.opaque)
+      this.glassPipe = this.vp.createPipeline(
+          ljus_surface_vert, ljus_surface_frag, PrimitiveKind.triangles, SampleCount.msaa4, true, BlendMode.alpha)
+      this.blitPipe = this.vp.createPipeline(
+          ljus_blit_vert, ljus_blit_frag, PrimitiveKind.triangles, SampleCount.msaa4, false, BlendMode.opaque)
+    }
+  }
+
+  [public return<bool> effects(none)]
+  isValid() {
+    return(this.vp.isValid())
+  }
+
+  [public mut effects(ffi)]
+  reset() {
+    if(this.vp.isValid()) {
+      this.vp.destroy()
+      this.vp = Viewport{}
+      this.shadedPipe = Pipeline{}
+      this.glassPipe = Pipeline{}
+      this.blitPipe = Pipeline{}
+    }
+  }
+
+  [public mut effects(ffi)]
+  Destroy() {
+    this.reset()
+  }
+
+  [public effects(ffi)]
+  setClearColor([f32] r, [f32] g, [f32] b, [f32] a) {
+    if(this.vp.isValid()) {
+      this.vp.setClearColor(r, g, b, a)
+    }
+  }
+
+  [public effects(ffi)]
+  setGrid([bool] enabled, [i32] plane, [f32] halfExtent, [f32] spacing) {
+    if(this.vp.isValid()) {
+      this.vp.setGrid(enabled, plane, halfExtent, spacing)
+    }
+  }
+
+  [public return<Mesh> effects(ffi)]
+  createMesh() {
+    if(!this.vp.isValid()) { return(Mesh{}) }
+    return(this.vp.createMesh())
+  }
+
+  [public effects(ffi)]
+  destroyMesh([i32] meshToken) {
+    if(meshToken > 0i32) {
+      [Mesh] m{Mesh{[token] meshToken, [vertexCount] 0i32, [indexCount] 0i32}}
+      m.destroy()
+    }
+  }
+
+  [public return<Texture> effects(ffi)]
+  textureFromRgba8([ReadSlice<u8>] pixels, [i32] width, [i32] height) {
+    if(!this.vp.isValid()) { return(Texture{}) }
+    return(this.vp.textureFromRgba8(pixels, width, height))
+  }
+
+  [public effects(ffi)]
+  destroyTexture([i32] texToken) {
+    if(texToken > 0i32) {
+      [Texture] t{Texture{[token] texToken, [width] 0i32, [height] 0i32}}
+      t.destroy()
+    }
+  }
+
+  [public mut effects(ffi)]
+  beginFrame([ViewportCamera] cam) {
+    this.lastCam = LjusCachedCam{
+        [vp00] cam.vp00, [vp01] cam.vp01, [vp02] cam.vp02, [vp03] cam.vp03,
+        [vp10] cam.vp10, [vp11] cam.vp11, [vp12] cam.vp12, [vp13] cam.vp13,
+        [vp20] cam.vp20, [vp21] cam.vp21, [vp22] cam.vp22, [vp23] cam.vp23,
+        [vp30] cam.vp30, [vp31] cam.vp31, [vp32] cam.vp32, [vp33] cam.vp33,
+        [eyeX] cam.eyeX, [eyeY] cam.eyeY, [eyeZ] cam.eyeZ,
+        [lightDirX] cam.lightDirX, [lightDirY] cam.lightDirY, [lightDirZ] cam.lightDirZ}
+    if(this.vp.isValid()) {
+      this.vp.beginFrame(cam)
+    }
+  }
+
+  [public return<Pass> effects(ffi)]
+  beginPass([SampleCount] samples) {
+    return(this.vp.beginPass(samples))
+  }
+
+  [public return<Pass> effects(ffi)]
+  beginOverlayPass([SampleCount] samples) {
+    return(this.vp.beginOverlayPass(samples))
+  }
+
+  [public effects(ffi)]
+  endFrame() {
+    if(this.vp.isValid()) {
+      this.vp.endFrame()
+    }
+  }
+
+  [public effects(ffi)]
+  placeOnCanvas([Canvas] canvas, [f64] x, [f64] y, [f64] width, [f64] height) {
+    if(this.vp.isValid()) {
+      canvas.placeViewport(this.vp, x, y, width, height)
+    }
+  }
+
+  [public return<LjusShaderUniforms> effects(none)]
+  makeUniforms([TransformMat4] model, [bool] unlit) {
+    [LjusCachedCam] c{this.lastCam}
+    return(LjusShaderUniforms{
+        [vp00] c.vp00, [vp01] c.vp01, [vp02] c.vp02, [vp03] c.vp03,
+        [vp10] c.vp10, [vp11] c.vp11, [vp12] c.vp12, [vp13] c.vp13,
+        [vp20] c.vp20, [vp21] c.vp21, [vp22] c.vp22, [vp23] c.vp23,
+        [vp30] c.vp30, [vp31] c.vp31, [vp32] c.vp32, [vp33] c.vp33,
+        [m00] model.m00, [m01] model.m01, [m02] model.m02, [m03] model.m03,
+        [m10] model.m10, [m11] model.m11, [m12] model.m12, [m13] model.m13,
+        [m20] model.m20, [m21] model.m21, [m22] model.m22, [m23] model.m23,
+        [m30] model.m30, [m31] model.m31, [m32] model.m32, [m33] model.m33,
+        [eyeX] c.eyeX, [eyeY] c.eyeY, [eyeZ] c.eyeZ, [pad0] 0.0f32,
+        [lightDirX] c.lightDirX, [lightDirY] c.lightDirY, [lightDirZ] c.lightDirZ,
+        [unlit] if(unlit) { 1.0f32 } else { 0.0f32 }})
+  }
+
+  [public return<u32> effects(ffi)]
+  presentedFrames() {
+    if(!this.vp.isValid()) { return(0u32) }
+    return(this.vp.presentedFrames())
+  }
+
+  [public return<u32> effects(ffi)]
+  nonzeroPixels() {
+    if(!this.vp.isValid()) { return(0u32) }
+    return(this.vp.nonzeroPixels())
+  }
+}

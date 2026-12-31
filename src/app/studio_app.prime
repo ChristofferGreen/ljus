@@ -1,0 +1,402 @@
+// Main Ljus.app studio application controller.
+import /std/collections/*
+import /std/gfx/viewport/*
+import /std/math/*
+import /std/text/*
+import /std/text/view/*
+import /std/ui/canvas/*
+import /std/ui/native/*
+import<"../math/mat4.prime">
+import<"../gfx/viewport.prime">
+import<"../io/scene_helpers.prime">
+import<"../render/bvh_cwbvh.prime">
+import<"../render/gpu_env_dof.prime">
+import<"../render/integrator_wavefront.prime">
+import<"../render/region_state.prime">
+import<"../render/showcases.prime">
+import<"./studio_state.prime">
+import<"./studio_render.prime">
+import<"./studio_io.prime">
+import<"./studio_ui.prime">
+
+[private return<vector<MeshVertex>> effects(heap_alloc)]
+sa_make_blit_quad() {
+  [vector<MeshVertex> mut] q{vector<MeshVertex>()}
+  q.push(MeshVertex{[px] 0.0f32, [py] 0.0f32, [pz] 0.0f32, [nx] 0.0f32, [ny] 0.0f32, [nz] 1.0f32, [u] 0.0f32, [v] 0.0f32, [r] 1.0f32, [g] 1.0f32, [b] 1.0f32, [a] 1.0f32})
+  q.push(MeshVertex{[px] 1.0f32, [py] 0.0f32, [pz] 0.0f32, [nx] 0.0f32, [ny] 0.0f32, [nz] 1.0f32, [u] 1.0f32, [v] 0.0f32, [r] 1.0f32, [g] 1.0f32, [b] 1.0f32, [a] 1.0f32})
+  q.push(MeshVertex{[px] 1.0f32, [py] 1.0f32, [pz] 0.0f32, [nx] 0.0f32, [ny] 0.0f32, [nz] 1.0f32, [u] 1.0f32, [v] 1.0f32, [r] 1.0f32, [g] 1.0f32, [b] 1.0f32, [a] 1.0f32})
+  q.push(MeshVertex{[px] 0.0f32, [py] 0.0f32, [pz] 0.0f32, [nx] 0.0f32, [ny] 0.0f32, [nz] 1.0f32, [u] 0.0f32, [v] 0.0f32, [r] 1.0f32, [g] 1.0f32, [b] 1.0f32, [a] 1.0f32})
+  q.push(MeshVertex{[px] 1.0f32, [py] 1.0f32, [pz] 0.0f32, [nx] 0.0f32, [ny] 0.0f32, [nz] 1.0f32, [u] 1.0f32, [v] 1.0f32, [r] 1.0f32, [g] 1.0f32, [b] 1.0f32, [a] 1.0f32})
+  q.push(MeshVertex{[px] 0.0f32, [py] 1.0f32, [pz] 0.0f32, [nx] 0.0f32, [ny] 0.0f32, [nz] 1.0f32, [u] 0.0f32, [v] 1.0f32, [r] 1.0f32, [g] 1.0f32, [b] 1.0f32, [a] 1.0f32})
+  return(q)
+}
+
+[public struct]
+LjusApp() {
+  [public u64 mut] window{0u64}
+  [public Canvas mut] canvas{Canvas{}}
+  [public LjusViewport mut] vp{LjusViewport{}}
+  [public bool mut] isHeadless{false}
+  [public bool mut] running{true}
+
+  [public RenderScene mut] scene{RenderScene{}}
+  [public i32 mut] sceneEpoch{1}
+  [public String mut] presetKey{stringFrom("atelier")}
+  [public String mut] sceneTitle{stringFrom("Spectral Atelier")}
+  [public String mut] currentPath{stringFrom("")}
+  [public bool mut] raytracedMode{true}
+  [public bool mut] showInspector{true}
+  [public StudioPrefs mut] prefs{StudioPrefs{}}
+  [public String mut] statusMsg{stringFrom("Ready — Ljus Spectral GPU Studio")}
+
+  [public LjusRenderCtrl mut] renderCtrl{LjusRenderCtrl{}}
+  [public LjusRenderBuffers mut] renderBuf{LjusRenderBuffers{}}
+
+  [public vector<StudioHitRect> mut] hits{vector<StudioHitRect>()}
+  [public i32 mut] opaqueMeshToken{0i32}
+  [public i32 mut] glassMeshToken{0i32}
+  [public i32 mut] blitQuadToken{0i32}
+  [public bool mut] previewDirty{true}
+
+  // Camera drag state
+  [public bool mut] dragging{false}
+  [public bool mut] panDrag{false}
+  [public f64 mut] lastMouseX{0.0}
+  [public f64 mut] lastMouseY{0.0}
+  [public i32 mut] winW{1280}
+  [public i32 mut] winH{800}
+
+  [public mut effects(heap_alloc, ffi)]
+  init([u64] win, [bool] headless) {
+    this.window = win
+    this.isHeadless = headless
+    this.canvas = Canvas{[handle] ps_ui_canvas_create(win, false)}
+    this.vp.init(win, 990i32, 730i32)
+    this.vp.setClearColor(0.055f32, 0.063f32, 0.078f32, 1.0f32)
+    this.vp.setGrid(false, 0i32, 6.0f32, 0.5f32)
+    this.loadPreset("atelier")
+  }
+
+  [public mut effects(heap_alloc, ffi)]
+  loadPreset([StringView] key) {
+    [StudioMetrics] m{studio_compute_metrics(convert<f64>(this.winW), convert<f64>(this.winH), this.showInspector)}
+    [f32] asp{convert<f32>(m.vpW / /std/math/max(1.0f64, m.vpH))}
+    this.scene = build_ljus_preset_scene(key, asp)
+    this.presetKey = stringFrom("")
+    this.presetKey.appendBytes(key.data, key.count())
+    this.sceneTitle = studio_preset_label(key)
+    this.currentPath = stringFrom("")
+    this.sceneEpoch = this.sceneEpoch + 1
+    this.previewDirty = true
+    ljus_render_reset(this.renderCtrl, this.renderBuf)
+    [String mut] msg{stringFrom("Loaded preset: ")}
+    msg.appendString(this.sceneTitle)
+    this.statusMsg = msg
+  }
+
+  [public mut effects(heap_alloc, ffi)]
+  openScenePath([String] path) {
+    [StudioMetrics] m{studio_compute_metrics(convert<f64>(this.winW), convert<f64>(this.winH), this.showInspector)}
+    [f32] asp{convert<f32>(m.vpW / /std/math/max(1.0f64, m.vpH))}
+    [StudioIoResult] res{studio_load_scene_from_path(path, asp)}
+    this.statusMsg = res.status
+    if(res.ok) {
+      this.scene = res.scene
+      if(res.hasExposure) { this.prefs.exposure = res.exposure }
+      this.presetKey = stringFrom("")
+      this.sceneTitle = stringFrom("Custom Scene")
+      this.currentPath = res.path
+      this.sceneEpoch = this.sceneEpoch + 1
+      this.previewDirty = true
+      ljus_render_reset(this.renderCtrl, this.renderBuf)
+    }
+  }
+
+  [public mut effects(heap_alloc, ffi)]
+  syncPreviewMeshes() {
+    if(!this.previewDirty || !this.vp.isValid()) { return() }
+    if(this.opaqueMeshToken > 0i32) {
+      this.vp.destroyMesh(this.opaqueMeshToken)
+      this.opaqueMeshToken = 0i32
+    }
+    if(this.glassMeshToken > 0i32) {
+      this.vp.destroyMesh(this.glassMeshToken)
+      this.glassMeshToken = 0i32
+    }
+    [PreviewMeshData] data{build_preview_meshes(this.scene)}
+    if(data.opaqueVerts.count() > 0) {
+      [vector<MeshVertex>] ov{data.opaqueVerts}
+      [Mesh mut] om{this.vp.createMesh()}
+      if(om.token > 0i32) {
+        om.setTriangles(ov.slice())
+        this.opaqueMeshToken = om.token
+      }
+    }
+    if(data.glassVerts.count() > 0) {
+      [vector<MeshVertex>] gv{data.glassVerts}
+      [Mesh mut] gm{this.vp.createMesh()}
+      if(gm.token > 0i32) {
+        gm.setTriangles(gv.slice())
+        this.glassMeshToken = gm.token
+      }
+    }
+    if(this.blitQuadToken == 0i32) {
+      [vector<MeshVertex>] quad{sa_make_blit_quad()}
+      [Mesh mut] qm{this.vp.createMesh()}
+      if(qm.token > 0i32) {
+        qm.setTriangles(quad.slice())
+        this.blitQuadToken = qm.token
+      }
+    }
+    this.previewDirty = false
+  }
+
+  [public mut effects(heap_alloc, ffi)]
+  orbitCamera([f32] dYaw, [f32] dPitch) {
+    [Vec3] off{this.scene.camera.eye.sub(this.scene.camera.target)}
+    [f32] dist{/std/math/max(0.4f32, vec3_length(off))}
+    [f32] xzLen{math_sqrt(off.x * off.x + off.z * off.z)}
+    [f32] yaw{/std/math/atan2(off.x, off.z) + dYaw}
+    [f32] pitch{/std/math/clamp(/std/math/atan2(off.y, /std/math/max(1.0e-5f32, xzLen)) + dPitch, -1.42f32, 1.42f32)}
+    [f32] cp{/std/math/cos(pitch)}
+    [Vec3] newOff{Vec3{cp * /std/math/sin(yaw) * dist, /std/math/sin(pitch) * dist, cp * /std/math/cos(yaw) * dist}}
+    this.scene.camera.eye = this.scene.camera.target.add(newOff)
+    ljus_render_reset(this.renderCtrl, this.renderBuf)
+  }
+
+  [public mut effects(heap_alloc, ffi)]
+  panCamera([f32] dx, [f32] dy) {
+    [Vec3] fwd{vec3_normalize(this.scene.camera.target.sub(this.scene.camera.eye))}
+    [Vec3] right{vec3_normalize(fwd.cross(this.scene.camera.up))}
+    [Vec3] up{vec3_normalize(right.cross(fwd))}
+    [f32] dist{/std/math/max(0.5f32, vec3_length(this.scene.camera.target.sub(this.scene.camera.eye)))}
+    [f32] s{dist * 0.002f32}
+    [Vec3] delta{right.mulScalar(-dx * s).add(up.mulScalar(dy * s))}
+    this.scene.camera.eye = this.scene.camera.eye.add(delta)
+    this.scene.camera.target = this.scene.camera.target.add(delta)
+    ljus_render_reset(this.renderCtrl, this.renderBuf)
+  }
+
+  [public mut effects(heap_alloc, ffi)]
+  zoomCamera([f32] factor) {
+    [Vec3] off{this.scene.camera.eye.sub(this.scene.camera.target)}
+    [f32] dist{/std/math/clamp(vec3_length(off) * factor, 0.45f32, 40.0f32)}
+    [Vec3] dir{vec3_normalize(off)}
+    this.scene.camera.eye = this.scene.camera.target.add(dir.mulScalar(dist))
+    ljus_render_reset(this.renderCtrl, this.renderBuf)
+  }
+
+  [public mut effects(heap_alloc, gpu_dispatch, file_read, file_write, ffi)]
+  runAction([StudioAction] act) {
+    if(act == StudioAction.none) { return() }
+    if(act == StudioAction.quit) { this.running = false; return() }
+    if(act == StudioAction.toggleInspector) { this.showInspector = !this.showInspector; return() }
+    if(act == StudioAction.modeShaded) {
+      this.raytracedMode = false
+      this.statusMsg = stringFrom("Shaded 3D viewport (4x MSAA)")
+      return()
+    }
+    if(act == StudioAction.modeRaytraced) {
+      this.raytracedMode = true
+      this.statusMsg = stringFrom("Live GPU Spectral Raytraced viewport")
+      return()
+    }
+    if(act == StudioAction.toggleRegion) {
+      if(this.renderCtrl.region.active) {
+        region_toggle(this.renderCtrl.region)
+        this.statusMsg = stringFrom("Render Region disabled")
+      } else {
+        this.raytracedMode = false
+        this.renderCtrl.region.u0 = 0.22f32
+        this.renderCtrl.region.v0 = 0.18f32
+        this.renderCtrl.region.u1 = 0.78f32
+        this.renderCtrl.region.v1 = 0.82f32
+        region_set_quality(this.renderCtrl.region, 0.55f32)
+        region_toggle(this.renderCtrl.region)
+        ljus_render_reset(this.renderCtrl, this.renderBuf)
+        this.statusMsg = stringFrom("Render Region active (drag corners to resize)")
+      }
+      return()
+    }
+    if(act == StudioAction.frameScene) {
+      ljus_frame_scene_camera(this.scene)
+      ljus_render_reset(this.renderCtrl, this.renderBuf)
+      this.statusMsg = stringFrom("Framed camera to scene bounds")
+      return()
+    }
+    if(act == StudioAction.restartRender) {
+      ljus_render_reset(this.renderCtrl, this.renderBuf)
+      this.statusMsg = stringFrom("Restarted progressive GPU render")
+      return()
+    }
+    if(act == StudioAction.stepRender) {
+      if(ljus_render_step(this.scene, this.sceneEpoch, this.raytracedMode, this.prefs, this.renderCtrl, this.renderBuf)) {
+        [String mut] m{stringFrom("Stepped GPU raytrace · ")}
+        m.appendI64(convert<i64>(this.renderCtrl.region.sppAccum))
+        m.append(" spp")
+        this.statusMsg = m
+      }
+      return()
+    }
+
+    // Presets
+    if(act == StudioAction.presetAtelier) { this.loadPreset("atelier"); return() }
+    if(act == StudioAction.presetNewtonPrism) { this.loadPreset("newton-prism"); return() }
+    if(act == StudioAction.presetBokehHdri) { this.loadPreset("bokeh-hdri"); return() }
+    if(act == StudioAction.presetGlassSphere) { this.loadPreset("glass-sphere"); return() }
+    if(act == StudioAction.presetCornellBox) { this.loadPreset("cornell-box"); return() }
+    if(act == StudioAction.presetIridescentSilk) { this.loadPreset("iridescent-silk"); return() }
+    if(act == StudioAction.presetAnamorphicStudio) { this.loadPreset("anamorphic-studio"); return() }
+
+    // Camera & Optics
+    if(act == StudioAction.camFovDec) { this.scene.camera.fovYDeg = /std/math/max(14.0f32, this.scene.camera.fovYDeg - 4.0f32); ljus_render_reset(this.renderCtrl, this.renderBuf); return() }
+    if(act == StudioAction.camFovInc) { this.scene.camera.fovYDeg = /std/math/min(90.0f32, this.scene.camera.fovYDeg + 4.0f32); ljus_render_reset(this.renderCtrl, this.renderBuf); return() }
+    if(act == StudioAction.exposureDec) { this.prefs.exposure = /std/math/max(-3.0f32, this.prefs.exposure - 0.25f32); ljus_render_retonemap(this.renderCtrl, this.renderBuf, this.prefs); return() }
+    if(act == StudioAction.exposureInc) { this.prefs.exposure = /std/math/min(3.0f32, this.prefs.exposure + 0.25f32); ljus_render_retonemap(this.renderCtrl, this.renderBuf, this.prefs); return() }
+    if(act == StudioAction.apertureDec) { this.scene.camera.apertureRadius = /std/math/max(0.0f32, this.scene.camera.apertureRadius - 0.02f32); ljus_render_reset(this.renderCtrl, this.renderBuf); return() }
+    if(act == StudioAction.apertureInc) { this.scene.camera.apertureRadius = /std/math/min(0.5f32, this.scene.camera.apertureRadius + 0.02f32); ljus_render_reset(this.renderCtrl, this.renderBuf); return() }
+    if(act == StudioAction.focusDec) { this.scene.camera.focusDistance = /std/math/max(0.4f32, this.scene.camera.focusDistance - 0.25f32); ljus_render_reset(this.renderCtrl, this.renderBuf); return() }
+    if(act == StudioAction.focusInc) { this.scene.camera.focusDistance = /std/math/min(30.0f32, this.scene.camera.focusDistance + 0.25f32); ljus_render_reset(this.renderCtrl, this.renderBuf); return() }
+    if(act == StudioAction.bladesCircle) { this.scene.camera.apertureBlades = 0; ljus_render_reset(this.renderCtrl, this.renderBuf); return() }
+    if(act == StudioAction.bladesHex) { this.scene.camera.apertureBlades = 6; ljus_render_reset(this.renderCtrl, this.renderBuf); return() }
+    if(act == StudioAction.bladesOct) { this.scene.camera.apertureBlades = 8; ljus_render_reset(this.renderCtrl, this.renderBuf); return() }
+    if(act == StudioAction.anamorphic1x) { this.scene.camera.anamorphicRatio = 1.0f32; ljus_render_reset(this.renderCtrl, this.renderBuf); return() }
+    if(act == StudioAction.anamorphic2x) { this.scene.camera.anamorphicRatio = 2.0f32; ljus_render_reset(this.renderCtrl, this.renderBuf); return() }
+    if(act == StudioAction.toggleStudioHdri) {
+      if(this.scene.envMap.enabled) {
+        this.scene.envMap.enabled = false
+        this.scene.hasSky = true
+      } else {
+        this.scene.envMap = make_studio_hdri_probe(128, 64, 1.0f32)
+        this.scene.hasSky = false
+      }
+      scene_prepare_env(this.scene)
+      this.sceneEpoch = this.sceneEpoch + 1
+      ljus_render_reset(this.renderCtrl, this.renderBuf)
+      return()
+    }
+
+    // Quality & Integrator
+    if(act == StudioAction.resFast) { this.prefs.resHd = false; ljus_render_reset(this.renderCtrl, this.renderBuf); return() }
+    if(act == StudioAction.resHd) { this.prefs.resHd = true; ljus_render_reset(this.renderCtrl, this.renderBuf); return() }
+    if(act == StudioAction.spp16) { this.prefs.targetSpp = 16; this.renderCtrl.maxSpp = 16; return() }
+    if(act == StudioAction.spp64) { this.prefs.targetSpp = 64; this.renderCtrl.maxSpp = 64; return() }
+    if(act == StudioAction.spp256) { this.prefs.targetSpp = 256; this.renderCtrl.maxSpp = 256; return() }
+    if(act == StudioAction.spp512) { this.prefs.targetSpp = 512; this.renderCtrl.maxSpp = 512; return() }
+    if(act == StudioAction.bouncesDec) { this.prefs.maxBounces = /std/math/max(2, this.prefs.maxBounces - 1); ljus_render_reset(this.renderCtrl, this.renderBuf); return() }
+    if(act == StudioAction.bouncesInc) { this.prefs.maxBounces = /std/math/min(16, this.prefs.maxBounces + 1); ljus_render_reset(this.renderCtrl, this.renderBuf); return() }
+    if(act == StudioAction.toggleDenoise) { this.prefs.denoise = !this.prefs.denoise; ljus_render_retonemap(this.renderCtrl, this.renderBuf, this.prefs); return() }
+    if(act == StudioAction.toggleCaustics) { this.prefs.caustics = !this.prefs.caustics; ljus_render_reset(this.renderCtrl, this.renderBuf); return() }
+
+    // File Dialogs
+    if(act == StudioAction.openScene) {
+      [String] path{ps_ui_open_panel("Open Ljus Scene (.ljus) or Wavefront OBJ (.obj)")}
+      if(ps_ui_panel_chosen() && path.view().count() > 0) {
+        this.openScenePath(path)
+      }
+      return()
+    }
+    if(act == StudioAction.saveScene) {
+      [StudioIoResult] res{studio_save_scene_dialog(this.scene, this.currentPath)}
+      if(res.status.view().count() > 0) { this.statusMsg = res.status }
+      if(res.ok) { this.currentPath = res.path }
+      return()
+    }
+    if(act == StudioAction.loadHdri) {
+      [StudioIoResult] res{studio_load_hdri_dialog(this.scene)}
+      if(res.status.view().count() > 0) { this.statusMsg = res.status }
+      if(res.ok) {
+        this.sceneEpoch = this.sceneEpoch + 1
+        ljus_render_reset(this.renderCtrl, this.renderBuf)
+      }
+      return()
+    }
+    if(act == StudioAction.renderToFile) {
+      [String] outPath{ps_ui_save_panel("Render HQ Image (.png or .exr)", "ljus_render.png")}
+      if(!ps_ui_panel_chosen() || outPath.view().count() == 0) { return() }
+      [StudioIoResult] res{studio_render_hq_to_path(this.scene, this.prefs, 960, 600, outPath)}
+      this.statusMsg = res.status
+      return()
+    }
+  }
+
+  [private return<ViewportCamera> effects(none)]
+  makeViewportCam([f32] aspect) {
+    [Vec3] eye{this.scene.camera.eye}
+    [Vec3] target{this.scene.camera.target}
+    [Vec3] up{this.scene.camera.up}
+    [Mat4] view{mat4_look_at(eye, target, up)}
+    [Mat4] proj{mat4_perspective_zo(this.scene.camera.fovYDeg * 0.0174532925f32, aspect, 0.08f32, 200.0f32)}
+    [Mat4] vp{proj * view}
+    return(ViewportCamera{
+      [vp00] vp.m00, [vp01] vp.m01, [vp02] vp.m02, [vp03] vp.m03,
+      [vp10] vp.m10, [vp11] vp.m11, [vp12] vp.m12, [vp13] vp.m13,
+      [vp20] vp.m20, [vp21] vp.m21, [vp22] vp.m22, [vp23] vp.m23,
+      [vp30] vp.m30, [vp31] vp.m31, [vp32] vp.m32, [vp33] vp.m33,
+      [v00] view.m00, [v01] view.m01, [v02] view.m02, [v03] view.m03,
+      [v10] view.m10, [v11] view.m11, [v12] view.m12, [v13] view.m13,
+      [v20] view.m20, [v21] view.m21, [v22] view.m22, [v23] view.m23,
+      [v30] view.m30, [v31] view.m31, [v32] view.m32, [v33] view.m33,
+      [eyeX] eye.x, [eyeY] eye.y, [eyeZ] eye.z,
+      [ortho] 0.0f32,
+      [lightDirX] 0.48f32, [lightDirY] 0.76f32, [lightDirZ] 0.44f32,
+      [gridPlane] 0.0f32
+    })
+  }
+
+  [public mut effects(heap_alloc, ffi)]
+  renderFrame() {
+    [StudioMetrics] m{studio_compute_metrics(convert<f64>(this.winW), convert<f64>(this.winH), this.showInspector)}
+    [f32] aspect{convert<f32>(m.vpW / /std/math/max(1.0f64, m.vpH))}
+    this.scene.camera.aspect = aspect
+
+    this.syncPreviewMeshes()
+    ljus_render_sync_tex(this.vp, this.renderCtrl, this.renderBuf)
+    ljus_render_sync_timer(this.renderCtrl, this.raytracedMode, this.isHeadless, studio_action_code(StudioAction.stepRender))
+
+    if(this.vp.isValid()) {
+      this.vp.placeOnCanvas(this.canvas, m.vpX, m.vpY, m.vpW, m.vpH)
+      this.vp.beginFrame(this.makeViewportCam(aspect))
+      [Pass] pass{this.vp.beginPass(SampleCount.msaa4)}
+      [TransformMat4] id{ljus_mat4_to_transform(mat4_identity())}
+      [LjusShaderUniforms] sUni{this.vp.makeUniforms(id, false)}
+      if(this.opaqueMeshToken > 0i32) {
+        pass.setPipeline(this.vp.shadedPipe)
+        pass.setTexture(0i32, Texture{})
+        pass.setUniforms<LjusShaderUniforms>(sUni)
+        pass.draw(Mesh{[token] this.opaqueMeshToken, [vertexCount] 0i32, [indexCount] 0i32})
+      }
+      if(this.glassMeshToken > 0i32) {
+        pass.setPipeline(this.vp.glassPipe)
+        pass.setTexture(0i32, Texture{})
+        pass.setUniforms<LjusShaderUniforms>(sUni)
+        pass.draw(Mesh{[token] this.glassMeshToken, [vertexCount] 0i32, [indexCount] 0i32})
+      }
+      // Composite live progressive GPU spectral film over full viewport or Q Render Region
+      [bool] showTex{(this.raytracedMode || this.renderCtrl.region.active) && this.renderCtrl.gpuTexToken > 0i32 && this.blitQuadToken > 0i32}
+      if(showTex) {
+        [LjusBlitUniforms mut] bu{LjusBlitUniforms{[u0] 0.0f32, [v0] 0.0f32, [u1] 1.0f32, [v1] 1.0f32}}
+        if(!this.raytracedMode && this.renderCtrl.region.active) {
+          bu.u0 = this.renderCtrl.region.u0
+          bu.v0 = this.renderCtrl.region.v0
+          bu.u1 = this.renderCtrl.region.u1
+          bu.v1 = this.renderCtrl.region.v1
+        }
+        pass.setPipeline(this.vp.blitPipe)
+        pass.setTexture(0i32, Texture{[token] this.renderCtrl.gpuTexToken, [width] this.renderCtrl.previewW, [height] this.renderCtrl.previewH})
+        pass.setUniforms<LjusBlitUniforms>(bu)
+        pass.draw(Mesh{[token] this.blitQuadToken, [vertexCount] 0i32, [indexCount] 0i32})
+      }
+      pass.end()
+      this.vp.endFrame()
+    }
+
+    this.canvas.begin()
+    studio_draw_ui(
+      this.canvas, m, this.hits, this.scene, this.sceneTitle, this.presetKey,
+      this.raytracedMode, this.showInspector, this.prefs, this.renderCtrl.region,
+      this.renderCtrl.previewW, this.renderCtrl.previewH, this.statusMsg
+    )
+    this.canvas.end()
+  }
+}

@@ -1,0 +1,97 @@
+# Ljus
+
+Pure-PrimeStruct spectral path tracer, physical optics renderer, standalone `ljus` Metal GPU CLI, and `Ljus.app` macOS studio application.
+
+## Highlights
+
+- **100% Pure PrimeStruct** — zero app-owned C++ or Objective-C++ code. Every shader, compute kernel, BVH builder, denoiser, tonemapper, file encoder, and AppKit/Metal studio widget is written in PrimeStruct.
+- **Hero-Wavelength Spectral Transport** — 4-lane spectral path tracing (`src/render/spectrum.prime`, `integrator_wavefront.prime`) with Jakob–Hanika RGB-to-spectrum upsampling, Sellmeier dispersion (`BK7`, `SF11`, `Fused Silica`, `Diamond`, `Water`, `Crown`, `Flint`), CIE D65 illuminant, and linear ACEScg accumulation.
+- **Metal 3.0 Wavefront + M3 Hardware-RT Pipeline** — flattened SOA `GpuScene` packing 8-wide CWBVH TLAS/BLAS, OpenPBR layered materials, `AreaLight` quads, and HDRI equirectangular probes (`gpu_scene.prime`, `gpu_wavefront.prime`, `gpu_hwrt.prime`, `gpu_hwrt_megakernel.prime`).
+- **Forward Caustics & Volumetric Beams** — bidirectional Sellmeier collimated-beam and glass-targeted `AreaLight` caustic photon tracing (`gpu_caustics.prime`, `prism_caustics.prime`) with surface-aware B3-spline / À-Trous smoothing.
+- **Adaptive G-MoN + Variance-Gated À-Trous Denoising & AgX Tonemapping** — GPU-resident firefly suppression, joint-bilateral normal/depth/albedo denoising (`gpu_denoiser.prime`), and AgX / ACES 2.0 GPU tonemapping (`gpu_tonemap.prime`).
+- **Physical Camera & Studio Optics** — polygonal iris bokeh (`Circle`, `6-Hex`, `8-Oct`), `2x` anamorphic oval bokeh, thin-lens depth of field, and `.exr` HDRI probes (`gpu_env_dof.prime`).
+- **Open Formats** — lossless `.ljus` v1 JSON scene format (`src/io/ljus_scene.prime`), Wavefront `.obj` loader (`src/io/obj_tri.prime`), OpenEXR read/write (`src/io/exr.prime`), and pure-PrimeStruct 24-bit RGB PNG encoder (`src/io/png_encode.prime`).
+
+## Built-in Showcases
+
+| Preset | Description |
+| :--- | :--- |
+| `atelier` | **The Spectral Atelier** — diamond, gold & titanium tori, SF11 flint-glass prism + collimated beam |
+| `newton-prism` | **Newton SF11 Prism** — classic dispersive prism with xenon slit beam |
+| `bokeh-hdri` | **Bokeh + Studio HDRI** — 6-blade hexagonal thin-lens DoF with studio probe |
+| `glass-sphere` | **Glass Sphere** — dispersive sphere on checkerboard ground |
+| `cornell-box` | **Spectral Cornell Box** — classic GI reference scene |
+| `iridescent-silk` | **Iridescent Silk** — thin-film spectral interference shell |
+| `anamorphic-studio` | **Anamorphic Studio** — `2x` oval bokeh neon studio |
+
+## Quick Start
+
+### Verify Everything (4 Stages)
+
+```sh
+./tools/check.sh
+```
+
+Stages:
+1. Pure VM unit tests (`primec --test -O0 tests/unit`)
+2. Standalone CLI & Metal GPU integration tests (`PRIMESTRUCT_GPU_STATS=1`, asserting `cpu_fallbacks=0`, PNG/EXR signatures, `.ljus` round-trip, `.obj` render)
+3. Headless UI scenario & SVG snapshot suite (`tests/headless/run_scenarios.py`)
+4. macOS AppKit + Metal & CLI build gate
+
+### Build & Install `Ljus.app` + `ljus` CLI
+
+```sh
+RELEASE=1 ./tools/install.sh
+```
+
+Installs:
+- `~/Applications/Ljus.app` (with `.ljus` and `.obj` document type associations)
+- `~/.local/bin/ljus` (standalone Metal GPU CLI renderer)
+
+### Render Headless UI & GPU Showcase Snapshots
+
+```sh
+./tools/render.sh
+```
+
+Outputs SVG + PNG studio snapshots to `out/renders/` and GPU showcase renders to `out/renders/gpu/`.
+
+## `ljus` CLI Usage
+
+```sh
+# List built-in showcase presets
+ljus --list-presets
+
+# Render a showcase on Metal GPU to AgX PNG
+ljus --preset newton-prism --width 640 --height 400 --spp 32 --out newton.png
+
+# Export a preset to .ljus v1 JSON and render to linear multi-AOV OpenEXR
+ljus --preset atelier --export-scene atelier.ljus --width 640 --height 400 --spp 16 --out atelier.exr
+
+# Render an external Wavefront .obj mesh with studio HDRI and 2x anamorphic bokeh
+ljus --scene model.obj --hdri studio --aperture 0.14 --blades 6 --anamorphic 2.0 --out model.png
+```
+
+Flags: `--help`, `--list-presets`, `--preset <name>`, `--scene <path.ljus|path.obj>`, `--hdri <studio|path.exr>`, `--export-scene <out.ljus>`, `--out <out.png|out.exr>`, `--width <W>`, `--height <H>`, `--spp <N>`, `--max-bounces <B>`, `--beam-photons <N>`, `--area-photons <N>`, `--exposure <EV>`, `--aperture <R>`, `--focus <D>`, `--blades <N>`, `--anamorphic <ratio>`, `--no-denoise`, `--no-caustics`.
+
+## `Ljus.app` Studio Controls
+
+- **Mouse Navigation:** `Drag` orbits, `Shift+Drag` pans, `Scroll` zooms
+- **Hotkeys:**
+  - `1` — Shaded 3D preview (`4x MSAA`)
+  - `2` — Live progressive GPU spectral raytraced viewport
+  - `Q` — Toggle Softimage XSI-style interactive Render Region (drag corners to resize)
+  - `F` — Frame camera to scene bounds
+  - `I` — Toggle right-hand Studio Inspector sidebar
+  - `Cmd+O` — Open `.ljus` or `.obj`
+  - `Cmd+S` — Save `.ljus`
+  - `Cmd+Shift+R` — Render HQ image to `.png` or `.exr`
+- **Launch with a scene:** `open -a ~/Applications/Ljus.app scene.ljus` (or `.obj`)
+
+## Embedding as a Library
+
+Pure domain modules under `src/math/`, `src/io/`, and `src/render/` have zero `/std/ui/*` or FFI dependencies and can be imported directly into other PrimeStruct applications (e.g., via `external/ljus`).
+
+## License
+
+See [LICENSE](LICENSE).

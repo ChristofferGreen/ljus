@@ -1,0 +1,36 @@
+// Builds Ljus.app in 100% pure PrimeStruct with PrimeStruct's runtime manifest (`cc.runtime(...)`),
+// linking either the macOS Metal + AppKit backend (`out/appkit/ljus`) or the deterministic
+// headless software rasterizer + SVG backend (`out/headless/ljus`).
+//
+//   primec build . --option backend=appkit
+//   primec build . --option backend=headless
+//   primec build . --release
+import /std/build/*
+import /std/collections/vector/*
+import /std/text/*
+
+[Graph effects(heap_alloc)]
+build([Build mut] b) {
+  [vector<String> mut] backends{vector<String>{}}
+  backends.push(stringFrom("appkit"))
+  backends.push(stringFrom("headless"))
+  [String] backend{b.optionChoice("backend", backends, "appkit", "UI backend to link: appkit (macOS + Metal) or headless (SVG + software Z-buffer)")}
+  [i32] defaultOpt{if(b.isRelease(), then() { 2 }, else() { 0 })}
+  [i32] opt{b.option("opt", defaultOpt, "Optimization level (0-3); defaults to 2 with --release, else 0")}
+  [String] extra{b.option("cxx_flag", "", "Extra flag for the C++ compiler and linker")}
+
+  [Compiler mut] cc{b.compiler()}
+  cc.emit("optexe")
+  cc.optimize(opt)
+  if(!extra.equalsText("")) {
+    cc.linkArg(extra.view())
+  }
+  if(backend.equalsText("headless")) {
+    cc.runtime("gfx:headless")
+    b.executable("headless/ljus", cc, "src/main.prime")
+  } else {
+    cc.runtime("gfx:metal")
+    b.executable("appkit/ljus", cc, "src/main.prime")
+  }
+  return(b.graph())
+}

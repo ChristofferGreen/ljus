@@ -1,0 +1,187 @@
+// File I/O & offline HQ render export for Ljus.app (zero /std/os/* imports).
+import /std/collections/*
+import /std/file/*
+import /std/file_path/*
+import /std/math/*
+import /std/text/*
+import /std/text/view/*
+import /std/ui/native/*
+import<"../io/exr.prime">
+import<"../io/ljus_scene.prime">
+import<"../io/png_encode.prime">
+import<"../io/scene_helpers.prime">
+import<"../render/film_color.prime">
+import<"../render/gpu_env_dof.prime">
+import<"../render/integrator_wavefront.prime">
+import<"../render/prism_caustics.prime">
+import<"../render/gpu_scene.prime">
+import<"../render/gpu_wavefront.prime">
+import<"../render/gpu_caustics.prime">
+import<"../render/gpu_denoiser.prime">
+import<"../render/gpu_tonemap.prime">
+import<"./studio_state.prime">
+
+[public struct]
+StudioIoResult() {
+  [public bool] ok{false}
+  [public String] path{""}
+  [public String] status{""}
+  [public RenderScene] scene{RenderScene{}}
+  [public f32] exposure{0.0f32}
+  [public bool] hasExposure{false}
+}
+
+[private return<void> effects(none)]
+sio_ignore_err([FileError] err) { }
+
+[private return<i32> effects(file_write) on_error<FileError, sio_ignore_err>]
+sio_write_u8_impl([StringView] path, [vector<u8>] bytes, [bool mut] okOut) {
+  [File<Write>] f{/File/openWrite(path)?}
+  for([i32 mut] i{0}; i < bytes.count(); ++i) {
+    f.writeByte(bytes[i])?
+  }
+  f.flush()?
+  f.close()?
+  okOut = true
+  return(0)
+}
+
+[private return<i32> effects(heap_alloc, file_write)]
+sio_write_u8_file([String] path, [vector<u8>] bytes) {
+  [bool mut] ok{false}
+  sio_write_u8_impl(path.view(), bytes, ok)
+  return(if(ok) { 0 } else { 1 })
+}
+
+[private return<i32> effects(heap_alloc, file_read) on_error<FileError, sio_ignore_err>]
+sio_read_u8_impl([StringView] path, [vector<u8> mut] out, [bool mut] okOut) {
+  [File<Read>] f{/File/openRead(path)?}
+  [bool mut] reading{true}
+  while(reading) {
+    [u8 mut] b{0u8}
+    [Result<FileError>] res{f.readByte(b)}
+    if(!Result.error(res)) {
+      out.push(b)
+    } else {
+      reading = false
+    }
+  }
+  f.close()?
+  okOut = true
+  return(0)
+}
+
+[public return<StudioIoResult> effects(heap_alloc)]
+studio_load_scene_from_path([String] path, [f32] aspect) {
+  [String] text{ps_ui_read_text(path)}
+  if(text.view().count() == 0) {
+    return(StudioIoResult{[ok] false, [path] path, [status] "Failed to read scene file"})
+  }
+  if(ljus_ends_with_ci(path.view(), ".obj")) {
+    [RenderScene] sc{build_scene_from_obj_text(text.view(), aspect)}
+    return(StudioIoResult{[ok] true, [path] path, [status] "Loaded OBJ mesh into studio rig", [scene] sc})
+  }
+  [LjusSceneLoadResult] loaded{ljus_deserialize_scene(text.view())}
+  if(!loaded.ok) {
+    [String mut] msg{stringFrom("Invalid .ljus: ")}
+    msg.appendString(loaded.error)
+    return(StudioIoResult{[ok] false, [path] path, [status] msg})
+  }
+  [RenderScene mut] sc{loaded.scene}
+  sc.camera.aspect = /std/math/max(0.25f32, aspect)
+  return(StudioIoResult{
+    [ok] true, [path] path, [status] "Loaded .ljus scene",
+    [scene] sc, [exposure] loaded.exposure, [hasExposure] true
+  })
+}
+
+[public return<StudioIoResult> effects(heap_alloc)]
+studio_save_scene_dialog([RenderScene] sc, [String] currentPath) {
+  [String] path{ps_ui_save_panel("Save Ljus Scene (.ljus)", "scene.ljus")}
+  if(!ps_ui_panel_chosen() || path.view().count() == 0) {
+    return(StudioIoResult{})
+  }
+  [String] json{ljus_serialize_scene(sc)}
+  if(ps_ui_write_text(path, json)) {
+    return(StudioIoResult{[ok] true, [path] path, [status] "Saved .ljus scene"})
+  }
+  return(StudioIoResult{[ok] false, [path] currentPath, [status] "Failed to save .ljus scene"})
+}
+
+[public return<StudioIoResult> effects(heap_alloc, file_read)]
+studio_load_hdri_dialog([RenderScene mut] sc) {
+  [String] path{ps_ui_open_panel("Load HDRI Environment (.exr)")}
+  if(!ps_ui_panel_chosen() || path.view().count() == 0) {
+    return(StudioIoResult{})
+  }
+  [vector<u8> mut] bytes{vector<u8>()}
+  [bool mut] ok{false}
+  sio_read_u8_impl(path.view(), bytes, ok)
+  if(!ok || bytes.count() == 0) {
+    return(StudioIoResult{[ok] false, [path] path, [status] "Failed to read .exr HDRI file"})
+  }
+  [EnvMapHdri] env{env_map_from_exr_bytes(bytes, 1.0f32, 0.0f32)}
+  if(!env.enabled) {
+    return(StudioIoResult{[ok] false, [path] path, [status] "Invalid .exr HDRI image"})
+  }
+  sc.envMap = env
+  sc.hasSky = false
+  scene_prepare_env(sc)
+  return(StudioIoResult{[ok] true, [path] path, [status] "Loaded HDRI environment"})
+}
+
+[public return<StudioIoResult> effects(heap_alloc, gpu_dispatch, file_write)]
+studio_render_hq_to_path([RenderScene] sc, [StudioPrefs] prefs, [i32] width, [i32] height, [String] outPath) {
+  [i32] w{/std/math/max(64, width)}
+  [i32] h{/std/math/max(48, height)}
+  [i32] spp{/std/math/max(1, prefs.targetSpp)}
+  [i32] maxBounces{/std/math/max(2, prefs.maxBounces)}
+  [RenderScene mut] renderSc{sc}
+  renderSc.camera.aspect = convert<f32>(w) / convert<f32>(h)
+  [GpuScene] gpuSc{upload_gpu_scene(renderSc)}
+  [RenderConfig] cfg{RenderConfig{
+    [width] w, [height] h, [spp] spp, [maxBounces] maxBounces,
+    [baseSeed] 2026u64, [useAgx] true, [exposure] prefs.exposure
+  }}
+  [bool] hasAreaCaustics{prefs.caustics && gpuSc.hasGlassBounds && gpuSc.lightCount > 0}
+  [RenderFilm mut] film{film_new(w, h)}
+  if(spp >= 10) {
+    [i32] passes{if(prefs.denoise) { 4 } else { 0 }}
+    film = render_scene_gpu_gmon_filtered(renderSc, gpuSc, cfg, hasAreaCaustics, passes)
+  } else {
+    render_scene_gpu_spp_batch_ex(renderSc, gpuSc, cfg, film, 0, spp, hasAreaCaustics)
+    if(prefs.denoise) { gpu_filter_camera_film_aov(film, 3) }
+  }
+  if(prefs.caustics && renderSc.hasCollimatedBeam) {
+    [i32] beamPhotons{/std/math/clamp(w * h * 4, 150000, 2000000)}
+    [CausticAccum mut] beamAcc{trace_spectral_caustic_beam_to_accum_gpu(renderSc, gpuSc, renderSc.collimatedBeam, film, beamPhotons, 9101u64)}
+    gpu_smooth_caustic_accum(film, beamAcc)
+    caustic_accum_merge_into_film(film, beamAcc)
+  }
+  if(hasAreaCaustics) {
+    [i32] areaPhotons{/std/math/clamp(w * h * 2, 100000, 1000000)}
+    [CausticAccum mut] areaAcc{trace_area_light_caustics_to_accum_gpu(renderSc, gpuSc, film, areaPhotons, 7101u64)}
+    gpu_smooth_arealight_caustic_accum(film, areaAcc, 4)
+    caustic_accum_merge_into_film(film, areaAcc)
+  }
+
+  [i32 mut] rc{1}
+  if(ljus_ends_with_ci(outPath.view(), ".exr")) {
+    [ExrImage] exrImg{film_to_exr(film)}
+    [vector<i32>] exrI32{exr_encode_bytes(exrImg)}
+    [vector<u8> mut] exrBytes{vector<u8>()}
+    for([i32 mut] i{0}; i < exrI32.count(); ++i) { exrBytes.push(convert<u8>(exrI32[i])) }
+    rc = sio_write_u8_file(outPath, exrBytes)
+  } else {
+    [vector<i32>] rgba{film_to_rgba8_bytes_gpu(film, prefs.exposure, true)}
+    [vector<u8>] pngBytes{encode_png_rgba_as_rgb(rgba, w, h)}
+    rc = sio_write_u8_file(outPath, pngBytes)
+  }
+  if(rc != 0) {
+    return(StudioIoResult{[ok] false, [path] outPath, [status] "Failed to write rendered image"})
+  }
+  [String mut] msg{stringFrom("Rendered ")}
+  msg.appendI64(convert<i64>(w)); msg.append("x"); msg.appendI64(convert<i64>(h))
+  msg.append(" @ "); msg.appendI64(convert<i64>(spp)); msg.append(" spp -> "); msg.appendString(outPath)
+  return(StudioIoResult{[ok] true, [path] outPath, [status] msg})
+}

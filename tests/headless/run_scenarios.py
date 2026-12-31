@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Automated headless scenario and SVG/3D snapshot assertion suite for Ljus.app."""
+
+import os
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests"))
+from _primestruct import primestruct_env, resolve_primestruct
+
+BINARY = ROOT / "out" / "headless" / "ljus"
+CLI_BINARY = ROOT / "out" / "cli" / "ljus"
+
+
+def build_headless():
+    ps_dir, build_dir = resolve_primestruct()
+    env = primestruct_env(ps_dir)
+    subprocess.run(
+        [str(build_dir / "primec"), "build", ".", "--option", "backend=headless"],
+        cwd=ROOT,
+        env=env,
+        check=True,
+    )
+
+
+def run_script(snap_dir, data_dir, script, cli_args=None):
+    env = os.environ.copy()
+    env["PS_UI_DATA_DIR"] = str(data_dir)
+    env["PS_UI_CANVAS_SNAPSHOTS"] = str(snap_dir)
+    env["PS_UI_CANVAS_SCRIPT"] = f"{script};quit"
+    cmd = [str(BINARY)]
+    if cli_args:
+        cmd.extend(str(a) for a in cli_args)
+    proc = subprocess.run(
+        cmd,
+        cwd=str(ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    if proc.returncode != 0:
+        raise AssertionError(f"headless run failed ({proc.returncode}):\n{proc.stderr}\n{proc.stdout}")
+
+
+def parse_svg_texts(svg_path):
+    tree = ET.parse(svg_path)
+    out = []
+    for elem in tree.getroot().iter():
+        if elem.tag.split("}")[-1] == "text":
+            txt = "".join(elem.itertext()).strip()
+            if txt:
+                out.append(txt)
+    return out
+
+
+def assert_embedded_viewport_png(svg_path):
+    tree = ET.parse(svg_path)
+    images = [el for el in tree.getroot().iter() if el.tag.split("}")[-1] == "image"]
+    if not images:
+        raise AssertionError(f"{svg_path.name} contains no embedded <image> for the 3D viewport")
+    for img in images:
+        href = img.attrib.get("href") or img.attrib.get("{http://www.w3.org/1999/xlink}href") or ""
+        if "data:image/png;base64," in href and len(href) > 200:
+            return
+    raise AssertionError(f"{svg_path.name} embedded <image> has empty or missing base64 PNG payload")
+
+
+def assert_labels(svg_path, expected):
+    joined = "\n".join(parse_svg_texts(svg_path))
+    missing = [label for label in expected if label not in joined]
+    if missing:
+        raise AssertionError(f"{svg_path.name} missing expected label(s): {missing}")
+
+
+def scenario_boot_and_controls():
+    with tempfile.TemporaryDirectory() as tmp:
+        snap = Path(tmp) / "snaps"
+        data = Path(tmp) / "data"
+        snap.mkdir()
+        data.mkdir()
+        # 10 = modeShaded, 11 = modeRaytraced, 12 = toggleRegion, 16 = stepRender,
+        # 21 = presetNewtonPrism, 33 = exposureInc, 39 = bladesHex, 42 = anamorphic2x
+        run_script(
+            snap,
+            data,
+            "command:10;snap:shaded;"
+            "command:11;command:16;snap:raytraced;"
+            "command:21;command:33;command:39;command:42;command:16;snap:newton_optics;"
+            "command:10;command:12;command:16;snap:region",
+        )
+        assert_labels(
+            snap / "shaded.svg",
+            [
+                "LJUS",
+                "Spectral Atelier",
+                "STUDIO PRESETS",
+                "OPTICAL CAMERA & BOKEH",
+                "INTEGRATOR & QUALITY",
+                "SCENE TELEMETRY",
+                "Render PNG/EXR…",
+            ],
+        )
+        assert_embedded_viewport_png(snap / "shaded.svg")
+        assert_embedded_viewport_png(snap / "raytraced.svg")
+        assert_labels(snap / "newton_optics.svg", ["Newton SF11 Prism", "0.25"])
+        assert_labels(snap / "region.svg", ["Region ·"])
+
+
+def scenario_open_exported_ljus():
+    if not CLI_BINARY.exists():
+        print("skipping scenario_open_exported_ljus (out/cli/ljus not built)")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        ljus_file = tmp_dir / "cornell.ljus"
+        snap = tmp_dir / "snaps"
+        data = tmp_dir / "data"
+        snap.mkdir()
+        data.mkdir()
+        subprocess.run(
+            [str(CLI_BINARY), "--preset", "cornell-box", "--export-scene", str(ljus_file)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        run_script(snap, data, "command:10;snap:opened", cli_args=[ljus_file])
+        assert_labels(snap / "opened.svg", ["Custom Scene", "STUDIO PRESETS"])
+        assert_embedded_viewport_png(snap / "opened.svg")
+
+
+def main():
+    build_headless()
+    scenario_boot_and_controls()
+    scenario_open_exported_ljus()
+    print("All Ljus headless scenarios passed.")
+
+
+if __name__ == "__main__":
+    main()

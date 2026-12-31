@@ -1,0 +1,335 @@
+// Standalone Metal GPU CLI Renderer for Ljus.
+// Build:
+//   primec --emit=optexe -O2 src/cli_main.prime -o out/cli/ljus \
+//     --link-arg "$PRIMESTRUCT_STDLIB/std/os/os_posix.cpp"
+// Usage:
+//   ljus [--help] [--list-presets] [--preset <name>] [--scene <path.ljus|path.obj>]
+//        [--hdri <studio|path.exr>] [--export-scene <out.ljus>] [--out <out.png|out.exr>]
+//        [--width <W>] [--height <H>] [--spp <N>] [--max-bounces <B>]
+//        [--beam-photons <N>] [--area-photons <N>] [--exposure <EV>]
+//        [--aperture <R>] [--focus <D>] [--blades <N>] [--anamorphic <ratio>]
+//        [--no-denoise] [--no-caustics]
+import /std/collections/*
+import /std/math/*
+import /std/os/*
+import /std/text/*
+import /std/text/view/*
+import<"./io/exr.prime">
+import<"./io/ljus_scene.prime">
+import<"./io/png_encode.prime">
+import<"./io/scene_helpers.prime">
+import<"./render/film_color.prime">
+import<"./render/gpu_env_dof.prime">
+import<"./render/integrator_wavefront.prime">
+import<"./render/prism_caustics.prime">
+import<"./render/showcases.prime">
+import<"./render/gpu_scene.prime">
+import<"./render/gpu_wavefront.prime">
+import<"./render/gpu_caustics.prime">
+import<"./render/gpu_denoiser.prime">
+import<"./render/gpu_tonemap.prime">
+
+[private return<i32> effects(none)]
+cli_parse_i32([StringView] v, [i32] fallback) {
+  if(v.count() <= 0) { return(fallback) }
+  [i32 mut] idx{0}; [i32 mut] sign{1}
+  if(convert<i32>(v.byteAt(0)) == 45) { sign = -1; idx = 1 }
+  if(idx >= v.count()) { return(fallback) }
+  [i32 mut] acc{0}
+  for([i32 mut] i{idx}; i < v.count(); ++i) {
+    [i32] b{convert<i32>(v.byteAt(i))}
+    if(b < 48 || b > 57) { return(fallback) }
+    acc = acc * 10 + (b - 48)
+  }
+  return(acc * sign)
+}
+
+[private return<f32> effects(none)]
+cli_parse_f32([StringView] v, [f32] fallback) {
+  if(v.count() <= 0) { return(fallback) }
+  [i32 mut] idx{0}; [f32 mut] sign{1.0f32}
+  if(convert<i32>(v.byteAt(0)) == 45) { sign = -1.0f32; idx = 1 }
+  if(idx >= v.count()) { return(fallback) }
+  [f32 mut] acc{0.0f32}; [f32 mut] fracScale{1.0f32}; [bool mut] inFrac{false}
+  for([i32 mut] i{idx}; i < v.count(); ++i) {
+    [i32] b{convert<i32>(v.byteAt(i))}
+    if(b == 46 && !inFrac) { inFrac = true }
+    else {
+      if(b < 48 || b > 57) { return(fallback) }
+      if(inFrac) {
+        fracScale = fracScale * 0.1f32
+        acc = acc + convert<f32>(b - 48) * fracScale
+      } else {
+        acc = acc * 10.0f32 + convert<f32>(b - 48)
+      }
+    }
+  }
+  return(acc * sign)
+}
+
+[private return<String> effects(heap_alloc, file_read)]
+cli_read_file_string([String] path, [bool mut] okOut) {
+  [String mut] out{stringFrom("")}
+  [i32] rc{readFile(path, out, 67108864i32)}
+  okOut = (rc == 0i32)
+  return(out)
+}
+
+[private return<vector<u8>> effects(heap_alloc, file_read)]
+cli_read_file_u8([String] path, [bool mut] okOut) {
+  [String] text{cli_read_file_string(path, okOut)}
+  [vector<u8> mut] buf{vector<u8>()}
+  if(!okOut) { return(buf) }
+  [StringView] v{text.view()}
+  for([i32 mut] i{0}; i < v.count(); ++i) {
+    buf.push(v.byteAt(i))
+  }
+  return(buf)
+}
+
+[private return<i32> effects(heap_alloc, file_write)]
+cli_write_file_u8([String] path, [vector<u8>] bytes) {
+  return(writeFileAtomic(path, bytes.slice(), false))
+}
+
+[private return<i32> effects(heap_alloc, file_write)]
+cli_write_file_string([String] path, [String] text) {
+  [vector<u8> mut] bytes{vector<u8>()}
+  [StringView] v{text.view()}
+  for([i32 mut] i{0}; i < v.count(); ++i) {
+    bytes.push(v.byteAt(i))
+  }
+  return(writeFileAtomic(path, bytes.slice(), false))
+}
+
+[private return<void> effects(io_out)]
+cli_print_usage() {
+  print_line("Ljus - Pure-PrimeStruct Spectral Path Tracer (Metal GPU CLI)")
+  print_line("Usage:")
+  print_line("  ljus [--help|-h] [--list-presets]")
+  print_line("       [--preset <name>] [--scene <path.ljus|path.obj>]")
+  print_line("       [--hdri <studio|path.exr>] [--export-scene <out.ljus>]")
+  print_line("       [--out <out.png|out.exr>]")
+  print_line("       [--width <W>] [--height <H>] [--spp <N>] [--max-bounces <B>]")
+  print_line("       [--beam-photons <N>] [--area-photons <N>] [--exposure <EV>]")
+  print_line("       [--aperture <R>] [--focus <D>] [--blades <N>] [--anamorphic <ratio>]")
+  print_line("       [--no-denoise] [--no-caustics]")
+}
+
+[return<i32> effects(heap_alloc, gpu_dispatch, file_read, file_write, io_out, io_err)]
+main([array<string>] args) {
+  [i32 mut] width{640}
+  [i32 mut] height{400}
+  [i32 mut] spp{32}
+  [i32 mut] maxBounces{8}
+  [i32 mut] beamPhotons{400000}
+  [i32 mut] areaPhotons{150000}
+  [f32 mut] exposure{0.0f32}
+  [bool mut] hasExposureOverride{false}
+  [f32 mut] apertureOverride{0.0f32}
+  [bool mut] hasApertureOverride{false}
+  [f32 mut] focusOverride{0.0f32}
+  [bool mut] hasFocusOverride{false}
+  [i32 mut] bladesOverride{0}
+  [bool mut] hasBladesOverride{false}
+  [f32 mut] anamorphicOverride{1.0f32}
+  [bool mut] hasAnamorphicOverride{false}
+  [bool mut] doDenoise{true}
+  [bool mut] doCaustics{true}
+  [String mut] presetName{stringFrom("atelier")}
+  [String mut] scenePath{stringFrom("")}
+  [String mut] hdriArg{stringFrom("")}
+  [String mut] exportScenePath{stringFrom("")}
+  [String mut] outPath{stringFrom("")}
+
+  [i32] argc{args.count()}
+  for([i32 mut] i{1}; i < argc; ++i) {
+    [String] a{argumentText(i)}
+    [StringView] av{a.view()}
+    if(ljus_str_eq(av, "--help") || ljus_str_eq(av, "-h")) {
+      cli_print_usage()
+      return(0)
+    }
+    if(ljus_str_eq(av, "--list-presets")) {
+      [vector<String>] names{ljus_preset_names()}
+      for([i32 mut] k{0}; k < names.count(); ++k) {
+        [String] pName{names[k]}
+        print_line(pName)
+      }
+      return(0)
+    }
+    [bool mut] matched{false}
+    if(ljus_str_eq(av, "--no-denoise")) {
+      doDenoise = false
+      matched = true
+    }
+    if(!matched && ljus_str_eq(av, "--no-caustics")) {
+      doCaustics = false
+      matched = true
+    }
+    if(!matched && i + 1 < argc) {
+      [String] val{argumentText(i + 1)}
+      [StringView] vv{val.view()}
+      if(ljus_str_eq(av, "--preset")) { presetName = val; i = i + 1; matched = true }
+      if(!matched && ljus_str_eq(av, "--scene")) { scenePath = val; i = i + 1; matched = true }
+      if(!matched && ljus_str_eq(av, "--hdri")) { hdriArg = val; i = i + 1; matched = true }
+      if(!matched && ljus_str_eq(av, "--export-scene")) { exportScenePath = val; i = i + 1; matched = true }
+      if(!matched && ljus_str_eq(av, "--out")) { outPath = val; i = i + 1; matched = true }
+      if(!matched && ljus_str_eq(av, "--width")) { width = /std/math/max(16, cli_parse_i32(vv, width)); i = i + 1; matched = true }
+      if(!matched && ljus_str_eq(av, "--height")) { height = /std/math/max(16, cli_parse_i32(vv, height)); i = i + 1; matched = true }
+      if(!matched && ljus_str_eq(av, "--spp")) { spp = /std/math/max(1, cli_parse_i32(vv, spp)); i = i + 1; matched = true }
+      if(!matched && ljus_str_eq(av, "--max-bounces")) { maxBounces = /std/math/max(1, cli_parse_i32(vv, maxBounces)); i = i + 1; matched = true }
+      if(!matched && ljus_str_eq(av, "--beam-photons")) { beamPhotons = /std/math/max(0, cli_parse_i32(vv, beamPhotons)); i = i + 1; matched = true }
+      if(!matched && ljus_str_eq(av, "--area-photons")) { areaPhotons = /std/math/max(0, cli_parse_i32(vv, areaPhotons)); i = i + 1; matched = true }
+      if(!matched && ljus_str_eq(av, "--exposure")) { exposure = cli_parse_f32(vv, exposure); hasExposureOverride = true; i = i + 1; matched = true }
+      if(!matched && ljus_str_eq(av, "--aperture")) { apertureOverride = /std/math/max(0.0f32, cli_parse_f32(vv, 0.0f32)); hasApertureOverride = true; i = i + 1; matched = true }
+      if(!matched && ljus_str_eq(av, "--focus")) { focusOverride = /std/math/max(0.05f32, cli_parse_f32(vv, 4.0f32)); hasFocusOverride = true; i = i + 1; matched = true }
+      if(!matched && ljus_str_eq(av, "--blades")) { bladesOverride = /std/math/max(0, cli_parse_i32(vv, 0)); hasBladesOverride = true; i = i + 1; matched = true }
+      if(!matched && ljus_str_eq(av, "--anamorphic")) { anamorphicOverride = /std/math/max(0.25f32, cli_parse_f32(vv, 1.0f32)); hasAnamorphicOverride = true; i = i + 1; matched = true }
+      if(!matched) {
+        print_line_error("Unknown argument:")
+        print_line_error(a)
+        return(1)
+      }
+    }
+    if(!matched) {
+      print_line_error("Unknown or incomplete argument:")
+      print_line_error(a)
+      return(1)
+    }
+  }
+
+  [f32] aspect{convert<f32>(width) / convert<f32>(height)}
+  [RenderScene mut] sc{RenderScene{}}
+  if(scenePath.view().count() > 0) {
+    [bool mut] readOk{false}
+    [String] text{cli_read_file_string(scenePath, readOk)}
+    if(!readOk) {
+      print_line_error("Failed to read scene file:")
+      print_line_error(scenePath)
+      return(1)
+    }
+    if(ljus_ends_with_ci(scenePath.view(), ".obj")) {
+      sc = build_scene_from_obj_text(text.view(), aspect)
+    } else {
+      [LjusSceneLoadResult] loaded{ljus_deserialize_scene(text.view())}
+      if(!loaded.ok) {
+        print_line_error("Invalid .ljus scene file:")
+        print_line_error(loaded.error)
+        return(1)
+      }
+      sc = loaded.scene
+      sc.camera.aspect = aspect
+      if(!hasExposureOverride) { exposure = loaded.exposure }
+    }
+  } else {
+    sc = build_ljus_preset_scene(presetName.view(), aspect)
+  }
+
+  // Optional HDRI probe override
+  if(hdriArg.view().count() > 0) {
+    if(ljus_str_eq(hdriArg.view(), "studio")) {
+      sc.envMap = make_studio_hdri_probe(128, 64, 1.0f32)
+      sc.hasSky = false
+    } else {
+      [bool mut] hOk{false}
+      [vector<u8>] hBytes{cli_read_file_u8(hdriArg, hOk)}
+      if(!hOk || hBytes.count() == 0) {
+        print_line_error("Failed to read HDRI EXR file:")
+        print_line_error(hdriArg)
+        return(1)
+      }
+      sc.envMap = env_map_from_exr_bytes(hBytes, 1.0f32, 0.0f32)
+      if(!sc.envMap.enabled) {
+        print_line_error("Failed to decode HDRI EXR image:")
+        print_line_error(hdriArg)
+        return(1)
+      }
+      sc.hasSky = false
+    }
+    scene_prepare_env(sc)
+  }
+
+  // Optional camera/optical overrides
+  if(hasApertureOverride) { sc.camera.apertureRadius = apertureOverride }
+  if(hasFocusOverride) { sc.camera.focusDistance = focusOverride }
+  if(hasBladesOverride) { sc.camera.apertureBlades = bladesOverride }
+  if(hasAnamorphicOverride) { sc.camera.anamorphicRatio = anamorphicOverride }
+
+  // Optional .ljus scene export
+  if(exportScenePath.view().count() > 0) {
+    [String] jsonText{ljus_serialize_scene(sc)}
+    if(cli_write_file_string(exportScenePath, jsonText) != 0) {
+      print_line_error("Failed to write exported .ljus scene:")
+      print_line_error(exportScenePath)
+      return(1)
+    }
+    [String mut] expMsg{stringFrom("Exported scene -> ")}
+    expMsg.appendString(exportScenePath)
+    print_line(expMsg)
+    if(outPath.view().count() == 0) {
+      return(0)
+    }
+  }
+
+  if(outPath.view().count() == 0) {
+    cli_print_usage()
+    return(1)
+  }
+
+  [i64] t0{ps_os_monotonic_ms()}
+  [GpuScene] gpuSc{upload_gpu_scene(sc)}
+  [bool] hasAreaCaustics{doCaustics && gpuSc.hasGlassBounds && gpuSc.lightCount > 0}
+  [RenderConfig] cfg{RenderConfig{
+    [width] width, [height] height, [spp] spp, [maxBounces] maxBounces,
+    [baseSeed] 2026u64, [useAgx] true, [exposure] exposure
+  }}
+
+  [RenderFilm mut] film{film_new(width, height)}
+  if(spp >= 10) {
+    [i32] passes{if(doDenoise) { 4 } else { 0 }}
+    film = render_scene_gpu_gmon_filtered(sc, gpuSc, cfg, hasAreaCaustics, passes)
+  } else {
+    render_scene_gpu_spp_batch_ex(sc, gpuSc, cfg, film, 0, spp, hasAreaCaustics)
+    if(doDenoise) { gpu_filter_camera_film_aov(film, 3) }
+  }
+
+  if(doCaustics && sc.hasCollimatedBeam && beamPhotons > 0) {
+    [CausticAccum mut] beamAcc{trace_spectral_caustic_beam_to_accum_gpu(sc, gpuSc, sc.collimatedBeam, film, beamPhotons, 9001u64)}
+    gpu_smooth_caustic_accum(film, beamAcc)
+    caustic_accum_merge_into_film(film, beamAcc)
+  }
+  if(hasAreaCaustics && areaPhotons > 0) {
+    [CausticAccum mut] areaAcc{trace_area_light_caustics_to_accum_gpu(sc, gpuSc, film, areaPhotons, 7001u64)}
+    gpu_smooth_arealight_caustic_accum(film, areaAcc, 4)
+    caustic_accum_merge_into_film(film, areaAcc)
+  }
+
+  [i32 mut] writeRc{1}
+  if(ljus_ends_with_ci(outPath.view(), ".exr")) {
+    [ExrImage] exrImg{film_to_exr(film)}
+    [vector<i32>] exrI32{exr_encode_bytes(exrImg)}
+    [vector<u8> mut] exrBytes{vector<u8>()}
+    for([i32 mut] i{0}; i < exrI32.count(); ++i) {
+      exrBytes.push(convert<u8>(exrI32[i]))
+    }
+    writeRc = cli_write_file_u8(outPath, exrBytes)
+  } else {
+    [vector<i32>] rgba{film_to_rgba8_bytes_gpu(film, exposure, true)}
+    [vector<u8>] pngBytes{encode_png_rgba_as_rgb(rgba, width, height)}
+    writeRc = cli_write_file_u8(outPath, pngBytes)
+  }
+  if(writeRc != 0) {
+    print_line_error("Failed to write output image:")
+    print_line_error(outPath)
+    return(1)
+  }
+
+  [i64] elapsedMs{ps_os_monotonic_ms() - t0}
+  [String mut] done{stringFrom("Rendered ")}
+  done.appendI64(convert<i64>(width)); done.append("x"); done.appendI64(convert<i64>(height))
+  done.append(" @ "); done.appendI64(convert<i64>(spp)); done.append(" spp in ")
+  done.appendI64(elapsedMs); done.append(" ms -> "); done.appendString(outPath)
+  print_line(done)
+  return(0)
+}

@@ -1,0 +1,203 @@
+// Ljus.app — Standalone Pure-PrimeStruct Spectral Path Tracer Studio (macOS AppKit + Metal / Headless).
+import /std/collections/*
+import /std/math/*
+import /std/text/*
+import /std/text/view/*
+import /std/ui/canvas/*
+import /std/ui/native/*
+import<"./io/scene_helpers.prime">
+import<"./render/region_state.prime">
+import<"./app/studio_state.prime">
+import<"./app/studio_app.prime">
+
+[private effects(none)]
+install_ljus_menu_bar() {
+  appMenu{ps_ui_menu_create("Ljus")}
+  ps_ui_menu_add_standard(appMenu, 9)
+  ps_ui_menu_add_separator(appMenu)
+  ps_ui_menu_add_standard(appMenu, 10)
+  ps_ui_menu_add_standard(appMenu, 11)
+  ps_ui_menu_add_separator(appMenu)
+  ps_ui_menu_add_standard(appMenu, 8)
+  ps_ui_menu_bar_add_role(appMenu, 1)
+
+  fileMenu{ps_ui_menu_create("File")}
+  ps_ui_menu_add_item(fileMenu, "Open Scene / OBJ…", "cmd+o", studio_action_code(StudioAction.openScene))
+  ps_ui_menu_add_item(fileMenu, "Save .ljus…", "cmd+s", studio_action_code(StudioAction.saveScene))
+  ps_ui_menu_add_item(fileMenu, "Load HDRI (.exr)…", "", studio_action_code(StudioAction.loadHdri))
+  ps_ui_menu_add_separator(fileMenu)
+  ps_ui_menu_add_item(fileMenu, "Render PNG / EXR…", "cmd+shift+r", studio_action_code(StudioAction.renderToFile))
+  ps_ui_menu_bar_add(fileMenu)
+
+  presetMenu{ps_ui_menu_create("Presets")}
+  ps_ui_menu_add_item(presetMenu, "Spectral Atelier", "", studio_action_code(StudioAction.presetAtelier))
+  ps_ui_menu_add_item(presetMenu, "Newton SF11 Prism", "", studio_action_code(StudioAction.presetNewtonPrism))
+  ps_ui_menu_add_item(presetMenu, "Bokeh + Studio HDRI", "", studio_action_code(StudioAction.presetBokehHdri))
+  ps_ui_menu_add_item(presetMenu, "Glass Sphere", "", studio_action_code(StudioAction.presetGlassSphere))
+  ps_ui_menu_add_item(presetMenu, "Cornell Box", "", studio_action_code(StudioAction.presetCornellBox))
+  ps_ui_menu_add_item(presetMenu, "Iridescent Silk", "", studio_action_code(StudioAction.presetIridescentSilk))
+  ps_ui_menu_add_item(presetMenu, "Anamorphic Studio", "", studio_action_code(StudioAction.presetAnamorphicStudio))
+  ps_ui_menu_bar_add(presetMenu)
+
+  renderMenu{ps_ui_menu_create("Render")}
+  ps_ui_menu_add_item(renderMenu, "Shaded 3D Preview", "1", studio_action_code(StudioAction.modeShaded))
+  ps_ui_menu_add_item(renderMenu, "Live GPU Raytraced", "2", studio_action_code(StudioAction.modeRaytraced))
+  ps_ui_menu_add_item(renderMenu, "Toggle Render Region", "q", studio_action_code(StudioAction.toggleRegion))
+  ps_ui_menu_add_separator(renderMenu)
+  ps_ui_menu_add_item(renderMenu, "Restart Render", "", studio_action_code(StudioAction.restartRender))
+  ps_ui_menu_add_item(renderMenu, "Render HQ to PNG / EXR…", "cmd+shift+r", studio_action_code(StudioAction.renderToFile))
+  ps_ui_menu_bar_add(renderMenu)
+
+  viewMenu{ps_ui_menu_create("View")}
+  ps_ui_menu_add_item(viewMenu, "Frame Scene", "f", studio_action_code(StudioAction.frameScene))
+  ps_ui_menu_add_item(viewMenu, "Toggle Inspector", "i", studio_action_code(StudioAction.toggleInspector))
+  ps_ui_menu_bar_add(viewMenu)
+
+  winMenu{ps_ui_menu_create("Window")}
+  ps_ui_menu_add_standard(winMenu, 12)
+  ps_ui_menu_add_standard(winMenu, 13)
+  ps_ui_menu_add_separator(winMenu)
+  ps_ui_menu_add_standard(winMenu, 14)
+  ps_ui_menu_bar_add_role(winMenu, 2)
+}
+
+[private return<void> effects(heap_alloc, gpu_dispatch, file_read, file_write, ffi)]
+handle_studio_key([LjusApp mut] app, [i32] key) {
+  if(key == 49) { app.runAction(StudioAction.modeShaded); return() }       // '1'
+  if(key == 50) { app.runAction(StudioAction.modeRaytraced); return() }    // '2'
+  if(key == 113 || key == 81) { app.runAction(StudioAction.toggleRegion); return() }     // 'q'/'Q'
+  if(key == 102 || key == 70) { app.runAction(StudioAction.frameScene); return() }       // 'f'/'F'
+  if(key == 105 || key == 73) { app.runAction(StudioAction.toggleInspector); return() }  // 'i'/'I'
+}
+
+[return<i32> effects(heap_alloc, gpu_dispatch, file_read, file_write, io_out, ffi)]
+main([array<string>] args) {
+  if(!ps_ui_init("Ljus")) {
+    return(1)
+  }
+  install_ljus_menu_bar()
+
+  [u64] win{ps_ui_window_create("Ljus — Spectral Path Tracer", 1280i32, 800i32)}
+  if(win == 0u64) {
+    return(1)
+  }
+  ps_ui_window_set_autosave_name(win, "LjusMain")
+  ps_ui_window_set_size_limits(win, 800, 560, 4096, 2560)
+  [bool] isHeadless{ps_ui_platform() == 5}
+
+  [LjusApp mut] app{LjusApp{}}
+  app.init(win, isHeadless)
+
+  // Open any .ljus or .obj scene passed on the command line (e.g. from Heuristics or CLI)
+  [bool mut] openedArg{false}
+  for([i32 mut] i{1}; i < args.count(); ++i) {
+    if(!openedArg) {
+      [String] a{argumentText(i)}
+      if(ljus_ends_with_ci(a.view(), ".ljus") || ljus_ends_with_ci(a.view(), ".obj")) {
+        app.openScenePath(a)
+        openedArg = true
+      }
+    }
+  }
+
+  ps_ui_window_show(win)
+  app.renderFrame()
+
+  while(app.running) {
+    [UiEvent] ev{wait_ui_event()}
+    [bool mut] handled{false}
+    if(ev.kind == UiEventKind.quitRequested || (ev.kind == UiEventKind.closeRequested && ev.window == win)) {
+      app.running = false
+      handled = true
+    }
+    if(!handled && ev.kind == UiEventKind.other && ev.code == 6) {
+      [String] openPath{ps_ui_event_text()}
+      if(openPath.view().count() > 0) {
+        app.openScenePath(openPath)
+        app.renderFrame()
+      }
+      handled = true
+    }
+    if(!handled && ev.kind == UiEventKind.command) {
+      app.runAction(studio_action_from_code(ev.command))
+      app.renderFrame()
+      handled = true
+    }
+    if(!handled && ev.kind == UiEventKind.resize) {
+      app.winW = /std/math/max(640, convert<i32>(app.canvas.width()))
+      app.winH = /std/math/max(420, convert<i32>(app.canvas.height()))
+      app.renderFrame()
+      handled = true
+    }
+    if(!handled && ev.kind == UiEventKind.keyDown) {
+      handle_studio_key(app, ev.key)
+      app.renderFrame()
+      handled = true
+    }
+    if(!handled && ev.kind == UiEventKind.mouseDown) {
+      [f64] mx{ev.x}
+      [f64] my{ev.y}
+      [StudioAction] hitAct{studio_hit_action_at(app.hits, mx, my)}
+      if(hitAct != StudioAction.none) {
+        app.runAction(hitAct)
+      } else {
+        [StudioMetrics] m{studio_compute_metrics(convert<f64>(app.winW), convert<f64>(app.winH), app.showInspector)}
+        if(mx >= m.vpX && mx <= m.vpX + m.vpW && my >= m.vpY && my <= m.vpY + m.vpH) {
+          [f32] u{convert<f32>((mx - m.vpX) / /std/math/max(1.0f64, m.vpW))}
+          [f32] v{convert<f32>((my - m.vpY) / /std/math/max(1.0f64, m.vpH))}
+          if(app.renderCtrl.region.active && !app.raytracedMode && region_begin_drag(app.renderCtrl.region, u, v, 0.025f32)) {
+            app.dragging = false
+          } else {
+            app.dragging = true
+            app.panDrag = (ev.modifiers != 0)
+            app.lastMouseX = mx
+            app.lastMouseY = my
+          }
+        }
+      }
+      app.renderFrame()
+      handled = true
+    }
+    if(!handled && ev.kind == UiEventKind.pointerMove) {
+      [f64] mx{ev.x}
+      [f64] my{ev.y}
+      [StudioMetrics] m{studio_compute_metrics(convert<f64>(app.winW), convert<f64>(app.winH), app.showInspector)}
+      if(app.renderCtrl.region.active && app.renderCtrl.region.dragMode != REGION_DRAG_NONE()) {
+        [f32] u{convert<f32>((mx - m.vpX) / /std/math/max(1.0f64, m.vpW))}
+        [f32] v{convert<f32>((my - m.vpY) / /std/math/max(1.0f64, m.vpH))}
+        region_update_drag(app.renderCtrl.region, u, v)
+        app.renderFrame()
+      } else {
+        if(app.dragging) {
+          [f32] dx{convert<f32>(mx - app.lastMouseX)}
+          [f32] dy{convert<f32>(my - app.lastMouseY)}
+          app.lastMouseX = mx
+          app.lastMouseY = my
+          if(app.panDrag) {
+            app.panCamera(dx, dy)
+          } else {
+            app.orbitCamera(-dx * 0.008f32, -dy * 0.008f32)
+          }
+          app.renderFrame()
+        }
+      }
+      handled = true
+    }
+    if(!handled && ev.kind == UiEventKind.mouseUp) {
+      app.dragging = false
+      region_end_drag(app.renderCtrl.region)
+      app.renderFrame()
+      handled = true
+    }
+    if(!handled && ev.kind == UiEventKind.scroll) {
+      [f32] sy{convert<f32>(ev.scrollY)}
+      if(sy != 0.0f32) {
+        app.zoomCamera(if(sy > 0.0f32) { 0.90f32 } else { 1.11f32 })
+        app.renderFrame()
+      }
+      handled = true
+    }
+  }
+
+  return(0)
+}

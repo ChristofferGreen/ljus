@@ -1,0 +1,292 @@
+// Dark-Obsidian Studio UI layout and Canvas rendering for Ljus.app.
+import /std/collections/*
+import /std/math/*
+import /std/text/*
+import /std/ui/canvas/*
+import<"../io/scene_helpers.prime">
+import<"../render/integrator_wavefront.prime">
+import<"../render/region_state.prime">
+import<"./studio_state.prime">
+
+// Palette constants (0xRRGGBBAAu64)
+[private return<u64> effects(none)] c_bg() { return(0x0E1014FFu64) }
+[private return<u64> effects(none)] c_bar() { return(0x13161CFFu64) }
+[private return<u64> effects(none)] c_card() { return(0x171B22FFu64) }
+[private return<u64> effects(none)] c_border() { return(0x282F3CFFu64) }
+[private return<u64> effects(none)] c_btn() { return(0x202530FFu64) }
+[private return<u64> effects(none)] c_btn_active() { return(0x3A2E1AFFu64) }
+[private return<u64> effects(none)] c_amber() { return(0xF5A623FFu64) }
+[private return<u64> effects(none)] c_amber_hi() { return(0xFFB84DFFu64) }
+[private return<u64> effects(none)] c_amber_dim() { return(0x6E4C17FFu64) }
+[private return<u64> effects(none)] c_text() { return(0xE8ECF2FFu64) }
+[private return<u64> effects(none)] c_text_dim() { return(0x8D97A8FFu64) }
+[private return<u64> effects(none)] c_text_dark() { return(0x121418FFu64) }
+[private return<u64> effects(none)] c_status_ok() { return(0x293D33FFu64) }
+[private return<u64> effects(none)] c_status_ok_tx() { return(0x7CE3B0FFu64) }
+
+[private return<void> effects(heap_alloc)]
+ui_button(
+  [Canvas mut] canvas, [vector<StudioHitRect> mut] hits,
+  [f64] x, [f64] y, [f64] w, [f64] h,
+  [String] label, [StudioAction] action,
+  [bool] active, [bool] accent
+) {
+  [StudioRect] r{StudioRect{[x] x, [y] y, [w] w, [h] h}}
+  [u64] fill{if(accent) { c_amber() } else { if(active) { c_btn_active() } else { c_btn() } }}
+  [u64] stroke{if(accent) { c_amber_hi() } else { if(active) { c_amber() } else { c_border() } }}
+  [u64] fg{if(accent) { c_text_dark() } else { if(active) { c_amber_hi() } else { c_text() } }}
+  [i32] wt{if(accent || active) { 700 } else { 500 }}
+  canvas.fillRect(x, y, w, h, 5.0, fill)
+  canvas.strokeRect(x, y, w, h, 5.0, 1.0, stroke)
+  canvas.text(x + w * 0.5, y + h * 0.5 + 3.5, 10.5, wt, fg, TextAlign.center, label)
+  hits.push(StudioHitRect{[rect] r, [action] action})
+}
+
+[private return<void> effects(none)]
+ui_card([Canvas mut] canvas, [f64] x, [f64] y, [f64] w, [f64] h, [String] title) {
+  canvas.fillRect(x, y, w, h, 7.0, c_card())
+  canvas.strokeRect(x, y, w, h, 7.0, 1.0, c_border())
+  canvas.text(x + 12.0, y + 17.5, 9.5, 700, c_amber(), TextAlign.left, title)
+}
+
+[private return<String> effects(heap_alloc)]
+fmt_f32_2([f32] v) {
+  [f32 mut] av{v}
+  [String mut] s{stringFrom("")}
+  if(av < 0.0f32) {
+    s.append("-")
+    av = -av
+  }
+  [i32] scaled{convert<i32>(av * 100.0f32 + 0.5f32)}
+  [i32] whole{scaled / 100}
+  [i32] frac{scaled - whole * 100}
+  s.appendI64(convert<i64>(whole))
+  s.append(".")
+  if(frac < 10) { s.append("0") }
+  s.appendI64(convert<i64>(frac))
+  return(s)
+}
+
+[private return<void> effects(heap_alloc)]
+ui_stepper_row(
+  [Canvas mut] canvas, [vector<StudioHitRect> mut] hits,
+  [f64] x, [f64] y, [f64] w,
+  [String] label, [String] valStr,
+  [StudioAction] decAct, [StudioAction] incAct
+) {
+  canvas.text(x, y + 13.5, 10.5, 500, c_text_dim(), TextAlign.left, label)
+  [f64] bx{x + w - 54.0}
+  canvas.text(bx - 8.0, y + 13.5, 10.5, 600, c_text(), TextAlign.right, valStr)
+  ui_button(canvas, hits, bx, y, 24.0, 20.0, "-", decAct, false, false)
+  ui_button(canvas, hits, bx + 28.0, y, 24.0, 20.0, "+", incAct, false, false)
+}
+
+[public return<void> effects(heap_alloc)]
+studio_draw_ui(
+  [Canvas mut] canvas,
+  [StudioMetrics] m,
+  [vector<StudioHitRect> mut] hits,
+  [RenderScene] sc,
+  [String] sceneTitle,
+  [String] presetKey,
+  [bool] raytracedMode,
+  [bool] showInspector,
+  [StudioPrefs] prefs,
+  [RenderRegionState] reg,
+  [i32] previewW, [i32] previewH,
+  [String] statusMsg
+) {
+  hits = vector<StudioHitRect>()
+
+  // Top Header Bar (44 px)
+  canvas.fillRect(0.0, 0.0, m.winW, m.headerH, 0.0, c_bar())
+  canvas.strokeRect(0.0, 0.0, m.winW, m.headerH, 0.0, 1.0, c_border())
+  // Brand Badge
+  canvas.fillRect(10.0, 9.0, 56.0, 26.0, 5.0, c_amber())
+  canvas.strokeRect(10.0, 9.0, 56.0, 26.0, 5.0, 1.0, c_amber_hi())
+  canvas.text(38.0, 26.0, 12.5, 800, c_text_dark(), TextAlign.center, "LJUS")
+
+  // Active scene title
+  canvas.text(76.0, 26.0, 12.0, 600, c_text(), TextAlign.left, sceneTitle)
+
+  // Quick action buttons
+  [f64 mut] bx{230.0}
+  ui_button(canvas, hits, bx, 10.0, 56.0, 24.0, "Open…", StudioAction.openScene, false, false); bx = bx + 61.0
+  ui_button(canvas, hits, bx, 10.0, 74.0, 24.0, "Save .ljus…", StudioAction.saveScene, false, false); bx = bx + 79.0
+  ui_button(canvas, hits, bx, 10.0, 76.0, 24.0, "Load HDRI…", StudioAction.loadHdri, false, false); bx = bx + 86.0
+
+  // Mode pills
+  ui_button(canvas, hits, bx, 10.0, 72.0, 24.0, "Shaded (1)", StudioAction.modeShaded, !raytracedMode, false); bx = bx + 76.0
+  ui_button(canvas, hits, bx, 10.0, 88.0, 24.0, "Raytraced (2)", StudioAction.modeRaytraced, raytracedMode, false); bx = bx + 92.0
+  ui_button(canvas, hits, bx, 10.0, 68.0, 24.0, "Region (Q)", StudioAction.toggleRegion, reg.active, false); bx = bx + 76.0
+  ui_button(canvas, hits, bx, 10.0, 118.0, 24.0, "Render PNG/EXR…", StudioAction.renderToFile, false, true)
+
+  // Live progressive status pill on right of header
+  [String mut] pill{stringFrom("Ljus GPU · ")}
+  pill.appendI64(convert<i64>(reg.sppAccum))
+  pill.append("/")
+  pill.appendI64(convert<i64>(prefs.targetSpp))
+  pill.append(" spp · ")
+  pill.appendI64(convert<i64>(previewW))
+  pill.append("x")
+  pill.appendI64(convert<i64>(previewH))
+  [f64] pillW{216.0}
+  [f64] pillX{m.winW - pillW - 10.0}
+  if(pillX > bx + 128.0) {
+    canvas.fillRect(pillX, 10.0, pillW, 24.0, 12.0, c_status_ok())
+    canvas.strokeRect(pillX, 10.0, pillW, 24.0, 12.0, 1.0, c_border())
+    canvas.text(pillX + pillW * 0.5, 25.5, 10.0, 600, c_status_ok_tx(), TextAlign.center, pill)
+  }
+
+  // Viewport frame border & interactive Render Region overlay
+  canvas.strokeRect(m.vpX, m.vpY, m.vpW, m.vpH, 0.0, 1.0, c_border())
+  if(reg.active && !raytracedMode) {
+    [f64] rx0{m.vpX + convert<f64>(reg.u0) * m.vpW}
+    [f64] ry0{m.vpY + convert<f64>(reg.v0) * m.vpH}
+    [f64] rx1{m.vpX + convert<f64>(reg.u1) * m.vpW}
+    [f64] ry1{m.vpY + convert<f64>(reg.v1) * m.vpH}
+    [f64] rw{rx1 - rx0}
+    [f64] rh{ry1 - ry0}
+    canvas.strokeRect(rx0, ry0, rw, rh, 0.0, 2.0, c_amber())
+    // Corner handles
+    [f64] hs{8.0}
+    canvas.fillRect(rx0 - hs * 0.5, ry0 - hs * 0.5, hs, hs, 1.0, c_amber())
+    canvas.fillRect(rx1 - hs * 0.5, ry0 - hs * 0.5, hs, hs, 1.0, c_amber())
+    canvas.fillRect(rx0 - hs * 0.5, ry1 - hs * 0.5, hs, hs, 1.0, c_amber())
+    canvas.fillRect(rx1 - hs * 0.5, ry1 - hs * 0.5, hs, hs, 1.0, c_amber())
+    // Top badge
+    [String mut] rb{stringFrom("Region · ")}
+    rb.appendI64(convert<i64>(reg.sppAccum)); rb.append(" spp")
+    canvas.fillRect(rx0, ry0 - 20.0, 104.0, 18.0, 4.0, c_bar())
+    canvas.strokeRect(rx0, ry0 - 20.0, 104.0, 18.0, 4.0, 1.0, c_amber())
+    canvas.text(rx0 + 52.0, ry0 - 7.5, 9.5, 600, c_amber_hi(), TextAlign.center, rb)
+    // Floating quality slider at bottom of region
+    [f64] slW{/std/math/min(140.0f64, rw - 16.0f64)}
+    if(slW >= 60.0) {
+      [f64] slX{rx0 + (rw - slW) * 0.5}
+      [f64] slY{ry1 + 6.0}
+      canvas.fillRect(slX, slY, slW, 14.0, 7.0, c_bar())
+      canvas.strokeRect(slX, slY, slW, 14.0, 7.0, 1.0, c_border())
+      [f64] fillW{/std/math/max(10.0f64, (slW - 6.0f64) * convert<f64>(reg.quality))}
+      canvas.fillRect(slX + 3.0, slY + 3.0, fillW, 8.0, 4.0, c_amber())
+    }
+  }
+
+  // Right-Hand Studio Inspector Sidebar (290 px)
+  if(showInspector) {
+    canvas.fillRect(m.inspX, m.inspY, m.inspectorW, m.inspH, 0.0, c_bg())
+    canvas.strokeRect(m.inspX, m.inspY, m.inspectorW, m.inspH, 0.0, 1.0, c_border())
+    [f64] cx{m.inspX + 10.0}
+    [f64] cw{m.inspectorW - 20.0}
+    [f64] halfW{(cw - 28.0) * 0.5}
+    [f64 mut] cy{m.inspY + 10.0}
+
+    // 1. STUDIO PRESETS card
+    [f64] pCardH{134.0}
+    ui_card(canvas, cx, cy, cw, pCardH, "STUDIO PRESETS")
+    [f64] px0{cx + 12.0}
+    [f64] px1{px0 + halfW + 4.0}
+    [f64 mut] py{cy + 26.0}
+    ui_button(canvas, hits, px0, py, halfW, 22.0, "Spectral Atelier", StudioAction.presetAtelier, ljus_str_eq(presetKey.view(), "atelier"), false)
+    ui_button(canvas, hits, px1, py, halfW, 22.0, "Newton SF11 Prism", StudioAction.presetNewtonPrism, ljus_str_eq(presetKey.view(), "newton-prism"), false)
+    py = py + 26.0
+    ui_button(canvas, hits, px0, py, halfW, 22.0, "Bokeh + HDRI", StudioAction.presetBokehHdri, ljus_str_eq(presetKey.view(), "bokeh-hdri"), false)
+    ui_button(canvas, hits, px1, py, halfW, 22.0, "Glass Sphere", StudioAction.presetGlassSphere, ljus_str_eq(presetKey.view(), "glass-sphere"), false)
+    py = py + 26.0
+    ui_button(canvas, hits, px0, py, halfW, 22.0, "Cornell Box", StudioAction.presetCornellBox, ljus_str_eq(presetKey.view(), "cornell-box"), false)
+    ui_button(canvas, hits, px1, py, halfW, 22.0, "Iridescent Silk", StudioAction.presetIridescentSilk, ljus_str_eq(presetKey.view(), "iridescent-silk"), false)
+    py = py + 26.0
+    ui_button(canvas, hits, px0, py, cw - 24.0, 22.0, "Anamorphic Studio (2x Oval Bokeh)", StudioAction.presetAnamorphicStudio, ljus_str_eq(presetKey.view(), "anamorphic-studio"), false)
+    cy = cy + pCardH + 10.0
+
+    // 2. OPTICAL CAMERA & BOKEH card
+    [f64] cCardH{216.0}
+    ui_card(canvas, cx, cy, cw, cCardH, "OPTICAL CAMERA & BOKEH")
+    [f64 mut] ry{cy + 28.0}
+    [f64] rw{cw - 24.0}
+    ui_stepper_row(canvas, hits, px0, ry, rw, "FOV (deg)", fmt_f32_2(sc.camera.fovYDeg), StudioAction.camFovDec, StudioAction.camFovInc); ry = ry + 26.0
+    ui_stepper_row(canvas, hits, px0, ry, rw, "Exposure (EV)", fmt_f32_2(prefs.exposure), StudioAction.exposureDec, StudioAction.exposureInc); ry = ry + 26.0
+    ui_stepper_row(canvas, hits, px0, ry, rw, "Aperture R", fmt_f32_2(sc.camera.apertureRadius), StudioAction.apertureDec, StudioAction.apertureInc); ry = ry + 26.0
+    ui_stepper_row(canvas, hits, px0, ry, rw, "Focus Dist", fmt_f32_2(sc.camera.focusDistance), StudioAction.focusDec, StudioAction.focusInc); ry = ry + 28.0
+
+    canvas.text(px0, ry + 13.5, 10.5, 500, c_text_dim(), TextAlign.left, "Iris")
+    [f64] ix{px0 + 34.0}
+    [f64] ibw{(rw - 42.0) / 3.0}
+    ui_button(canvas, hits, ix, ry, ibw, 20.0, "Circle", StudioAction.bladesCircle, sc.camera.apertureBlades < 3, false)
+    ui_button(canvas, hits, ix + ibw + 4.0, ry, ibw, 20.0, "6-Hex", StudioAction.bladesHex, sc.camera.apertureBlades == 6, false)
+    ui_button(canvas, hits, ix + (ibw + 4.0) * 2.0, ry, ibw, 20.0, "8-Oct", StudioAction.bladesOct, sc.camera.apertureBlades == 8, false)
+    ry = ry + 26.0
+
+    canvas.text(px0, ry + 13.5, 10.5, 500, c_text_dim(), TextAlign.left, "Lens")
+    [f64] ax{px0 + 34.0}
+    [f64] abw{(rw - 38.0) * 0.5}
+    ui_button(canvas, hits, ax, ry, abw, 20.0, "1x Sph", StudioAction.anamorphic1x, sc.camera.anamorphicRatio < 1.5f32, false)
+    ui_button(canvas, hits, ax + abw + 4.0, ry, abw, 20.0, "2x Anam", StudioAction.anamorphic2x, sc.camera.anamorphicRatio >= 1.5f32, false)
+    ry = ry + 26.0
+
+    [String] hdriLbl{if(sc.envMap.enabled) { stringFrom("Studio HDRI: ON") } else { stringFrom("Studio HDRI: OFF") }}
+    ui_button(canvas, hits, px0, ry, rw, 22.0, hdriLbl, StudioAction.toggleStudioHdri, sc.envMap.enabled, false)
+    cy = cy + cCardH + 10.0
+
+    // 3. INTEGRATOR & QUALITY card
+    [f64] qCardH{210.0}
+    ui_card(canvas, cx, cy, cw, qCardH, "INTEGRATOR & QUALITY")
+    ry = cy + 28.0
+    canvas.text(px0, ry + 13.5, 10.5, 500, c_text_dim(), TextAlign.left, "Preview")
+    [f64] rx{px0 + 52.0}
+    [f64] rbw{(rw - 56.0) * 0.5}
+    ui_button(canvas, hits, rx, ry, rbw, 20.0, "Fast 240", StudioAction.resFast, !prefs.resHd, false)
+    ui_button(canvas, hits, rx + rbw + 4.0, ry, rbw, 20.0, "HD 384", StudioAction.resHd, prefs.resHd, false)
+    ry = ry + 26.0
+
+    canvas.text(px0, ry + 13.5, 10.5, 500, c_text_dim(), TextAlign.left, "SPP")
+    [f64] sx{px0 + 34.0}
+    [f64] sbw{(rw - 46.0) * 0.25}
+    ui_button(canvas, hits, sx, ry, sbw, 20.0, "16", StudioAction.spp16, prefs.targetSpp == 16, false)
+    ui_button(canvas, hits, sx + (sbw + 4.0), ry, sbw, 20.0, "64", StudioAction.spp64, prefs.targetSpp == 64, false)
+    ui_button(canvas, hits, sx + (sbw + 4.0) * 2.0, ry, sbw, 20.0, "256", StudioAction.spp256, prefs.targetSpp == 256, false)
+    ui_button(canvas, hits, sx + (sbw + 4.0) * 3.0, ry, sbw, 20.0, "512", StudioAction.spp512, prefs.targetSpp == 512, false)
+    ry = ry + 26.0
+
+    [String mut] bStr{stringFrom("")}
+    bStr.appendI64(convert<i64>(prefs.maxBounces))
+    ui_stepper_row(canvas, hits, px0, ry, rw, "Max Bounces", bStr, StudioAction.bouncesDec, StudioAction.bouncesInc)
+    ry = ry + 26.0
+
+    [String] denLbl{if(prefs.denoise) { stringFrom("G-MoN / SVGF Denoise: ON") } else { stringFrom("G-MoN / SVGF Denoise: OFF") }}
+    ui_button(canvas, hits, px0, ry, rw, 22.0, denLbl, StudioAction.toggleDenoise, prefs.denoise, false)
+    ry = ry + 26.0
+
+    [String] cauLbl{if(prefs.caustics) { stringFrom("Forward Caustics & Beams: ON") } else { stringFrom("Forward Caustics & Beams: OFF") }}
+    ui_button(canvas, hits, px0, ry, rw, 22.0, cauLbl, StudioAction.toggleCaustics, prefs.caustics, false)
+    ry = ry + 28.0
+
+    ui_button(canvas, hits, px0, ry, halfW, 24.0, "Restart", StudioAction.restartRender, false, false)
+    ui_button(canvas, hits, px1, ry, halfW, 24.0, "Render HQ…", StudioAction.renderToFile, false, true)
+    cy = cy + qCardH + 10.0
+
+    // 4. SCENE TELEMETRY card
+    [f64] tCardH{/std/math/max(100.0f64, m.inspY + m.inspH - cy - 10.0f64)}
+    if(tCardH >= 96.0) {
+      ui_card(canvas, cx, cy, cw, tCardH, "SCENE TELEMETRY")
+      [i32] triCount{ljus_scene_tri_count(sc)}
+      [String mut] t1{stringFrom("Tris: ")}; t1.appendI64(convert<i64>(triCount))
+      t1.append("   ·   Inst: "); t1.appendI64(convert<i64>(sc.tlas.instances.count()))
+      [String mut] t2{stringFrom("Mats: ")}; t2.appendI64(convert<i64>(sc.materials.count()))
+      t2.append("   ·   Lights: "); t2.appendI64(convert<i64>(sc.lights.count()))
+      [String mut] t3{stringFrom("Beam: ")}; t3.append(if(sc.hasCollimatedBeam) { "Active" } else { "Off" })
+      t3.append("   ·   HDRI: "); t3.append(if(sc.envMap.enabled) { "Loaded" } else { "Sky" })
+      canvas.text(px0, cy + 38.0, 10.5, 500, c_text(), TextAlign.left, t1)
+      canvas.text(px0, cy + 56.0, 10.5, 500, c_text(), TextAlign.left, t2)
+      canvas.text(px0, cy + 74.0, 10.5, 500, c_text_dim(), TextAlign.left, t3)
+    }
+  }
+
+  // Bottom Status Footer (26 px)
+  [f64] fy{m.winH - m.footerH}
+  canvas.fillRect(0.0, fy, m.winW, m.footerH, 0.0, c_bar())
+  canvas.strokeRect(0.0, fy, m.winW, m.footerH, 0.0, 1.0, c_border())
+  canvas.text(12.0, fy + 17.0, 10.5, 500, c_text_dim(), TextAlign.left, statusMsg)
+  canvas.text(m.winW - 12.0, fy + 17.0, 10.0, 500, c_amber_dim(), TextAlign.right,
+    "Orbit: Drag  ·  Pan: Shift+Drag  ·  Zoom: Scroll  ·  Frame: F  ·  Region: Q  ·  Inspector: I")
+}
