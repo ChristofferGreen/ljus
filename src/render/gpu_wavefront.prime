@@ -15,6 +15,8 @@ import<"gpu_wavefront_math.prime">
 import<"gpu_env_dof.prime">
 import<"gpu_cwbvh.prime">
 import<"gpu_hwrt.prime">
+import<"shader_eval.prime">
+import<"gpu_shader_eval.prime">
 
 // Kernel 1: Initialize GPU Film Accumulation Buffer
 [compute workgroup_size(64, 1, 1)]
@@ -468,6 +470,7 @@ import<"gpu_hwrt.prime">
 /gpu_wf_shade_opaque(
   [Buffer<f32>] matF32, [Buffer<f32>] lightF32, [Buffer<f32>] globalsF32, [Buffer<f32>] envF32,
   [Buffer<f32>] pathF32, [Buffer<i32>] pathI32, [Buffer<f32>] hitF32, [Buffer<f32>] shadowF32,
+  [Buffer<f32>] hitShaderF32, [i32] hasAnyShader,
   [i32] numPaths, [i32] lightCount, [i32] sampleIdx, [i32] baseSeed
 ) {
   [i32] gid{/std/gpu/global_id_x()}
@@ -489,10 +492,23 @@ import<"gpu_hwrt.prime">
   [f32] tx{1.0 + sgn * nsX * nsX * oa}; [f32] ty{sgn * ob}; [f32] tz{-sgn * nsX}
   [f32] bx{ob}; [f32] by{sgn + nsY * nsY * oa}; [f32] bz{-nsY}
   [f32] woLx{-rdx * tx - rdy * ty - rdz * tz}; [f32] woLy{-rdx * bx - rdy * by - rdz * bz}; [f32] woLz{-rdx * nsX - rdy * nsY - rdz * nsZ}
-  [f32] baseW{/std/gpu/buffer_load(matF32, mfb + 0)}; [f32] metal{/std/gpu/buffer_load(matF32, mfb + 4)}
-  [f32] specW{/std/gpu/buffer_load(matF32, mfb + 6)}; [f32] specIor{/std/gpu/max(1.0f32, /std/gpu/buffer_load(matF32, mfb + 12))}
-  [f32] rough{/std/gpu/buffer_load(matF32, mfb + 10)}; [f32] alpha{/std/gpu/max(1.0e-4, rough * rough)}
-  [f32] tfW{/std/gpu/buffer_load(matF32, mfb + 45)}; [f32] tfNm{/std/gpu/buffer_load(matF32, mfb + 46)}; [f32] tfIor{/std/gpu/buffer_load(matF32, mfb + 47)}
+  [f32] baseW{/std/gpu/buffer_load(matF32, mfb + 0)}; [f32 mut] metal{/std/gpu/buffer_load(matF32, mfb + 4)}
+  [f32] specW{/std/gpu/buffer_load(matF32, mfb + 6)}; [f32 mut] specIor{/std/gpu/max(1.0f32, /std/gpu/buffer_load(matF32, mfb + 12))}
+  [f32 mut] rough{/std/gpu/buffer_load(matF32, mfb + 10)}
+  [f32 mut] tfW{/std/gpu/buffer_load(matF32, mfb + 45)}; [f32 mut] tfNm{/std/gpu/buffer_load(matF32, mfb + 46)}; [f32] tfIor{/std/gpu/buffer_load(matF32, mfb + 47)}
+  [bool] useSh{hasAnyShader != 0 && /std/gpu/buffer_load(hitShaderF32, 18 * numPaths + gid) > 0.5f32}
+  [f32 mut] shBR{0.0f32}; [f32 mut] shBG{0.0f32}; [f32 mut] shBB{0.0f32}
+  if(useSh) {
+    shBR = /std/gpu/buffer_load(hitShaderF32, 0 * numPaths + gid)
+    shBG = /std/gpu/buffer_load(hitShaderF32, 1 * numPaths + gid)
+    shBB = /std/gpu/buffer_load(hitShaderF32, 2 * numPaths + gid)
+    metal = /std/gpu/buffer_load(hitShaderF32, 3 * numPaths + gid)
+    rough = /std/gpu/buffer_load(hitShaderF32, 4 * numPaths + gid)
+    specIor = /std/gpu/max(1.0f32, /std/gpu/buffer_load(hitShaderF32, 5 * numPaths + gid))
+    tfW = /std/gpu/buffer_load(hitShaderF32, 9 * numPaths + gid)
+    tfNm = /std/gpu/buffer_load(hitShaderF32, 10 * numPaths + gid)
+  }
+  [f32] alpha{/std/gpu/max(1.0e-4, rough * rough)}
   [f32] fSpec{if(metal < 0.5f32) { gwf_clamp(gwf_fresnel_diel(woLz, specIor) * specW, 0.0f32, 0.85f32) } else { 0.0f32 }}
   [bool] canGgxNee{alpha >= 0.001f32}
   [i32] sOff{if(checker > 0.5) { 34 } else { 31 }}
@@ -559,7 +575,7 @@ import<"gpu_hwrt.prime">
           [f32] p{(lam - 360.0) * 0.2}; [i32] i0{/std/math/clamp(convert<i32>(p), 0, 93)}; [f32] tf{p - convert<f32>(i0)}
           [f32] d65{if(lam >= 360.0 && lam <= 830.0) { /std/gpu/buffer_load(globalsF32, 30 + i0) * (1.0 - tf) + /std/gpu/buffer_load(globalsF32, 31 + i0) * tf } else { 0.0 }}
           [f32] bL{/std/gpu/buffer_load(pathF32, (6 + lane) * numPaths + gid)}
-          [f32] albL{gwf_jh(sc0, sc1, sc2, lam) * baseW}
+          [f32] albL{(if(useSh) { gwf_hdr_rgb_at_nm(shBR, shBG, shBB, lam, 1.0f32) } else { gwf_jh(sc0, sc1, sc2, lam) }) * baseW}
           [f32] specTint{if(metal >= 0.5f32) { albL } else { 1.0f32 }}
           [f32] neeL{albL * dW + specTint * gwf_thin_film_mod(hDotV, tfW, tfNm, tfIor, lam) * sW}
           /std/gpu/buffer_store(shadowF32, (7 + lane) * numPaths + gid, bL * neeL * gwf_jh(lec0, lec1, lec2, lam) * d65 * lSc)
@@ -632,7 +648,7 @@ import<"gpu_hwrt.prime">
           [f32] p{(lam - 360.0f32) * 0.2f32}; [i32] i0{/std/math/clamp(convert<i32>(p), 0, 93)}; [f32] tf{p - convert<f32>(i0)}
           [f32] d65{if(lam >= 360.0f32 && lam <= 830.0f32) { /std/gpu/buffer_load(globalsF32, 30 + i0) * (1.0f32 - tf) + /std/gpu/buffer_load(globalsF32, 31 + i0) * tf } else { 0.0f32 }}
           [f32] bL{/std/gpu/buffer_load(pathF32, (6 + lane) * numPaths + gid)}
-          [f32] albL{gwf_jh(sc0, sc1, sc2, lam) * baseW}
+          [f32] albL{(if(useSh) { gwf_hdr_rgb_at_nm(shBR, shBG, shBB, lam, 1.0f32) } else { gwf_jh(sc0, sc1, sc2, lam) }) * baseW}
           [f32] specTint{if(metal >= 0.5f32) { albL } else { 1.0f32 }}
           [f32] neeL{albL * dW + specTint * gwf_thin_film_mod(hDotV, tfW, tfNm, tfIor, lam) * sW}
           /std/gpu/buffer_store(shadowF32, (7 + lane) * numPaths + gid, bL * neeL * gwf_hdr_rgb_at_nm(eR, eG, eB, lam, d65))
@@ -662,7 +678,7 @@ import<"gpu_hwrt.prime">
     [f32] msC{if(metal >= 0.5f32) { 1.0 / gwf_clamp(/std/gpu/buffer_load(globalsF32, 410 + ir0 * 9 + im0), 0.25, 1.0) } else { 1.0f32 }}
     for([i32 mut] lane{0}; lane < 4; ++lane) {
       [f32] lam{/std/gpu/buffer_load(pathF32, (18 + lane) * numPaths + gid)}
-      [f32] baseRefl{if(metal >= 0.5f32) { gwf_clamp(gwf_jh(sc0, sc1, sc2, lam) * baseW * msC, 0.0, 1.0) } else { 1.0f32 }}
+      [f32] baseRefl{if(metal >= 0.5f32) { gwf_clamp((if(useSh) { gwf_hdr_rgb_at_nm(shBR, shBG, shBB, lam, 1.0f32) } else { gwf_jh(sc0, sc1, sc2, lam) }) * baseW * msC, 0.0, 1.0) } else { 1.0f32 }}
       /std/gpu/buffer_store(pathF32, (6 + lane) * numPaths + gid, gwf_clamp_spec(/std/gpu/buffer_load(pathF32, (6 + lane) * numPaths + gid) * baseRefl * gwf_thin_film_mod(dOH, tfW, tfNm, tfIor, lam), 50.0f32))
     }
     if(canGgxNee) {
@@ -677,7 +693,7 @@ import<"gpu_hwrt.prime">
     wiLz = gwf_sqrt(/std/gpu/max(0.0, 1.0 - wiLx * wiLx - wiLy * wiLy))
     for([i32 mut] lane{0}; lane < 4; ++lane) {
       [f32] lam{/std/gpu/buffer_load(pathF32, (18 + lane) * numPaths + gid)}
-      /std/gpu/buffer_store(pathF32, (6 + lane) * numPaths + gid, /std/gpu/buffer_load(pathF32, (6 + lane) * numPaths + gid) * gwf_jh(sc0, sc1, sc2, lam) * baseW)
+      /std/gpu/buffer_store(pathF32, (6 + lane) * numPaths + gid, /std/gpu/buffer_load(pathF32, (6 + lane) * numPaths + gid) * (if(useSh) { gwf_hdr_rgb_at_nm(shBR, shBG, shBB, lam, 1.0f32) } else { gwf_jh(sc0, sc1, sc2, lam) }) * baseW)
     }
     lastSpec = 0; prevPdf = wiLz * gwf_inv_pi()
   }
@@ -800,6 +816,13 @@ render_scene_gpu_spp_batch_ex(
   [Buffer<f32>] instF32{/std/gpu/upload(ifV)}; [Buffer<f32>] triF32{/std/gpu/upload(tfV)}; [Buffer<i32>] triI32{/std/gpu/upload(tiV)}
   [Buffer<f32>] matF32{/std/gpu/upload(mfV)}; [Buffer<i32>] matI32{/std/gpu/upload(miV)}; [Buffer<f32>] lightF32{/std/gpu/upload(lfV)}; [Buffer<i32>] lightI32{/std/gpu/upload(liV)}
   [Buffer<f32>] globalsF32{/std/gpu/upload(gfV)}; [Buffer<f32>] envF32{/std/gpu/upload(efV)}
+  [i32] hasShI{if(gpuSc.hasAnyShader) { 1 } else { 0 }}
+  [vector<i32>] soV{gpuSc.shaderOpsI32}; [vector<f32>] scV{gpuSc.shaderConstsF32}
+  [vector<f32>] stV{gpuSc.shaderTexF32}; [vector<i32>] smV{gpuSc.shaderTexMetaI32}; [vector<i32>] shmV{gpuSc.shaderMatI32}
+  [Buffer<i32>] shOpsI32{/std/gpu/upload(soV)}; [Buffer<f32>] shConstsF32{/std/gpu/upload(scV)}
+  [Buffer<f32>] shTexF32{/std/gpu/upload(stV)}; [Buffer<i32>] shTexMetaI32{/std/gpu/upload(smV)}; [Buffer<i32>] shMatI32{/std/gpu/upload(shmV)}
+  [Buffer<f32>] shRegF32{/std/gpu/buffer<f32>(if(gpuSc.hasAnyShader) { 128 * numPaths } else { 1 })}
+  [Buffer<f32>] hitShF32{/std/gpu/buffer<f32>(if(gpuSc.hasAnyShader) { 19 * numPaths } else { 19 })}
 
   // /std/gpu/buffer<T>(n) allocates zero-initialized GPU storage directly in O(1).
   [Buffer<f32>] filmAccumF32{/std/gpu/buffer<f32>(21 * numPixels)}
@@ -820,8 +843,9 @@ render_scene_gpu_spp_batch_ex(
       /std/gpu/dispatch(/gpu_wf_raygen, numPaths, 1, 1, globalsF32, pathF32, pathI32, numPaths, x0, y0, regW, regH, tilesX, cfg.width, cfg.height, sampleIdx, seedI32)
       for([i32 mut] d{0}; d < maxB; ++d) {
         /std/gpu/dispatch(/gpu_wf_trace_and_prep_hw, numPaths, 1, 1, hwTriVertsF32, hwTriMapI32, triF32, triI32, instF32, matF32, matI32, lightF32, lightI32, globalsF32, envF32, pathF32, pathI32, hitF32, bvhStackIdx, bvhStackT, numPaths, gpuSc.hwTriCount, gpuSc.matCount, gpuSc.lightCount, suppressC)
+        if(gpuSc.hasAnyShader) { /std/gpu/dispatch(/gpu_wf_eval_shaders, numPaths, 1, 1, triF32, matF32, globalsF32, pathF32, pathI32, hitF32, shOpsI32, shConstsF32, shTexF32, shTexMetaI32, shMatI32, shRegF32, hitShF32, numPaths, gpuSc.shaderTexCount) }
         /std/gpu/dispatch(/gpu_wf_shade_glass, numPaths, 1, 1, matF32, matI32, pathF32, pathI32, hitF32, numPaths, sampleIdx, seedI32)
-        /std/gpu/dispatch(/gpu_wf_shade_opaque, numPaths, 1, 1, matF32, lightF32, globalsF32, envF32, pathF32, pathI32, hitF32, shadowF32, numPaths, gpuSc.lightCount, sampleIdx, seedI32)
+        /std/gpu/dispatch(/gpu_wf_shade_opaque, numPaths, 1, 1, matF32, lightF32, globalsF32, envF32, pathF32, pathI32, hitF32, shadowF32, hitShF32, hasShI, numPaths, gpuSc.lightCount, sampleIdx, seedI32)
         /std/gpu/dispatch(/gpu_wf_shadow_hw, numPaths, 1, 1, hwTriVertsF32, hwTriMapI32, triI32, matF32, matI32, pathF32, shadowF32, bvhStackIdx, bvhStackT, numPaths, gpuSc.hwTriCount, gpuSc.matCount)
       }
       /std/gpu/dispatch(/gpu_wf_accumulate_film, numPaths, 1, 1, globalsF32, pathF32, pathI32, filmAccumF32, numPaths, cfg.width, numPixels)
@@ -843,8 +867,9 @@ render_scene_gpu_spp_batch_ex(
       for([i32 mut] d{0}; d < maxB; ++d) {
         /std/gpu/dispatch(/gpu_wf_intersect_closest, numPaths, 1, 1, nodeF32, nodeI32, bvhIndexI32, instF32, instI32, triF32, triI32, pathF32, pathI32, bvhStackIdx, bvhStackT, numPaths, gpuSc.tlasNodeCount)
         /std/gpu/dispatch(/gpu_wf_shade_hit_prep, numPaths, 1, 1, triF32, triI32, instF32, matF32, matI32, lightF32, lightI32, globalsF32, envF32, pathF32, pathI32, hitF32, shadowF32, numPaths, gpuSc.matCount, gpuSc.lightCount, suppressC)
+        if(gpuSc.hasAnyShader) { /std/gpu/dispatch(/gpu_wf_eval_shaders, numPaths, 1, 1, triF32, matF32, globalsF32, pathF32, pathI32, hitF32, shOpsI32, shConstsF32, shTexF32, shTexMetaI32, shMatI32, shRegF32, hitShF32, numPaths, gpuSc.shaderTexCount) }
         /std/gpu/dispatch(/gpu_wf_shade_glass, numPaths, 1, 1, matF32, matI32, pathF32, pathI32, hitF32, numPaths, sampleIdx, seedI32)
-        /std/gpu/dispatch(/gpu_wf_shade_opaque, numPaths, 1, 1, matF32, lightF32, globalsF32, envF32, pathF32, pathI32, hitF32, shadowF32, numPaths, gpuSc.lightCount, sampleIdx, seedI32)
+        /std/gpu/dispatch(/gpu_wf_shade_opaque, numPaths, 1, 1, matF32, lightF32, globalsF32, envF32, pathF32, pathI32, hitF32, shadowF32, hitShF32, hasShI, numPaths, gpuSc.lightCount, sampleIdx, seedI32)
         /std/gpu/dispatch(/gpu_wf_shadow_trace, numPaths, 1, 1, nodeF32, nodeI32, bvhIndexI32, instF32, instI32, triF32, triI32, matF32, matI32, pathF32, shadowF32, bvhStackIdx, bvhStackT, numPaths, gpuSc.tlasNodeCount, gpuSc.matCount)
       }
       /std/gpu/dispatch(/gpu_wf_accumulate_film, numPaths, 1, 1, globalsF32, pathF32, pathI32, filmAccumF32, numPaths, cfg.width, numPixels)

@@ -1,0 +1,397 @@
+// Ljus GPU Shader Graph VM Evaluator (100% Pure PrimeStruct, Metal 3.0 [compute] + VM).
+// Zero structs, zero vectors, zero AddressOfLocal inside [compute] kernels so Apple Metal
+// lowers every kernel natively with cpu_fallbacks=0.
+//
+// Pure domain module (zero /std/ui/* or FFI imports) so primec --test runs on the VM.
+import /std/math/*
+import<"gpu_wavefront_math.prime">
+import<"gpu_env_dof.prime">
+import<"shader_eval.prime">
+
+// Kernel: Per-hit SSA shader graph evaluation (runs right after hit_prep when hasAnyShader).
+// Writes 19 floats/path into hitShaderF32:
+//   [0..2] baseColor, [3] metal, [4] specRough, [5] specIor, [6] transW,
+//   [7] coatW, [8] coatRough, [9] tfW, [10] tfNm,
+//   [11..13] emitColor, [14] emitLum, [15..17] shadingNormal, [18] hasOverride.
+[compute workgroup_size(64, 1, 1)]
+/gpu_wf_eval_shaders(
+  [Buffer<f32>] triF32, [Buffer<f32>] matF32, [Buffer<f32>] globalsF32,
+  [Buffer<f32>] pathF32, [Buffer<i32>] pathI32, [Buffer<f32>] hitF32,
+  [Buffer<i32>] shaderOpsI32, [Buffer<f32>] shaderConstsF32,
+  [Buffer<f32>] shaderTexF32, [Buffer<i32>] shaderTexMetaI32, [Buffer<i32>] shaderMatI32,
+  [Buffer<f32>] shaderRegF32, [Buffer<f32>] hitShaderF32,
+  [i32] numPaths, [i32] texCount
+) {
+  [i32] gid{/std/gpu/global_id_x()}
+  if(gid >= numPaths) { return() }
+  /std/gpu/buffer_store(hitShaderF32, 18 * numPaths + gid, 0.0f32)
+  if(/std/gpu/buffer_load(pathI32, 4 * numPaths + gid) == 0) { return() }
+  [f32] sKind{/std/gpu/buffer_load(hitF32, 10 * numPaths + gid)}
+  if(sKind < 0.5f32) { return() }
+
+  [i32] mId{convert<i32>(/std/gpu/buffer_load(hitF32, 12 * numPaths + gid))}
+  [i32] smb{mId * 4}
+  if(/std/gpu/buffer_load(shaderMatI32, smb) == 0) { return() }
+  [i32] opOff{/std/gpu/buffer_load(shaderMatI32, smb + 1)}
+  [i32] opCnt{/std/gpu/buffer_load(shaderMatI32, smb + 2)}
+  [i32] constOff{/std/gpu/buffer_load(shaderMatI32, smb + 3)}
+  if(opCnt <= 0) { return() }
+
+  [i32] hitPrim{/std/gpu/buffer_load(pathI32, 7 * numPaths + gid)}
+  [f32] hitU{/std/gpu/buffer_load(pathF32, 32 * numPaths + gid)}
+  [f32] hitV{/std/gpu/buffer_load(pathF32, 33 * numPaths + gid)}
+  [f32] bw{1.0f32 - hitU - hitV}
+  [i32] tb{hitPrim * 24}
+  [f32] origU{/std/gpu/buffer_load(triF32, tb + 18) * bw + /std/gpu/buffer_load(triF32, tb + 20) * hitU + /std/gpu/buffer_load(triF32, tb + 22) * hitV}
+  [f32] origV{/std/gpu/buffer_load(triF32, tb + 19) * bw + /std/gpu/buffer_load(triF32, tb + 21) * hitU + /std/gpu/buffer_load(triF32, tb + 23) * hitV}
+  [f32] origPx{/std/gpu/buffer_load(hitF32, 0 * numPaths + gid)}
+  [f32] origPy{/std/gpu/buffer_load(hitF32, 1 * numPaths + gid)}
+  [f32] origPz{/std/gpu/buffer_load(hitF32, 2 * numPaths + gid)}
+  [f32 mut] nsX{/std/gpu/buffer_load(hitF32, 6 * numPaths + gid)}
+  [f32 mut] nsY{/std/gpu/buffer_load(hitF32, 7 * numPaths + gid)}
+  [f32 mut] nsZ{/std/gpu/buffer_load(hitF32, 8 * numPaths + gid)}
+  [f32] viewX{-/std/gpu/buffer_load(pathF32, 3 * numPaths + gid)}
+  [f32] viewY{-/std/gpu/buffer_load(pathF32, 4 * numPaths + gid)}
+  [f32] viewZ{-/std/gpu/buffer_load(pathF32, 5 * numPaths + gid)}
+
+  [f32] sgn{if(nsZ < 0.0f32) { -1.0f32 } else { 1.0f32 }}
+  [f32] oa{-1.0f32 / (sgn + nsZ)}; [f32] ob{nsX * nsY * oa}
+  [f32] tX{1.0f32 + sgn * nsX * nsX * oa}; [f32] tY{sgn * ob}; [f32] tZ{-sgn * nsX}
+  [f32] bX{ob}; [f32] bY{sgn + nsY * nsY * oa}; [f32] bZ{-nsY}
+
+  [i32] mfb{mId * 48}
+  [f32 mut] oBR{/std/gpu/buffer_load(matF32, mfb + 1)}
+  [f32 mut] oBG{/std/gpu/buffer_load(matF32, mfb + 2)}
+  [f32 mut] oBB{/std/gpu/buffer_load(matF32, mfb + 3)}
+  [f32 mut] oMet{/std/gpu/buffer_load(matF32, mfb + 4)}
+  [f32 mut] oSR{/std/gpu/buffer_load(matF32, mfb + 10)}
+  [f32 mut] oIor{/std/gpu/buffer_load(matF32, mfb + 12)}
+  [f32 mut] oTrW{/std/gpu/buffer_load(matF32, mfb + 13)}
+  [f32 mut] oCW{/std/gpu/buffer_load(matF32, mfb + 18)}
+  [f32 mut] oCR{/std/gpu/buffer_load(matF32, mfb + 22)}
+  [f32 mut] oTfW{/std/gpu/buffer_load(matF32, mfb + 45)}
+  [f32 mut] oTfNm{/std/gpu/buffer_load(matF32, mfb + 46)}
+  [f32 mut] oER{0.0f32}; [f32 mut] oEG{0.0f32}; [f32 mut] oEB{0.0f32}; [f32 mut] oEL{0.0f32}
+  [i32 mut] emitOvr{0}; [i32 mut] nrmOvr{0}; [i32 mut] baseOvr{0}
+
+  [f32 mut] curU{origU}; [f32 mut] curV{origV}
+  [f32 mut] curPx{origPx}; [f32 mut] curPy{origPy}; [f32 mut] curPz{origPz}
+  [i32] regBase{gid * 128}
+
+  for([i32 mut] i{0}; i < opCnt; ++i) {
+    [i32] obase{(opOff + i) * 8}
+    [i32] op{/std/gpu/buffer_load(shaderOpsI32, obase)}
+    [i32] dst{/std/gpu/buffer_load(shaderOpsI32, obase + 1)}
+    [i32] srcA{/std/gpu/buffer_load(shaderOpsI32, obase + 2)}
+    [i32] srcB{/std/gpu/buffer_load(shaderOpsI32, obase + 3)}
+    [i32] srcC{/std/gpu/buffer_load(shaderOpsI32, obase + 4)}
+    [i32] subOp{/std/gpu/buffer_load(shaderOpsI32, obase + 5)}
+    [i32] cBase{constOff + /std/gpu/buffer_load(shaderOpsI32, obase + 6)}
+    [i32] cCnt{/std/gpu/buffer_load(shaderOpsI32, obase + 7)}
+    [i32] dstB{regBase + dst * 4}
+
+    [f32] aX{if(srcA >= 0 && srcA < 32) { /std/gpu/buffer_load(shaderRegF32, regBase + srcA * 4 + 0) } else { 0.0f32 }}
+    [f32] aY{if(srcA >= 0 && srcA < 32) { /std/gpu/buffer_load(shaderRegF32, regBase + srcA * 4 + 1) } else { 0.0f32 }}
+    [f32] aZ{if(srcA >= 0 && srcA < 32) { /std/gpu/buffer_load(shaderRegF32, regBase + srcA * 4 + 2) } else { 0.0f32 }}
+    [f32] bX0{if(srcB >= 0 && srcB < 32) { /std/gpu/buffer_load(shaderRegF32, regBase + srcB * 4 + 0) } else { 0.0f32 }}
+    [f32] bY0{if(srcB >= 0 && srcB < 32) { /std/gpu/buffer_load(shaderRegF32, regBase + srcB * 4 + 1) } else { 0.0f32 }}
+    [f32] bZ0{if(srcB >= 0 && srcB < 32) { /std/gpu/buffer_load(shaderRegF32, regBase + srcB * 4 + 2) } else { 0.0f32 }}
+    [f32] cX0{if(srcC >= 0 && srcC < 32) { /std/gpu/buffer_load(shaderRegF32, regBase + srcC * 4 + 0) } else { 0.0f32 }}
+    [f32] cY0{if(srcC >= 0 && srcC < 32) { /std/gpu/buffer_load(shaderRegF32, regBase + srcC * 4 + 1) } else { 0.0f32 }}
+    [f32] cZ0{if(srcC >= 0 && srcC < 32) { /std/gpu/buffer_load(shaderRegF32, regBase + srcC * 4 + 2) } else { 0.0f32 }}
+    [f32 mut] wX{0.0f32}; [f32 mut] wY{0.0f32}; [f32 mut] wZ{0.0f32}; [f32 mut] wW{1.0f32}
+    [bool mut] writeDst{dst >= 0 && dst < 32}
+
+    if(op == 0) {
+      if(cCnt > 0) { wX = /std/gpu/buffer_load(shaderConstsF32, cBase + 0) } else { wX = 0.0f32 }
+      if(cCnt > 1) { wY = /std/gpu/buffer_load(shaderConstsF32, cBase + 1) } else { wY = 0.0f32 }
+      if(cCnt > 2) { wZ = /std/gpu/buffer_load(shaderConstsF32, cBase + 2) } else { wZ = 0.0f32 }
+      if(cCnt > 3) { wW = /std/gpu/buffer_load(shaderConstsF32, cBase + 3) } else { wW = 1.0f32 }
+    } else { if(op == 1) {
+      [f32] sx{if(cCnt > 0) { /std/gpu/buffer_load(shaderConstsF32, cBase + 0) } else { 1.0f32 }}
+      [f32] sy{if(cCnt > 1) { /std/gpu/buffer_load(shaderConstsF32, cBase + 1) } else { 1.0f32 }}
+      [f32] ox{if(cCnt > 2) { /std/gpu/buffer_load(shaderConstsF32, cBase + 2) } else { 0.0f32 }}
+      [f32] oy{if(cCnt > 3) { /std/gpu/buffer_load(shaderConstsF32, cBase + 3) } else { 0.0f32 }}
+      [f32] rot{if(cCnt > 4) { /std/gpu/buffer_load(shaderConstsF32, cBase + 4) } else { 0.0f32 }}
+      [f32] cr{/std/gpu/cos(rot)}; [f32] sr{/std/gpu/sin(rot)}
+      wX = (curU * cr - curV * sr) * sx + ox
+      wY = (curU * sr + curV * cr) * sy + oy
+    } else { if(op == 2) {
+      if(subOp == 2) { wX = nsX; wY = nsY; wZ = nsZ }
+      else { if(subOp == 3) { wX = 1.0f32; wY = 1.0f32; wZ = 1.0f32 }
+      else { if(subOp == 4) { wX = viewX; wY = viewY; wZ = viewZ }
+      else { wX = curPx; wY = curPy; wZ = curPz } } }
+    } else { if(op == 3) {
+      [f32] ndv{gwf_clamp(/std/gpu/abs(nsX * viewX + nsY * viewY + nsZ * viewZ), 0.0f32, 1.0f32)}
+      [f32] p{if(cCnt > 0) { /std/gpu/buffer_load(shaderConstsF32, cBase + 0) } else { 2.0f32 }}
+      [f32 mut] fv{0.0f32}
+      if(subOp == 1) {
+        [f32] ior{/std/gpu/max(1.0f32, p)}
+        [f32] f0{((ior - 1.0f32) / (ior + 1.0f32)) * ((ior - 1.0f32) / (ior + 1.0f32))}
+        fv = f0 + (1.0f32 - f0) * gwf_pow(1.0f32 - ndv, 5.0f32)
+      } else {
+        fv = gwf_pow(1.0f32 - ndv, /std/gpu/max(0.05f32, p))
+      }
+      wX = fv; wY = fv; wZ = fv
+    } else { if(op == 4) {
+      if(subOp >= 0 && subOp < texCount) {
+        [i32] mb{subOp * 4}
+        [i32] tw{/std/gpu/buffer_load(shaderTexMetaI32, mb)}
+        [i32] th{/std/gpu/buffer_load(shaderTexMetaI32, mb + 1)}
+        [i32] pOff{/std/gpu/buffer_load(shaderTexMetaI32, mb + 2)}
+        if(tw > 0 && th > 0) {
+          [f32] wrap{if(cCnt > 0) { /std/gpu/buffer_load(shaderConstsF32, cBase + 0) } else { 0.0f32 }}
+          [f32] srgb{if(cCnt > 1) { /std/gpu/buffer_load(shaderConstsF32, cBase + 1) } else { 0.0f32 }}
+          [f32] uRaw{if(srcA >= 0) { aX } else { curU }}
+          [f32] vRaw{if(srcA >= 0) { aY } else { curV }}
+          [f32] tu{if(wrap > 0.5f32) { gwf_clamp(uRaw, 0.0f32, 1.0f32) } else { sh_wrap_01(uRaw) }}
+          [f32] tv{if(wrap > 0.5f32) { gwf_clamp(vRaw, 0.0f32, 1.0f32) } else { sh_wrap_01(vRaw) }}
+          [f32] fx{tu * convert<f32>(tw) - 0.5f32}; [f32] fy{tv * convert<f32>(th) - 0.5f32}
+          [i32 mut] ix0{convert<i32>(/std/gpu/floor(fx))}; [i32 mut] iy0{convert<i32>(/std/gpu/floor(fy))}
+          [f32] tx{fx - /std/gpu/floor(fx)}; [f32] ty{fy - /std/gpu/floor(fy)}
+          [i32 mut] ix1{ix0 + 1}; [i32 mut] iy1{iy0 + 1}
+          if(wrap > 0.5f32) {
+            ix0 = /std/math/clamp(ix0, 0, tw - 1); ix1 = /std/math/clamp(ix1, 0, tw - 1)
+            iy0 = /std/math/clamp(iy0, 0, th - 1); iy1 = /std/math/clamp(iy1, 0, th - 1)
+          } else {
+            ix0 = ix0 - (ix0 / tw) * tw; if(ix0 < 0) { ix0 = ix0 + tw }
+            ix1 = ix1 - (ix1 / tw) * tw; if(ix1 < 0) { ix1 = ix1 + tw }
+            iy0 = iy0 - (iy0 / th) * th; if(iy0 < 0) { iy0 = iy0 + th }
+            iy1 = iy1 - (iy1 / th) * th; if(iy1 < 0) { iy1 = iy1 + th }
+          }
+          [i32] q00{pOff + (iy0 * tw + ix0) * 4}; [i32] q10{pOff + (iy0 * tw + ix1) * 4}
+          [i32] q01{pOff + (iy1 * tw + ix0) * 4}; [i32] q11{pOff + (iy1 * tw + ix1) * 4}
+          [f32] k00{(1.0f32 - tx) * (1.0f32 - ty)}; [f32] k10{tx * (1.0f32 - ty)}
+          [f32] k01{(1.0f32 - tx) * ty}; [f32] k11{tx * ty}
+          wX = k00 * /std/gpu/buffer_load(shaderTexF32, q00) + k10 * /std/gpu/buffer_load(shaderTexF32, q10) + k01 * /std/gpu/buffer_load(shaderTexF32, q01) + k11 * /std/gpu/buffer_load(shaderTexF32, q11)
+          wY = k00 * /std/gpu/buffer_load(shaderTexF32, q00 + 1) + k10 * /std/gpu/buffer_load(shaderTexF32, q10 + 1) + k01 * /std/gpu/buffer_load(shaderTexF32, q01 + 1) + k11 * /std/gpu/buffer_load(shaderTexF32, q11 + 1)
+          wZ = k00 * /std/gpu/buffer_load(shaderTexF32, q00 + 2) + k10 * /std/gpu/buffer_load(shaderTexF32, q10 + 2) + k01 * /std/gpu/buffer_load(shaderTexF32, q01 + 2) + k11 * /std/gpu/buffer_load(shaderTexF32, q11 + 2)
+          wW = k00 * /std/gpu/buffer_load(shaderTexF32, q00 + 3) + k10 * /std/gpu/buffer_load(shaderTexF32, q10 + 3) + k01 * /std/gpu/buffer_load(shaderTexF32, q01 + 3) + k11 * /std/gpu/buffer_load(shaderTexF32, q11 + 3)
+          if(srgb > 0.5f32) {
+            wX = gwf_pow(/std/gpu/max(0.0f32, wX), 2.2f32)
+            wY = gwf_pow(/std/gpu/max(0.0f32, wY), 2.2f32)
+            wZ = gwf_pow(/std/gpu/max(0.0f32, wZ), 2.2f32)
+          }
+        }
+      }
+    } else { if(op == 5) {
+      [f32] sc{/std/gpu/max(0.001f32, if(cCnt > 0) { /std/gpu/buffer_load(shaderConstsF32, cBase + 0) } else { 4.0f32 })}
+      [i32 mut] cell{0}
+      if(subOp == 1) {
+        [f32] cx{if(srcA >= 0) { aX } else { curPx }}; [f32] cy{if(srcA >= 0) { aY } else { curPy }}; [f32] cz{if(srcA >= 0) { aZ } else { curPz }}
+        cell = convert<i32>(/std/gpu/floor(cx * sc)) + convert<i32>(/std/gpu/floor(cy * sc)) + convert<i32>(/std/gpu/floor(cz * sc))
+      } else {
+        [f32] cu{if(srcA >= 0) { aX } else { curU }}; [f32] cv{if(srcA >= 0) { aY } else { curV }}
+        cell = convert<i32>(/std/gpu/floor(cu * sc)) + convert<i32>(/std/gpu/floor(cv * sc))
+      }
+      [i32] m{cell - (cell / 2) * 2}
+      if(m != 0) {
+        if(srcC >= 0) { wX = cX0; wY = cY0; wZ = cZ0 } else {
+          if(cCnt > 4) { wX = /std/gpu/buffer_load(shaderConstsF32, cBase + 4) } else { wX = 0.1f32 }
+          if(cCnt > 5) { wY = /std/gpu/buffer_load(shaderConstsF32, cBase + 5) } else { wY = 0.1f32 }
+          if(cCnt > 6) { wZ = /std/gpu/buffer_load(shaderConstsF32, cBase + 6) } else { wZ = 0.1f32 }
+        }
+      } else {
+        if(srcB >= 0) { wX = bX0; wY = bY0; wZ = bZ0 } else {
+          if(cCnt > 1) { wX = /std/gpu/buffer_load(shaderConstsF32, cBase + 1) } else { wX = 0.9f32 }
+          if(cCnt > 2) { wY = /std/gpu/buffer_load(shaderConstsF32, cBase + 2) } else { wY = 0.9f32 }
+          if(cCnt > 3) { wZ = /std/gpu/buffer_load(shaderConstsF32, cBase + 3) } else { wZ = 0.9f32 }
+        }
+      }
+    } else { if(op == 6) {
+      [f32] px{if(srcA >= 0) { aX } else { curPx }}; [f32] py{if(srcA >= 0) { aY } else { curPy }}; [f32] pz{if(srcA >= 0) { aZ } else { curPz }}
+      [f32] sc{if(cCnt > 0) { /std/gpu/buffer_load(shaderConstsF32, cBase + 0) } else { 4.0f32 }}
+      [i32] oct{convert<i32>(if(cCnt > 1) { /std/gpu/buffer_load(shaderConstsF32, cBase + 1) } else { 4.0f32 })}
+      [f32] rough{if(cCnt > 2) { /std/gpu/buffer_load(shaderConstsF32, cBase + 2) } else { 0.5f32 }}
+      [f32] lac{if(cCnt > 3) { /std/gpu/buffer_load(shaderConstsF32, cBase + 3) } else { 2.0f32 }}
+      [f32] f0{sh_fbm3(px, py, pz, sc, oct, rough, lac, 0)}
+      if(subOp == 1) { wX = f0; wY = sh_fbm3(px, py, pz, sc, oct, rough, lac, 41); wZ = sh_fbm3(px, py, pz, sc, oct, rough, lac, 89) }
+      else { wX = f0; wY = f0; wZ = f0 }
+    } else { if(op == 7) {
+      [f32] px{if(srcA >= 0) { aX } else { curPx }}; [f32] py{if(srcA >= 0) { aY } else { curPy }}; [f32] pz{if(srcA >= 0) { aZ } else { curPz }}
+      [f32] sc{if(cCnt > 0) { /std/gpu/buffer_load(shaderConstsF32, cBase + 0) } else { 4.0f32 }}
+      [f32] jit{if(cCnt > 1) { /std/gpu/buffer_load(shaderConstsF32, cBase + 1) } else { 1.0f32 }}
+      if(subOp == 2) { wX = sh_worley_eval(px, py, pz, sc, jit, 2); wY = sh_worley_eval(px, py, pz, sc, jit, 3); wZ = sh_worley_eval(px, py, pz, sc, jit, 4) }
+      else { [f32] wv{sh_worley_eval(px, py, pz, sc, jit, if(subOp == 1) { 1 } else { 0 })}; wX = wv; wY = wv; wZ = wv }
+    } else { if(op == 8) {
+      [f32] sc{if(cCnt > 0) { /std/gpu/buffer_load(shaderConstsF32, cBase + 0) } else { 1.0f32 }}
+      [f32] gu{(if(srcA >= 0) { aX } else { curU }) * sc}
+      [f32] gv{(if(srcA >= 0) { aY } else { curV }) * sc}
+      [f32] gz{(if(srcA >= 0) { aZ } else { 0.0f32 }) * sc}
+      [f32 mut] gvOut{gwf_clamp(gu, 0.0f32, 1.0f32)}
+      if(subOp == 1) { gvOut = gwf_clamp(gv, 0.0f32, 1.0f32) }
+      else { if(subOp == 2) { gvOut = gwf_clamp(gwf_sqrt((gu - 0.5f32) * (gu - 0.5f32) + (gv - 0.5f32) * (gv - 0.5f32)) * 2.0f32, 0.0f32, 1.0f32) }
+      else { if(subOp == 3) { gvOut = gwf_clamp(1.0f32 - gwf_sqrt(gu * gu + gv * gv + gz * gz), 0.0f32, 1.0f32) } } }
+      wX = gvOut; wY = gvOut; wZ = gvOut
+    } else { if(op == 9) {
+      [f32] fac{if(srcC >= 0) { cX0 } else { if(cCnt > 0) { /std/gpu/buffer_load(shaderConstsF32, cBase + 0) } else { 0.5f32 } }}
+      [f32] ar{if(srcA >= 0) { aX } else { if(cCnt > 1) { /std/gpu/buffer_load(shaderConstsF32, cBase + 1) } else { 0.0f32 } }}
+      [f32] ag{if(srcA >= 0) { aY } else { if(cCnt > 2) { /std/gpu/buffer_load(shaderConstsF32, cBase + 2) } else { 0.0f32 } }}
+      [f32] ab{if(srcA >= 0) { aZ } else { if(cCnt > 3) { /std/gpu/buffer_load(shaderConstsF32, cBase + 3) } else { 0.0f32 } }}
+      [f32] br{if(srcB >= 0) { bX0 } else { if(cCnt > 4) { /std/gpu/buffer_load(shaderConstsF32, cBase + 4) } else { 1.0f32 } }}
+      [f32] bg{if(srcB >= 0) { bY0 } else { if(cCnt > 5) { /std/gpu/buffer_load(shaderConstsF32, cBase + 5) } else { 1.0f32 } }}
+      [f32] bb{if(srcB >= 0) { bZ0 } else { if(cCnt > 6) { /std/gpu/buffer_load(shaderConstsF32, cBase + 6) } else { 1.0f32 } }}
+      wX = sh_mix_channel(ar, br, fac, subOp); wY = sh_mix_channel(ag, bg, fac, subOp); wZ = sh_mix_channel(ab, bb, fac, subOp)
+    } else { if(op == 10) {
+      [f32] t{gwf_clamp(if(srcA >= 0) { aX } else { 0.0f32 }, 0.0f32, 1.0f32)}
+      [i32] stopCnt{/std/math/clamp(convert<i32>(if(cCnt > 0) { /std/gpu/buffer_load(shaderConstsF32, cBase + 0) } else { 2.0f32 }), 2, 4)}
+      [i32 mut] s0{0}; [i32 mut] s1{1}
+      for([i32 mut] k{0}; k < stopCnt - 1; ++k) {
+        if(1 + k < cCnt && t >= /std/gpu/buffer_load(shaderConstsF32, cBase + 1 + k)) { s0 = k; s1 = k + 1 }
+      }
+      [f32] p0{if(1 + s0 < cCnt) { /std/gpu/buffer_load(shaderConstsF32, cBase + 1 + s0) } else { 0.0f32 }}
+      [f32] p1{if(1 + s1 < cCnt) { /std/gpu/buffer_load(shaderConstsF32, cBase + 1 + s1) } else { 1.0f32 }}
+      [f32 mut] u{if(p1 > p0 + 1.0e-6f32) { gwf_clamp((t - p0) / (p1 - p0), 0.0f32, 1.0f32) } else { 0.0f32 }}
+      if(subOp == 1) { u = u * u * (3.0f32 - 2.0f32 * u) }
+      [i32] ca{5 + s0 * 3}; [i32] cb{5 + s1 * 3}
+      [f32] r0{if(ca < cCnt) { /std/gpu/buffer_load(shaderConstsF32, cBase + ca) } else { 0.0f32 }}
+      [f32] g0{if(ca + 1 < cCnt) { /std/gpu/buffer_load(shaderConstsF32, cBase + ca + 1) } else { 0.0f32 }}
+      [f32] b0{if(ca + 2 < cCnt) { /std/gpu/buffer_load(shaderConstsF32, cBase + ca + 2) } else { 0.0f32 }}
+      [f32] r1{if(cb < cCnt) { /std/gpu/buffer_load(shaderConstsF32, cBase + cb) } else { 1.0f32 }}
+      [f32] g1{if(cb + 1 < cCnt) { /std/gpu/buffer_load(shaderConstsF32, cBase + cb + 1) } else { 1.0f32 }}
+      [f32] b1{if(cb + 2 < cCnt) { /std/gpu/buffer_load(shaderConstsF32, cBase + cb + 2) } else { 1.0f32 }}
+      wX = r0 + (r1 - r0) * u; wY = g0 + (g1 - g0) * u; wZ = b0 + (b1 - b0) * u
+    } else { if(op == 11) {
+      [f32] hS{if(cCnt > 0) { /std/gpu/buffer_load(shaderConstsF32, cBase + 0) } else { 0.0f32 }}
+      [f32] sM{if(cCnt > 1) { /std/gpu/buffer_load(shaderConstsF32, cBase + 1) } else { 1.0f32 }}
+      [f32] vM{if(cCnt > 2) { /std/gpu/buffer_load(shaderConstsF32, cBase + 2) } else { 1.0f32 }}
+      [f32] ct{if(cCnt > 3) { /std/gpu/buffer_load(shaderConstsF32, cBase + 3) } else { 0.0f32 }}
+      wX = sh_hsv_adjust_channel(aX, aY, aZ, hS, sM, vM, ct, 0)
+      wY = sh_hsv_adjust_channel(aX, aY, aZ, hS, sM, vM, ct, 1)
+      wZ = sh_hsv_adjust_channel(aX, aY, aZ, hS, sM, vM, ct, 2)
+    } else { if(op == 12) {
+      if(srcA >= 0) { wX = aX } else { if(cCnt > 0) { wX = /std/gpu/buffer_load(shaderConstsF32, cBase + 0) } else { wX = 0.0f32 } }
+      if(srcB >= 0) { wY = bX0 } else { if(cCnt > 1) { wY = /std/gpu/buffer_load(shaderConstsF32, cBase + 1) } else { wY = 0.0f32 } }
+      if(srcC >= 0) { wZ = cX0 } else { if(cCnt > 2) { wZ = /std/gpu/buffer_load(shaderConstsF32, cBase + 2) } else { wZ = 0.0f32 } }
+    } else { if(op == 13) {
+      [f32] sv{if(subOp == 0) { aX } else { if(subOp == 1) { aY } else { if(subOp == 2) { aZ } else { 0.2126f32 * aX + 0.7152f32 * aY + 0.0722f32 * aZ } } }}
+      wX = sv; wY = sv; wZ = sv
+    } else { if(op == 14) {
+      [f32] ma{if(srcA >= 0) { aX } else { if(cCnt > 0) { /std/gpu/buffer_load(shaderConstsF32, cBase + 0) } else { 0.0f32 } }}
+      [f32] mb{if(srcB >= 0) { bX0 } else { if(cCnt > 1) { /std/gpu/buffer_load(shaderConstsF32, cBase + 1) } else { 0.0f32 } }}
+      [f32] mc{if(cCnt > 2) { /std/gpu/buffer_load(shaderConstsF32, cBase + 2) } else { 1.0f32 }}
+      [f32] mv{sh_math_scalar(ma, mb, mc, subOp)}; wX = mv; wY = mv; wZ = mv
+    } else { if(op == 15) {
+      [f32] fMin{if(cCnt > 0) { /std/gpu/buffer_load(shaderConstsF32, cBase + 0) } else { 0.0f32 }}
+      [f32] fMax{if(cCnt > 1) { /std/gpu/buffer_load(shaderConstsF32, cBase + 1) } else { 1.0f32 }}
+      [f32] tMin{if(cCnt > 2) { /std/gpu/buffer_load(shaderConstsF32, cBase + 2) } else { 0.0f32 }}
+      [f32] tMax{if(cCnt > 3) { /std/gpu/buffer_load(shaderConstsF32, cBase + 3) } else { 1.0f32 }}
+      [f32] denom{fMax - fMin}
+      [f32 mut] u{if(/std/gpu/abs(denom) > 1.0e-7f32) { (aX - fMin) / denom } else { 0.0f32 }}
+      if(subOp == 1) { u = gwf_clamp(u, 0.0f32, 1.0f32) }
+      [f32] mv{tMin + (tMax - tMin) * u}; wX = mv; wY = mv; wZ = mv
+    } else { if(op == 16) {
+      if(subOp == 0) { wX = aX + bX0; wY = aY + bY0; wZ = aZ + bZ0 }
+      else { if(subOp == 1) { wX = aX - bX0; wY = aY - bY0; wZ = aZ - bZ0 }
+      else { if(subOp == 2) { [f32] sc{if(cCnt > 0) { /std/gpu/buffer_load(shaderConstsF32, cBase + 0) } else { 1.0f32 }}; wX = aX * sc; wY = aY * sc; wZ = aZ * sc }
+      else { if(subOp == 3) { [f32] dv{aX * bX0 + aY * bY0 + aZ * bZ0}; wX = dv; wY = dv; wZ = dv }
+      else { if(subOp == 4) { wX = aY * bZ0 - aZ * bY0; wY = aZ * bX0 - aX * bZ0; wZ = aX * bY0 - aY * bX0 }
+      else {
+        [f32] inv{1.0f32 / /std/gpu/max(1.0e-8f32, gwf_sqrt(aX * aX + aY * aY + aZ * aZ))}
+        wX = aX * inv; wY = aY * inv; wZ = aZ * inv
+      } } } } }
+    } else { if(op == 17) {
+      [f32] str{if(cCnt > 0) { /std/gpu/buffer_load(shaderConstsF32, cBase + 0) } else { 1.0f32 }}
+      [f32] dist{if(cCnt > 1) { /std/gpu/buffer_load(shaderConstsF32, cBase + 1) } else { 1.0f32 }}
+      [f32] gx{(bX0 - aX) * str * dist}; [f32] gy{(cX0 - aX) * str * dist}
+      [f32] nx{nsX - tX * gx - bX * gy}; [f32] ny{nsY - tY * gx - bY * gy}; [f32] nz{nsZ - tZ * gx - bZ * gy}
+      [f32] inv{1.0f32 / /std/gpu/max(1.0e-8f32, gwf_sqrt(nx * nx + ny * ny + nz * nz))}
+      nsX = nx * inv; nsY = ny * inv; nsZ = nz * inv; nrmOvr = 1
+      wX = nsX; wY = nsY; wZ = nsZ
+    } else { if(op == 18) {
+      if(subOp == 1) {
+        curU = origU; curV = origV; curPx = origPx; curPy = origPy; curPz = origPz
+      } else {
+        [f32] du{if(cCnt > 0) { /std/gpu/buffer_load(shaderConstsF32, cBase + 0) } else { 0.0f32 }}
+        [f32] dv{if(cCnt > 1) { /std/gpu/buffer_load(shaderConstsF32, cBase + 1) } else { 0.0f32 }}
+        [f32] ds{if(cCnt > 2) { /std/gpu/buffer_load(shaderConstsF32, cBase + 2) } else { 1.0f32 }}
+        curU = curU + du; curV = curV + dv
+        curPx = curPx + tX * du * ds + bX * dv * ds
+        curPy = curPy + tY * du * ds + bY * dv * ds
+        curPz = curPz + tZ * du * ds + bZ * dv * ds
+      }
+      wX = curU; wY = curV
+    } else { if(op == 19) {
+      writeDst = false
+      if(subOp == 0) { oBR = /std/gpu/max(0.0f32, aX); oBG = /std/gpu/max(0.0f32, aY); oBB = /std/gpu/max(0.0f32, aZ); baseOvr = 1 }
+      else { if(subOp == 1) { oMet = gwf_clamp(aX, 0.0f32, 1.0f32) }
+      else { if(subOp == 2) { oSR = gwf_clamp(aX, 0.01f32, 1.0f32) }
+      else { if(subOp == 3) { oIor = /std/gpu/max(1.0f32, aX) }
+      else { if(subOp == 4) { oTrW = gwf_clamp(aX, 0.0f32, 1.0f32) }
+      else { if(subOp == 5) { oCW = gwf_clamp(aX, 0.0f32, 1.0f32) }
+      else { if(subOp == 6) { oCR = gwf_clamp(aX, 0.01f32, 1.0f32) }
+      else { if(subOp == 7) { oTfW = gwf_clamp(aX, 0.0f32, 1.0f32) }
+      else { if(subOp == 8) { oTfNm = /std/gpu/max(0.0f32, aX) }
+      else { if(subOp == 9) { oER = /std/gpu/max(0.0f32, aX); oEG = /std/gpu/max(0.0f32, aY); oEB = /std/gpu/max(0.0f32, aZ); emitOvr = 1 }
+      else { if(subOp == 10) { oEL = /std/gpu/max(0.0f32, aX); emitOvr = 1 }
+      else { if(subOp == 11) {
+        [f32] inv{1.0f32 / /std/gpu/max(1.0e-8f32, gwf_sqrt(aX * aX + aY * aY + aZ * aZ))}
+        nsX = aX * inv; nsY = aY * inv; nsZ = aZ * inv; nrmOvr = 1
+      } } } } } } } } } } } }
+    } else { writeDst = false } } } } } } } } } } } } } } } } } } } }
+
+    if(writeDst) {
+      /std/gpu/buffer_store(shaderRegF32, dstB + 0, wX)
+      /std/gpu/buffer_store(shaderRegF32, dstB + 1, wY)
+      /std/gpu/buffer_store(shaderRegF32, dstB + 2, wZ)
+      /std/gpu/buffer_store(shaderRegF32, dstB + 3, wW)
+    }
+  }
+
+  // Write flat override table (19 floats/path).
+  /std/gpu/buffer_store(hitShaderF32, 0 * numPaths + gid, oBR)
+  /std/gpu/buffer_store(hitShaderF32, 1 * numPaths + gid, oBG)
+  /std/gpu/buffer_store(hitShaderF32, 2 * numPaths + gid, oBB)
+  /std/gpu/buffer_store(hitShaderF32, 3 * numPaths + gid, oMet)
+  /std/gpu/buffer_store(hitShaderF32, 4 * numPaths + gid, oSR)
+  /std/gpu/buffer_store(hitShaderF32, 5 * numPaths + gid, oIor)
+  /std/gpu/buffer_store(hitShaderF32, 6 * numPaths + gid, oTrW)
+  /std/gpu/buffer_store(hitShaderF32, 7 * numPaths + gid, oCW)
+  /std/gpu/buffer_store(hitShaderF32, 8 * numPaths + gid, oCR)
+  /std/gpu/buffer_store(hitShaderF32, 9 * numPaths + gid, oTfW)
+  /std/gpu/buffer_store(hitShaderF32, 10 * numPaths + gid, oTfNm)
+  /std/gpu/buffer_store(hitShaderF32, 11 * numPaths + gid, oER)
+  /std/gpu/buffer_store(hitShaderF32, 12 * numPaths + gid, oEG)
+  /std/gpu/buffer_store(hitShaderF32, 13 * numPaths + gid, oEB)
+  /std/gpu/buffer_store(hitShaderF32, 14 * numPaths + gid, oEL)
+  /std/gpu/buffer_store(hitShaderF32, 15 * numPaths + gid, nsX)
+  /std/gpu/buffer_store(hitShaderF32, 16 * numPaths + gid, nsY)
+  /std/gpu/buffer_store(hitShaderF32, 17 * numPaths + gid, nsZ)
+  /std/gpu/buffer_store(hitShaderF32, 18 * numPaths + gid, 1.0f32)
+
+  // Propagate bumped/overridden shading normal to hitF32 for glass + opaque kernels.
+  if(nrmOvr != 0) {
+    /std/gpu/buffer_store(hitF32, 6 * numPaths + gid, nsX)
+    /std/gpu/buffer_store(hitF32, 7 * numPaths + gid, nsY)
+    /std/gpu/buffer_store(hitF32, 8 * numPaths + gid, nsZ)
+  }
+
+  // Update primary AOV albedo & normal at bounce 0 for parity with CPU wavefront.
+  if(/std/gpu/buffer_load(pathI32, 3 * numPaths + gid) == 0) {
+    if(baseOvr != 0) {
+      /std/gpu/buffer_store(pathF32, 22 * numPaths + gid, oBR)
+      /std/gpu/buffer_store(pathF32, 23 * numPaths + gid, oBG)
+      /std/gpu/buffer_store(pathF32, 24 * numPaths + gid, oBB)
+    }
+    if(nrmOvr != 0) {
+      /std/gpu/buffer_store(pathF32, 25 * numPaths + gid, nsX)
+      /std/gpu/buffer_store(pathF32, 26 * numPaths + gid, nsY)
+      /std/gpu/buffer_store(pathF32, 27 * numPaths + gid, nsZ)
+    }
+  }
+
+  // Add per-hit shader emission directly to spectral radiance.
+  if(emitOvr != 0 && oEL > 0.0f32) {
+    [i32] seenSpec{gwf_flag_has(/std/gpu/buffer_load(pathI32, 5 * numPaths + gid), 2)}
+    for([i32 mut] lane{0}; lane < 4; ++lane) {
+      [f32] lam{/std/gpu/buffer_load(pathF32, (18 + lane) * numPaths + gid)}
+      [f32] p{(lam - 360.0f32) * 0.2f32}; [i32] i0{/std/math/clamp(convert<i32>(p), 0, 93)}; [f32] tf{p - convert<f32>(i0)}
+      [f32] d65{if(lam >= 360.0f32 && lam <= 830.0f32) { /std/gpu/buffer_load(globalsF32, 30 + i0) * (1.0f32 - tf) + /std/gpu/buffer_load(globalsF32, 31 + i0) * tf } else { 0.0f32 }}
+      [f32] ev{gwf_hdr_rgb_at_nm(oER, oEG, oEB, lam, d65) * oEL * /std/gpu/buffer_load(pathF32, (6 + lane) * numPaths + gid)}
+      /std/gpu/buffer_store(pathF32, (10 + lane) * numPaths + gid, gwf_clamp_spec(/std/gpu/buffer_load(pathF32, (10 + lane) * numPaths + gid) + ev, 5000.0f32))
+      if(seenSpec != 0) {
+        /std/gpu/buffer_store(pathF32, (14 + lane) * numPaths + gid, gwf_clamp_spec(/std/gpu/buffer_load(pathF32, (14 + lane) * numPaths + gid) + ev, 5000.0f32))
+      }
+    }
+  }
+}
