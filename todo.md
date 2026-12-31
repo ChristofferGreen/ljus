@@ -1,9 +1,5 @@
 # Todo
 
-- [ ] **Custom Ljus-Rendered `Ljus.icns` App Icon & GitHub Visual Showcase Gallery**
-  - Render a `1024×1024` dispersive prism & spectral rainbow icon using `ljus` itself, package `macos/Ljus.icns` via `iconutil`, and wire `CFBundleIconFile` in `macos/Info.plist` + `tools/bundle.sh`.
-  - Generate compact showcase images under `docs/gallery/` (`spectral_atelier.png`, `newton_prism.png`, `bokeh_hdri.png`, `ljus_studio_ui.png`) and embed them in `README.md`.
-
 - [ ] **Live File-Watch Sync, AOV Channel Switcher & Click-to-Edit Material Inspector in `Ljus.app`**
   - Add `/std/ui/native` folder-watch live reload for the opened `.ljus` scene file (preserving studio camera/DoF/quality overrides when Heuristics re-exports via `Cmd+Alt+R`).
   - Add an AOV viewport selector (`Beauty`, `Caustics`, `Albedo`, `Normal`, `Depth`, `Variance`) in `Ljus.app`.
