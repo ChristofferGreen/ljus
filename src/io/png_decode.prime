@@ -1,0 +1,562 @@
+// Pure-PrimeStruct PNG Decoder (RFC 2083 / RFC 1950 zlib / RFC 1951 DEFLATE).
+// Supports 8-bit non-interlaced PNGs (color types 0 Gray, 2 RGB, 4 Gray+Alpha, 6 RGBA),
+// DEFLATE stored (BTYPE=0), fixed Huffman (BTYPE=1), and dynamic Huffman (BTYPE=2),
+// and all 5 scanline filters (None, Sub, Up, Average, Paeth).
+// Zero bitwise operators (pure arithmetic) and zero /std/ui/* or FFI imports.
+import /std/collections/*
+import /std/text/*
+import /std/text/view/*
+
+[public struct]
+PngDecodeResult() {
+  [public bool] ok{false}
+  [public String] error{""}
+  [public i32] width{0}
+  [public i32] height{0}
+  [public vector<u8>] rgba8{vector<u8>()}
+}
+
+[private return<String> effects(heap_alloc)]
+pngd_str([StringView] v) {
+  [mut] out{String{}}
+  out.appendBytes(v.data, v.count())
+  return(out)
+}
+
+[private return<PngDecodeResult> effects(heap_alloc)]
+pngd_err([StringView] msg) {
+  [PngDecodeResult mut] r{PngDecodeResult{}}
+  r.ok = false
+  r.error = pngd_str(msg)
+  return(r)
+}
+
+[private return<i32> effects(none)]
+pngd_mod256([i32] x) {
+  [i32] r{x - (x / 256) * 256}
+  if(r < 0) { return(r + 256) }
+  return(r)
+}
+
+[private return<u64> effects(none)]
+pngd_pow2_u64([i32] n) {
+  [u64 mut] p{1u64}
+  for([i32 mut] i{0}; i < n; ++i) { p = p * 2u64 }
+  return(p)
+}
+
+[private return<u64> effects(none)]
+pngd_read_u32_be([vector<u8>] buf, [i32] pos) {
+  [u64] b0{convert<u64>(buf[pos])}
+  [u64] b1{convert<u64>(buf[pos + 1])}
+  [u64] b2{convert<u64>(buf[pos + 2])}
+  [u64] b3{convert<u64>(buf[pos + 3])}
+  return(b0 * 16777216u64 + b1 * 65536u64 + b2 * 256u64 + b3)
+}
+
+// ---------------------------------------------------------------------------
+// LSB-first pure-arithmetic bit reader (RFC 1951)
+// ---------------------------------------------------------------------------
+
+[private struct]
+PngBitReader() {
+  [public vector<u8>] data{vector<u8>()}
+  [public i32] bytePos{0}
+  [public u64] bitBuf{0u64}
+  [public i32] bitCount{0}
+  [public bool] eof{false}
+}
+
+[private return<void> effects(none)]
+pngd_br_fill([PngBitReader mut] br, [i32] need) {
+  while(br.bitCount < need && br.bytePos < br.data.count()) {
+    [u64] bv{convert<u64>(br.data[br.bytePos])}
+    br.bitBuf = br.bitBuf + bv * pngd_pow2_u64(br.bitCount)
+    br.bitCount = br.bitCount + 8
+    br.bytePos = br.bytePos + 1
+  }
+}
+
+[private return<i32> effects(none)]
+pngd_br_read([PngBitReader mut] br, [i32] n) {
+  if(n <= 0) { return(0) }
+  pngd_br_fill(br, n)
+  if(br.bitCount < n) {
+    br.eof = true
+    return(0)
+  }
+  [u64] p{pngd_pow2_u64(n)}
+  [u64] q{br.bitBuf / p}
+  [u64] val{br.bitBuf - q * p}
+  br.bitBuf = q
+  br.bitCount = br.bitCount - n
+  return(convert<i32>(val))
+}
+
+[private return<void> effects(none)]
+pngd_br_align_byte([PngBitReader mut] br) {
+  [i32] drop{br.bitCount - (br.bitCount / 8) * 8}
+  if(drop > 0) {
+    [i32] _unused{pngd_br_read(br, drop)}
+  }
+}
+
+[private return<i32> effects(none)]
+pngd_br_read_bit([PngBitReader mut] br) {
+  if(br.bitCount == 0) {
+    if(br.bytePos >= br.data.count()) {
+      br.eof = true
+      return(0)
+    }
+    br.bitBuf = convert<u64>(br.data[br.bytePos])
+    br.bitCount = 8
+    br.bytePos = br.bytePos + 1
+  }
+  [u64] q{br.bitBuf / 2u64}
+  [i32] bit{convert<i32>(br.bitBuf - q * 2u64)}
+  br.bitBuf = q
+  br.bitCount = br.bitCount - 1
+  return(bit)
+}
+
+// ---------------------------------------------------------------------------
+// Canonical Huffman Tables (puff.c algorithm, pure arithmetic)
+// ---------------------------------------------------------------------------
+
+[private struct]
+PngHuff() {
+  [public vector<i32>] count{vector<i32>()}
+  [public vector<i32>] symbol{vector<i32>()}
+}
+
+[private return<PngHuff> effects(heap_alloc)]
+pngd_huff_build([vector<i32>] lengths, [i32] start, [i32] numSyms) {
+  [PngHuff mut] h{PngHuff{}}
+  for([i32 mut] i{0}; i < 16; ++i) { h.count.push(0) }
+  for([i32 mut] i{0}; i < numSyms; ++i) { h.symbol.push(0) }
+
+  for([i32 mut] i{0}; i < numSyms; ++i) {
+    [i32] len{lengths[start + i]}
+    if(len >= 0 && len <= 15) {
+      h.count[len] = h.count[len] + 1
+    }
+  }
+
+  [vector<i32> mut] offs{vector<i32>()}
+  for([i32 mut] i{0}; i < 16; ++i) { offs.push(0) }
+  for([i32 mut] len{1}; len < 15; ++len) {
+    offs[len + 1] = offs[len] + h.count[len]
+  }
+
+  for([i32 mut] sym{0}; sym < numSyms; ++sym) {
+    [i32] len{lengths[start + sym]}
+    if(len > 0 && len <= 15) {
+      [i32] idx{offs[len]}
+      h.symbol[idx] = sym
+      offs[len] = idx + 1
+    }
+  }
+  return(h)
+}
+
+[private return<i32> effects(none)]
+pngd_huff_decode([PngBitReader mut] br, [PngHuff] h) {
+  [i32 mut] code{0}
+  [i32 mut] first{0}
+  [i32 mut] index{0}
+  for([i32 mut] len{1}; len <= 15; ++len) {
+    [i32] bit{pngd_br_read_bit(br)}
+    if(br.eof) { return(-1) }
+    code = code * 2 + bit
+    [i32] cnt{h.count[len]}
+    if(code - cnt < first) {
+      [i32] symIdx{index + (code - first)}
+      if(symIdx >= 0 && symIdx < h.symbol.count()) {
+        return(h.symbol[symIdx])
+      }
+      return(-1)
+    }
+    index = index + cnt
+    first = (first + cnt) * 2
+  }
+  return(-1)
+}
+
+// ---------------------------------------------------------------------------
+// RFC 1951 Length / Distance Base & Extra-bit Tables
+// ---------------------------------------------------------------------------
+
+[private return<i32> effects(none)]
+pngd_len_base([i32] idx) {
+  if(idx == 0) { return(3) }   if(idx == 1) { return(4) }
+  if(idx == 2) { return(5) }   if(idx == 3) { return(6) }
+  if(idx == 4) { return(7) }   if(idx == 5) { return(8) }
+  if(idx == 6) { return(9) }   if(idx == 7) { return(10) }
+  if(idx == 8) { return(11) }  if(idx == 9) { return(13) }
+  if(idx == 10) { return(15) } if(idx == 11) { return(17) }
+  if(idx == 12) { return(19) } if(idx == 13) { return(23) }
+  if(idx == 14) { return(27) } if(idx == 15) { return(31) }
+  if(idx == 16) { return(35) } if(idx == 17) { return(43) }
+  if(idx == 18) { return(51) } if(idx == 19) { return(59) }
+  if(idx == 20) { return(67) } if(idx == 21) { return(83) }
+  if(idx == 22) { return(99) } if(idx == 23) { return(115) }
+  if(idx == 24) { return(131) } if(idx == 25) { return(163) }
+  if(idx == 26) { return(195) } if(idx == 27) { return(227) }
+  if(idx == 28) { return(258) }
+  return(0)
+}
+
+[private return<i32> effects(none)]
+pngd_len_extra([i32] idx) {
+  if(idx < 8 || idx == 28) { return(0) }
+  if(idx >= 28 || idx < 0) { return(0) }
+  return((idx - 4) / 4)
+}
+
+[private return<i32> effects(none)]
+pngd_dist_base([i32] idx) {
+  if(idx == 0) { return(1) }      if(idx == 1) { return(2) }
+  if(idx == 2) { return(3) }      if(idx == 3) { return(4) }
+  if(idx == 4) { return(5) }      if(idx == 5) { return(7) }
+  if(idx == 6) { return(9) }      if(idx == 7) { return(13) }
+  if(idx == 8) { return(17) }     if(idx == 9) { return(25) }
+  if(idx == 10) { return(33) }    if(idx == 11) { return(49) }
+  if(idx == 12) { return(65) }    if(idx == 13) { return(97) }
+  if(idx == 14) { return(129) }   if(idx == 15) { return(193) }
+  if(idx == 16) { return(257) }   if(idx == 17) { return(385) }
+  if(idx == 18) { return(513) }   if(idx == 19) { return(769) }
+  if(idx == 20) { return(1025) }  if(idx == 21) { return(1537) }
+  if(idx == 22) { return(2049) }  if(idx == 23) { return(3073) }
+  if(idx == 24) { return(4097) }  if(idx == 25) { return(6145) }
+  if(idx == 26) { return(8193) }  if(idx == 27) { return(12289) }
+  if(idx == 28) { return(16385) } if(idx == 29) { return(24577) }
+  return(0)
+}
+
+[private return<i32> effects(none)]
+pngd_dist_extra([i32] idx) {
+  if(idx < 4) { return(0) }
+  if(idx >= 30 || idx < 0) { return(0) }
+  return((idx - 2) / 2)
+}
+
+[private return<i32> effects(none)]
+pngd_cl_order([i32] i) {
+  if(i == 0) { return(16) } if(i == 1) { return(17) } if(i == 2) { return(18) }
+  if(i == 3) { return(0) }  if(i == 4) { return(8) }  if(i == 5) { return(7) }
+  if(i == 6) { return(9) }  if(i == 7) { return(6) }  if(i == 8) { return(10) }
+  if(i == 9) { return(5) }  if(i == 10) { return(11) } if(i == 11) { return(4) }
+  if(i == 12) { return(12) } if(i == 13) { return(3) } if(i == 14) { return(13) }
+  if(i == 15) { return(2) } if(i == 16) { return(14) } if(i == 17) { return(1) }
+  return(15)
+}
+
+// ---------------------------------------------------------------------------
+// DEFLATE Block Decoders
+// ---------------------------------------------------------------------------
+
+[private return<bool> effects(heap_alloc)]
+pngd_decode_codes(
+  [PngBitReader mut] br,
+  [PngHuff] litHuff,
+  [PngHuff] distHuff,
+  [vector<u8> mut] out,
+  [i32] maxOut
+) {
+  while(true) {
+    [i32] sym{pngd_huff_decode(br, litHuff)}
+    if(sym < 0) { return(false) }
+    if(sym < 256) {
+      if(out.count() >= maxOut) { return(false) }
+      out.push(convert<u8>(sym))
+    } else {
+      if(sym == 256) { return(true) }
+      if(sym > 285) { return(false) }
+      [i32] lIdx{sym - 257}
+      [i32] lExtra{pngd_len_extra(lIdx)}
+      [i32] length{pngd_len_base(lIdx) + pngd_br_read(br, lExtra)}
+      if(br.eof) { return(false) }
+
+      [i32] dSym{pngd_huff_decode(br, distHuff)}
+      if(dSym < 0 || dSym > 29) { return(false) }
+      [i32] dExtra{pngd_dist_extra(dSym)}
+      [i32] dist{pngd_dist_base(dSym) + pngd_br_read(br, dExtra)}
+      if(br.eof || dist <= 0 || dist > out.count()) { return(false) }
+      if(out.count() + length > maxOut) { return(false) }
+
+      for([i32 mut] k{0}; k < length; ++k) {
+        [u8] b{out[out.count() - dist]}
+        out.push(b)
+      }
+    }
+  }
+  return(false)
+}
+
+[private return<bool> effects(heap_alloc)]
+pngd_inflate_zlib([vector<u8>] zlib, [i32] expectedLen, [vector<u8> mut] out) {
+  if(zlib.count() < 6) { return(false) }
+  [i32] cmf{convert<i32>(zlib[0])}
+  [i32] flg{convert<i32>(zlib[1])}
+  [i32] cm{cmf - (cmf / 16) * 16}
+  [i32] cinfo{cmf / 16}
+  if(cm != 8 || cinfo > 7) { return(false) }
+  [i32] hdr{cmf * 256 + flg}
+  if(hdr - (hdr / 31) * 31 != 0) { return(false) }
+  [i32] fdict{(flg / 32) - ((flg / 32) / 2) * 2}
+  if(fdict != 0) { return(false) }
+
+  [PngBitReader mut] br{PngBitReader{[data] zlib, [bytePos] 2}}
+  [i32 mut] bfinal{0}
+  while(bfinal == 0) {
+    bfinal = pngd_br_read(br, 1)
+    [i32] btype{pngd_br_read(br, 2)}
+    if(br.eof) { return(false) }
+
+    if(btype == 0) {
+      pngd_br_align_byte(br)
+      [i32] lo{pngd_br_read(br, 8)}
+      [i32] hi{pngd_br_read(br, 8)}
+      [i32] nlo{pngd_br_read(br, 8)}
+      [i32] nhi{pngd_br_read(br, 8)}
+      if(br.eof) { return(false) }
+      [i32] len{lo + hi * 256}
+      [i32] nlen{nlo + nhi * 256}
+      if(len + nlen != 65535) { return(false) }
+      if(out.count() + len > expectedLen) { return(false) }
+      for([i32 mut] i{0}; i < len; ++i) {
+        [i32] bv{pngd_br_read(br, 8)}
+        if(br.eof) { return(false) }
+        out.push(convert<u8>(bv))
+      }
+    } else {
+      if(btype == 1) {
+        [vector<i32> mut] litLens{vector<i32>()}
+        for([i32 mut] i{0}; i < 288; ++i) {
+          if(i <= 143) { litLens.push(8) }
+          else { if(i <= 255) { litLens.push(9) }
+          else { if(i <= 279) { litLens.push(7) }
+          else { litLens.push(8) } } }
+        }
+        [vector<i32> mut] distLens{vector<i32>()}
+        for([i32 mut] i{0}; i < 32; ++i) { distLens.push(5) }
+        [PngHuff] litH{pngd_huff_build(litLens, 0, 288)}
+        [PngHuff] distH{pngd_huff_build(distLens, 0, 32)}
+        if(!pngd_decode_codes(br, litH, distH, out, expectedLen)) { return(false) }
+      } else {
+        if(btype == 2) {
+          [i32] hlit{pngd_br_read(br, 5) + 257}
+          [i32] hdist{pngd_br_read(br, 5) + 1}
+          [i32] hclen{pngd_br_read(br, 4) + 4}
+          if(br.eof || hlit > 286 || hdist > 30 || hclen > 19) { return(false) }
+
+          [vector<i32> mut] clLens{vector<i32>()}
+          for([i32 mut] i{0}; i < 19; ++i) { clLens.push(0) }
+          for([i32 mut] i{0}; i < hclen; ++i) {
+            clLens[pngd_cl_order(i)] = pngd_br_read(br, 3)
+          }
+          if(br.eof) { return(false) }
+          [PngHuff] clH{pngd_huff_build(clLens, 0, 19)}
+
+          [i32] totalCodes{hlit + hdist}
+          [vector<i32> mut] allLens{vector<i32>()}
+          while(allLens.count() < totalCodes) {
+            [i32] sym{pngd_huff_decode(br, clH)}
+            if(sym < 0 || sym > 18) { return(false) }
+            if(sym < 16) {
+              allLens.push(sym)
+            } else {
+              [i32 mut] repVal{0}
+              [i32 mut] repCnt{0}
+              if(sym == 16) {
+                if(allLens.count() == 0) { return(false) }
+                repVal = allLens[allLens.count() - 1]
+                repCnt = 3 + pngd_br_read(br, 2)
+              } else {
+                if(sym == 17) {
+                  repVal = 0
+                  repCnt = 3 + pngd_br_read(br, 3)
+                } else {
+                  repVal = 0
+                  repCnt = 11 + pngd_br_read(br, 7)
+                }
+              }
+              if(br.eof || allLens.count() + repCnt > totalCodes) { return(false) }
+              for([i32 mut] k{0}; k < repCnt; ++k) { allLens.push(repVal) }
+            }
+          }
+          [PngHuff] litH{pngd_huff_build(allLens, 0, hlit)}
+          [PngHuff] distH{pngd_huff_build(allLens, hlit, hdist)}
+          if(!pngd_decode_codes(br, litH, distH, out, expectedLen)) { return(false) }
+        } else {
+          return(false)
+        }
+      }
+    }
+  }
+  return(out.count() == expectedLen)
+}
+
+// ---------------------------------------------------------------------------
+// PNG Scanline Unfiltering (RFC 2083 Section 6)
+// ---------------------------------------------------------------------------
+
+[private return<i32> effects(none)]
+pngd_abs_i32([i32] x) {
+  if(x < 0) { return(-x) }
+  return(x)
+}
+
+[private return<i32> effects(none)]
+pngd_paeth([i32] a, [i32] b, [i32] c) {
+  [i32] p{a + b - c}
+  [i32] pa{pngd_abs_i32(p - a)}
+  [i32] pb{pngd_abs_i32(p - b)}
+  [i32] pc{pngd_abs_i32(p - c)}
+  if(pa <= pb && pa <= pc) { return(a) }
+  if(pb <= pc) { return(b) }
+  return(c)
+}
+
+// Decodes a standard 8-bit non-interlaced PNG (color types 0, 2, 4, 6) into packed RGBA8.
+[public return<PngDecodeResult> effects(heap_alloc)]
+decode_png_rgba8([vector<u8>] data) {
+  if(data.count() < 33) { return(pngd_err("PNG too short")) }
+
+  // Validate 8-byte PNG signature: 137 80 78 71 13 10 26 10
+  if(convert<i32>(data[0]) != 137 || convert<i32>(data[1]) != 80 ||
+     convert<i32>(data[2]) != 78  || convert<i32>(data[3]) != 71 ||
+     convert<i32>(data[4]) != 13  || convert<i32>(data[5]) != 10 ||
+     convert<i32>(data[6]) != 26  || convert<i32>(data[7]) != 10) {
+    return(pngd_err("Invalid PNG signature"))
+  }
+
+  [bool mut] sawIhdr{false}
+  [i32 mut] width{0}
+  [i32 mut] height{0}
+  [i32 mut] bitDepth{0}
+  [i32 mut] colorType{0}
+  [vector<u8> mut] idat{vector<u8>()}
+
+  [i32 mut] pos{8}
+  while(pos + 12 <= data.count()) {
+    [u64] cLenU{pngd_read_u32_be(data, pos)}
+    if(cLenU > 268435456u64) { return(pngd_err("PNG chunk too large")) }
+    [i32] cLen{convert<i32>(cLenU)}
+    if(pos + 12 + cLen > data.count()) { return(pngd_err("Truncated PNG chunk")) }
+    [i32] t0{convert<i32>(data[pos + 4])}
+    [i32] t1{convert<i32>(data[pos + 5])}
+    [i32] t2{convert<i32>(data[pos + 6])}
+    [i32] t3{convert<i32>(data[pos + 7])}
+    [i32] dStart{pos + 8}
+
+    if(t0 == 73 && t1 == 72 && t2 == 68 && t3 == 82) { // IHDR
+      if(cLen != 13) { return(pngd_err("Invalid IHDR length")) }
+      [u64] wU{pngd_read_u32_be(data, dStart)}
+      [u64] hU{pngd_read_u32_be(data, dStart + 4)}
+      if(wU == 0u64 || hU == 0u64 || wU > 16384u64 || hU > 16384u64) {
+        return(pngd_err("Invalid PNG dimensions"))
+      }
+      width = convert<i32>(wU)
+      height = convert<i32>(hU)
+      bitDepth = convert<i32>(data[dStart + 8])
+      colorType = convert<i32>(data[dStart + 9])
+      [i32] compression{convert<i32>(data[dStart + 10])}
+      [i32] filterMethod{convert<i32>(data[dStart + 11])}
+      [i32] interlace{convert<i32>(data[dStart + 12])}
+      if(bitDepth != 8) { return(pngd_err("Only 8-bit PNG supported")) }
+      if(colorType != 0 && colorType != 2 && colorType != 4 && colorType != 6) {
+        return(pngd_err("Unsupported PNG color type"))
+      }
+      if(compression != 0 || filterMethod != 0 || interlace != 0) {
+        return(pngd_err("Unsupported PNG compression/filter/interlace"))
+      }
+      sawIhdr = true
+    } else {
+      if(t0 == 73 && t1 == 68 && t2 == 65 && t3 == 84) { // IDAT
+        for([i32 mut] i{0}; i < cLen; ++i) {
+          idat.push(data[dStart + i])
+        }
+      } else {
+        if(t0 == 73 && t1 == 69 && t2 == 78 && t3 == 68) { // IEND
+          pos = data.count()
+        }
+      }
+    }
+    if(pos < data.count()) {
+      pos = pos + 12 + cLen
+    }
+  }
+
+  if(!sawIhdr) { return(pngd_err("Missing IHDR chunk")) }
+  if(idat.count() == 0) { return(pngd_err("Missing IDAT chunk")) }
+
+  [i32] bpp{if(colorType == 0) { 1 } else { if(colorType == 2) { 3 } else { if(colorType == 4) { 2 } else { 4 } } }}
+  [i32] rowBytes{width * bpp}
+  [i32] expectedRaw{height * (1 + rowBytes)}
+  [vector<u8> mut] raw{vector<u8>()}
+  if(!pngd_inflate_zlib(idat, expectedRaw, raw)) {
+    return(pngd_err("Failed to inflate PNG IDAT stream"))
+  }
+
+  [vector<i32> mut] prevRow{vector<i32>()}
+  [vector<i32> mut] curRow{vector<i32>()}
+  for([i32 mut] i{0}; i < rowBytes; ++i) {
+    prevRow.push(0)
+    curRow.push(0)
+  }
+
+  [PngDecodeResult mut] res{PngDecodeResult{}}
+  res.ok = true
+  res.width = width
+  res.height = height
+
+  for([i32 mut] y{0}; y < height; ++y) {
+    [i32] srcOff{y * (1 + rowBytes)}
+    [i32] fType{convert<i32>(raw[srcOff])}
+    if(fType < 0 || fType > 4) { return(pngd_err("Invalid PNG scanline filter")) }
+    for([i32 mut] x{0}; x < rowBytes; ++x) {
+      [i32] rb{convert<i32>(raw[srcOff + 1 + x])}
+      [i32] a{if(x >= bpp) { curRow[x - bpp] } else { 0 }}
+      [i32] b{prevRow[x]}
+      [i32] c{if(x >= bpp) { prevRow[x - bpp] } else { 0 }}
+      [i32 mut] v{rb}
+      if(fType == 1) { v = pngd_mod256(rb + a) }
+      else { if(fType == 2) { v = pngd_mod256(rb + b) }
+      else { if(fType == 3) { v = pngd_mod256(rb + (a + b) / 2) }
+      else { if(fType == 4) { v = pngd_mod256(rb + pngd_paeth(a, b, c)) } } } }
+      curRow[x] = v
+    }
+
+    for([i32 mut] px{0}; px < width; ++px) {
+      [i32] sb{px * bpp}
+      if(colorType == 0) {
+        [u8] g{convert<u8>(curRow[sb])}
+        res.rgba8.push(g); res.rgba8.push(g); res.rgba8.push(g); res.rgba8.push(255u8)
+      } else {
+        if(colorType == 2) {
+          res.rgba8.push(convert<u8>(curRow[sb]))
+          res.rgba8.push(convert<u8>(curRow[sb + 1]))
+          res.rgba8.push(convert<u8>(curRow[sb + 2]))
+          res.rgba8.push(255u8)
+        } else {
+          if(colorType == 4) {
+            [u8] g{convert<u8>(curRow[sb])}
+            res.rgba8.push(g); res.rgba8.push(g); res.rgba8.push(g)
+            res.rgba8.push(convert<u8>(curRow[sb + 1]))
+          } else {
+            res.rgba8.push(convert<u8>(curRow[sb]))
+            res.rgba8.push(convert<u8>(curRow[sb + 1]))
+            res.rgba8.push(convert<u8>(curRow[sb + 2]))
+            res.rgba8.push(convert<u8>(curRow[sb + 3]))
+          }
+        }
+      }
+    }
+
+    for([i32 mut] x{0}; x < rowBytes; ++x) {
+      prevRow[x] = curRow[x]
+    }
+  }
+  return(res)
+}

@@ -49,7 +49,7 @@ test_shader_vm_basic_opcodes() {
   tex.push(0.0); tex.push(1.0); tex.push(0.0); tex.push(1.0)
   tex.push(0.0); tex.push(0.0); tex.push(1.0); tex.push(1.0)
   tex.push(1.0); tex.push(1.0); tex.push(0.0); tex.push(1.0)
-  texMeta.push(2); texMeta.push(2); texMeta.push(0); texMeta.push(0)
+  texMeta.push(0); texMeta.push(2); texMeta.push(2); texMeta.push(0)
 
   // r0 = CONST(0.2, 0.4, 0.8, 1.0)
   [i32] c0{cs.count()}; cs.push(0.2); cs.push(0.4); cs.push(0.8); cs.push(1.0)

@@ -229,19 +229,16 @@ RenderScene() {
   [public f32] invD65NormY{1.0}
   [public EnvMapHdri] envMap{EnvMapHdri{}}
   [public bool] hasCollimatedBeam{false}; [public CollimatedBeam] collimatedBeam{CollimatedBeam{}}
-  // Shared shader graph bytecode tape & RGBA f32 texture atlas.
-  [public vector<i32>] shaderOpsI32{vector<i32>()}; [public vector<f32>] shaderConstsF32{vector<f32>()}; [public vector<f32>] shaderTexF32{vector<f32>()}; [public vector<i32>] shaderTexMetaI32{vector<i32>()}; [public vector<Texture2D>] textures{vector<Texture2D>()}
+  // Shared shader graph bytecode tape & canonical unified Texture2D atlas.
+  [public vector<i32>] shaderOpsI32{vector<i32>()}; [public vector<f32>] shaderConstsF32{vector<f32>()}; [public vector<Texture2D>] textures{vector<Texture2D>()}
 }
 
 [public return<i32> effects(heap_alloc)]
 scene_add_shader_texture([RenderScene mut] sc, [i32] width, [i32] height, [vector<f32>] rgbaF32) {
-  [i32] slot{sc.shaderTexMetaI32.count() / 4}; [i32] pOff{sc.shaderTexF32.count()}
-  [i32] expected{width * height * 4}
-  for([i32 mut] i{0}; i < expected; ++i) {
-    sc.shaderTexF32.push(if(i < rgbaF32.count()) { rgbaF32[i] } else { 0.0f32 })
-  }
-  sc.shaderTexMetaI32.push(width); sc.shaderTexMetaI32.push(height)
-  sc.shaderTexMetaI32.push(pOff); sc.shaderTexMetaI32.push(0)
+  [i32] slot{sc.textures.count()}
+  [vector<f32> mut] px{vector<f32>()}; [i32] expected{width * height * 4}
+  for([i32 mut] i{0}; i < expected; ++i) { px.push(if(i < rgbaF32.count()) { rgbaF32[i] } else { 0.0f32 }) }
+  sc.textures.push(Texture2D{[width] width, [height] height, [rgbaF32] px, [isSrgb] false, [name] ""})
   return(slot)
 }
 
@@ -432,6 +429,8 @@ wf_trace_wavefront([RenderScene] sc, [RenderConfig] cfg, [WavefrontPaths mut] wf
   [i32] maxB{/std/math/max(1, cfg.maxBounces)}
   [i32] numLights{sc.lights.count()}
   [f32] lightPickPdf{if(numLights > 0) { 1.0 / convert<f32>(numLights) } else { 0.0 }}
+  [vector<f32> mut] cpuTexF32{vector<f32>()}; [vector<i32> mut] cpuTexMeta{vector<i32>()}
+  if(sc.shaderOpsI32.count() > 0 && sc.textures.count() > 0) { build_gpu_texture_atlas(sc.textures, cpuTexF32, cpuTexMeta) }
 
   for([i32 mut] depth{0}; depth < maxB; ++depth) {
     [i32 mut] aliveCount{0}
@@ -485,7 +484,7 @@ wf_trace_wavefront([RenderScene] sc, [RenderConfig] cfg, [WavefrontPaths mut] wf
               [thinFilmThicknessNm] mat.thinFilmThicknessNm, [shadingNormal] nsF
             }}
             shRes = shader_eval_hit(
-              sc.shaderOpsI32, sc.shaderConstsF32, sc.shaderTexF32, sc.shaderTexMetaI32,
+              sc.shaderOpsI32, sc.shaderConstsF32, cpuTexF32, cpuTexMeta,
               meta.shaderOpOffset, meta.shaderOpCount, meta.shaderConstOffset, hit.p, nsF, hit.uv, rd, shInit
             )
             mat.baseColor = shRes.baseColor; mat.baseMetalness = shRes.baseMetalness

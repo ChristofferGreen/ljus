@@ -18,7 +18,7 @@ import<"shader_eval.prime">
   [Buffer<f32>] triF32, [Buffer<f32>] matF32, [Buffer<f32>] globalsF32,
   [Buffer<f32>] pathF32, [Buffer<i32>] pathI32, [Buffer<f32>] hitF32,
   [Buffer<i32>] shaderOpsI32, [Buffer<f32>] shaderConstsF32,
-  [Buffer<f32>] shaderTexF32, [Buffer<i32>] shaderTexMetaI32, [Buffer<i32>] shaderMatI32,
+  [Buffer<f32>] texF32, [Buffer<i32>] texMetaI32, [Buffer<i32>] shaderMatI32,
   [Buffer<f32>] shaderRegF32, [Buffer<f32>] hitShaderF32,
   [i32] numPaths, [i32] texCount
 ) {
@@ -136,9 +136,9 @@ import<"shader_eval.prime">
     } else { if(op == 4) {
       if(subOp >= 0 && subOp < texCount) {
         [i32] mb{subOp * 4}
-        [i32] tw{/std/gpu/buffer_load(shaderTexMetaI32, mb)}
-        [i32] th{/std/gpu/buffer_load(shaderTexMetaI32, mb + 1)}
-        [i32] pOff{/std/gpu/buffer_load(shaderTexMetaI32, mb + 2)}
+        [i32] pOff{/std/gpu/buffer_load(texMetaI32, mb)}
+        [i32] tw{/std/gpu/buffer_load(texMetaI32, mb + 1)}
+        [i32] th{/std/gpu/buffer_load(texMetaI32, mb + 2)}
         if(tw > 0 && th > 0) {
           [f32] wrap{if(cCnt > 0) { /std/gpu/buffer_load(shaderConstsF32, cBase + 0) } else { 0.0f32 }}
           [f32] srgb{if(cCnt > 1) { /std/gpu/buffer_load(shaderConstsF32, cBase + 1) } else { 0.0f32 }}
@@ -163,10 +163,10 @@ import<"shader_eval.prime">
           [i32] q01{pOff + (iy1 * tw + ix0) * 4}; [i32] q11{pOff + (iy1 * tw + ix1) * 4}
           [f32] k00{(1.0f32 - tx) * (1.0f32 - ty)}; [f32] k10{tx * (1.0f32 - ty)}
           [f32] k01{(1.0f32 - tx) * ty}; [f32] k11{tx * ty}
-          wX = k00 * /std/gpu/buffer_load(shaderTexF32, q00) + k10 * /std/gpu/buffer_load(shaderTexF32, q10) + k01 * /std/gpu/buffer_load(shaderTexF32, q01) + k11 * /std/gpu/buffer_load(shaderTexF32, q11)
-          wY = k00 * /std/gpu/buffer_load(shaderTexF32, q00 + 1) + k10 * /std/gpu/buffer_load(shaderTexF32, q10 + 1) + k01 * /std/gpu/buffer_load(shaderTexF32, q01 + 1) + k11 * /std/gpu/buffer_load(shaderTexF32, q11 + 1)
-          wZ = k00 * /std/gpu/buffer_load(shaderTexF32, q00 + 2) + k10 * /std/gpu/buffer_load(shaderTexF32, q10 + 2) + k01 * /std/gpu/buffer_load(shaderTexF32, q01 + 2) + k11 * /std/gpu/buffer_load(shaderTexF32, q11 + 2)
-          wW = k00 * /std/gpu/buffer_load(shaderTexF32, q00 + 3) + k10 * /std/gpu/buffer_load(shaderTexF32, q10 + 3) + k01 * /std/gpu/buffer_load(shaderTexF32, q01 + 3) + k11 * /std/gpu/buffer_load(shaderTexF32, q11 + 3)
+          wX = k00 * /std/gpu/buffer_load(texF32, q00) + k10 * /std/gpu/buffer_load(texF32, q10) + k01 * /std/gpu/buffer_load(texF32, q01) + k11 * /std/gpu/buffer_load(texF32, q11)
+          wY = k00 * /std/gpu/buffer_load(texF32, q00 + 1) + k10 * /std/gpu/buffer_load(texF32, q10 + 1) + k01 * /std/gpu/buffer_load(texF32, q01 + 1) + k11 * /std/gpu/buffer_load(texF32, q11 + 1)
+          wZ = k00 * /std/gpu/buffer_load(texF32, q00 + 2) + k10 * /std/gpu/buffer_load(texF32, q10 + 2) + k01 * /std/gpu/buffer_load(texF32, q01 + 2) + k11 * /std/gpu/buffer_load(texF32, q11 + 2)
+          wW = k00 * /std/gpu/buffer_load(texF32, q00 + 3) + k10 * /std/gpu/buffer_load(texF32, q10 + 3) + k01 * /std/gpu/buffer_load(texF32, q01 + 3) + k11 * /std/gpu/buffer_load(texF32, q11 + 3)
           if(srgb > 0.5f32) {
             wX = gwf_pow(/std/gpu/max(0.0f32, wX), 2.2f32)
             wY = gwf_pow(/std/gpu/max(0.0f32, wY), 2.2f32)

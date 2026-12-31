@@ -884,10 +884,8 @@ render_scene_gpu_spp_batch_ex(
   [vector<f32>] txFV{gpuSc.texF32}; [vector<i32>] txMV{gpuSc.texMetaI32}
   [Buffer<f32>] texF32{/std/gpu/upload(txFV)}; [Buffer<i32>] texMetaI32{/std/gpu/upload(txMV)}
   [i32] hasShI{if(gpuSc.hasAnyShader) { 1 } else { 0 }}
-  [vector<i32>] soV{gpuSc.shaderOpsI32}; [vector<f32>] scV{gpuSc.shaderConstsF32}
-  [vector<f32>] stV{gpuSc.shaderTexF32}; [vector<i32>] smV{gpuSc.shaderTexMetaI32}; [vector<i32>] shmV{gpuSc.shaderMatI32}
-  [Buffer<i32>] shOpsI32{/std/gpu/upload(soV)}; [Buffer<f32>] shConstsF32{/std/gpu/upload(scV)}
-  [Buffer<f32>] shTexF32{/std/gpu/upload(stV)}; [Buffer<i32>] shTexMetaI32{/std/gpu/upload(smV)}; [Buffer<i32>] shMatI32{/std/gpu/upload(shmV)}
+  [vector<i32>] soV{gpuSc.shaderOpsI32}; [vector<f32>] scV{gpuSc.shaderConstsF32}; [vector<i32>] shmV{gpuSc.shaderMatI32}
+  [Buffer<i32>] shOpsI32{/std/gpu/upload(soV)}; [Buffer<f32>] shConstsF32{/std/gpu/upload(scV)}; [Buffer<i32>] shMatI32{/std/gpu/upload(shmV)}
   [Buffer<f32>] shRegF32{/std/gpu/buffer<f32>(if(gpuSc.hasAnyShader) { 128 * numPaths } else { 1 })}
   [Buffer<f32>] hitShF32{/std/gpu/buffer<f32>(if(gpuSc.hasAnyShader) { 19 * numPaths } else { 19 })}
 
@@ -910,7 +908,7 @@ render_scene_gpu_spp_batch_ex(
       /std/gpu/dispatch(/gpu_wf_raygen, numPaths, 1, 1, globalsF32, pathF32, pathI32, numPaths, x0, y0, regW, regH, tilesX, cfg.width, cfg.height, sampleIdx, seedI32)
       for([i32 mut] d{0}; d < maxB; ++d) {
         /std/gpu/dispatch(/gpu_wf_trace_and_prep_hw, numPaths, 1, 1, hwTriVertsF32, hwTriMapI32, triF32, triI32, instF32, matF32, matI32, lightF32, lightI32, globalsF32, envF32, pathF32, pathI32, hitF32, texF32, texMetaI32, bvhStackIdx, bvhStackT, numPaths, gpuSc.hwTriCount, gpuSc.matCount, gpuSc.lightCount, gpuSc.texCount, suppressC)
-        if(gpuSc.hasAnyShader) { /std/gpu/dispatch(/gpu_wf_eval_shaders, numPaths, 1, 1, triF32, matF32, globalsF32, pathF32, pathI32, hitF32, shOpsI32, shConstsF32, shTexF32, shTexMetaI32, shMatI32, shRegF32, hitShF32, numPaths, gpuSc.shaderTexCount) }
+        if(gpuSc.hasAnyShader) { /std/gpu/dispatch(/gpu_wf_eval_shaders, numPaths, 1, 1, triF32, matF32, globalsF32, pathF32, pathI32, hitF32, shOpsI32, shConstsF32, texF32, texMetaI32, shMatI32, shRegF32, hitShF32, numPaths, gpuSc.texCount) }
         /std/gpu/dispatch(/gpu_wf_shade_glass, numPaths, 1, 1, matF32, matI32, pathF32, pathI32, hitF32, numPaths, sampleIdx, seedI32)
         /std/gpu/dispatch(/gpu_wf_shade_opaque, numPaths, 1, 1, matF32, lightF32, globalsF32, envF32, pathF32, pathI32, hitF32, shadowF32, hitShF32, hasShI, numPaths, gpuSc.lightCount, sampleIdx, seedI32)
         /std/gpu/dispatch(/gpu_wf_shadow_hw, numPaths, 1, 1, hwTriVertsF32, hwTriMapI32, triI32, matF32, matI32, pathF32, shadowF32, bvhStackIdx, bvhStackT, numPaths, gpuSc.hwTriCount, gpuSc.matCount)
@@ -934,7 +932,7 @@ render_scene_gpu_spp_batch_ex(
       for([i32 mut] d{0}; d < maxB; ++d) {
         /std/gpu/dispatch(/gpu_wf_intersect_closest, numPaths, 1, 1, nodeF32, nodeI32, bvhIndexI32, instF32, instI32, triF32, triI32, pathF32, pathI32, bvhStackIdx, bvhStackT, numPaths, gpuSc.tlasNodeCount)
         /std/gpu/dispatch(/gpu_wf_shade_hit_prep, numPaths, 1, 1, triF32, triI32, instF32, matF32, matI32, lightF32, lightI32, globalsF32, envF32, pathF32, pathI32, hitF32, shadowF32, texF32, texMetaI32, numPaths, gpuSc.matCount, gpuSc.lightCount, gpuSc.texCount, suppressC)
-        if(gpuSc.hasAnyShader) { /std/gpu/dispatch(/gpu_wf_eval_shaders, numPaths, 1, 1, triF32, matF32, globalsF32, pathF32, pathI32, hitF32, shOpsI32, shConstsF32, shTexF32, shTexMetaI32, shMatI32, shRegF32, hitShF32, numPaths, gpuSc.shaderTexCount) }
+        if(gpuSc.hasAnyShader) { /std/gpu/dispatch(/gpu_wf_eval_shaders, numPaths, 1, 1, triF32, matF32, globalsF32, pathF32, pathI32, hitF32, shOpsI32, shConstsF32, texF32, texMetaI32, shMatI32, shRegF32, hitShF32, numPaths, gpuSc.texCount) }
         /std/gpu/dispatch(/gpu_wf_shade_glass, numPaths, 1, 1, matF32, matI32, pathF32, pathI32, hitF32, numPaths, sampleIdx, seedI32)
         /std/gpu/dispatch(/gpu_wf_shade_opaque, numPaths, 1, 1, matF32, lightF32, globalsF32, envF32, pathF32, pathI32, hitF32, shadowF32, hitShF32, hasShI, numPaths, gpuSc.lightCount, sampleIdx, seedI32)
         /std/gpu/dispatch(/gpu_wf_shadow_trace, numPaths, 1, 1, nodeF32, nodeI32, bvhIndexI32, instF32, instI32, triF32, triI32, matF32, matI32, pathF32, shadowF32, bvhStackIdx, bvhStackT, numPaths, gpuSc.tlasNodeCount, gpuSc.matCount)

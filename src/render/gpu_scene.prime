@@ -54,14 +54,13 @@ GpuScene() {
   [public bool] hasEnvMap{false}
   [public i32] envWidth{0}
   [public i32] envHeight{0}
-  // Optional compiled SSA shader graph tape, atlas & per-material table (stride 4).
+  // Optional compiled SSA shader graph tape & per-material table (stride 4).
   [public bool] hasAnyShader{false}
   [public i32] shaderTexCount{0}
   [public vector<i32>] shaderOpsI32{vector<i32>()}
   [public vector<f32>] shaderConstsF32{vector<f32>()}
-  [public vector<f32>] shaderTexF32{vector<f32>()}
-  [public vector<i32>] shaderTexMetaI32{vector<i32>()}
   [public vector<i32>] shaderMatI32{vector<i32>()}
+  // Canonical unified GPU texture atlas (shared by PBR maps and shader VM).
   [public vector<f32>] texF32{vector<f32>()}
   [public vector<i32>] texMetaI32{vector<i32>()}
   [public i32] texCount{0}
@@ -322,14 +321,12 @@ upload_gpu_scene([RenderScene] sc) {
     g.shaderMatI32.push(meta.shaderConstOffset)
   }
 
-  // 4b. Pack shader graph bytecode tape & texture atlas.
+  // 4b. Pack shader graph bytecode tape & canonical unified texture atlas.
   for([i32 mut] i{0}; i < sc.shaderOpsI32.count(); ++i) { g.shaderOpsI32.push(sc.shaderOpsI32[i]) }
   for([i32 mut] i{0}; i < sc.shaderConstsF32.count(); ++i) { g.shaderConstsF32.push(sc.shaderConstsF32[i]) }
-  for([i32 mut] i{0}; i < sc.shaderTexF32.count(); ++i) { g.shaderTexF32.push(sc.shaderTexF32[i]) }
-  for([i32 mut] i{0}; i < sc.shaderTexMetaI32.count(); ++i) { g.shaderTexMetaI32.push(sc.shaderTexMetaI32[i]) }
-  g.shaderTexCount = sc.shaderTexMetaI32.count() / 4
   build_gpu_texture_atlas(sc.textures, g.texF32, g.texMetaI32)
   g.texCount = sc.textures.count()
+  g.shaderTexCount = g.texCount
 
   // 5. Area Lights.
   [i32] lightCount{sc.lights.count()}
@@ -411,8 +408,7 @@ upload_gpu_scene([RenderScene] sc) {
   gpu_pad_f32(g.matF32); gpu_pad_i32(g.matI32)
   gpu_pad_f32(g.lightF32); gpu_pad_i32(g.lightI32)
   gpu_pad_f32(g.globalsF32)
-  gpu_pad_i32(g.shaderOpsI32); gpu_pad_f32(g.shaderConstsF32)
-  gpu_pad_f32(g.shaderTexF32); gpu_pad_i32(g.shaderTexMetaI32); gpu_pad_i32(g.shaderMatI32)
+  gpu_pad_i32(g.shaderOpsI32); gpu_pad_f32(g.shaderConstsF32); gpu_pad_i32(g.shaderMatI32)
   if(g.hwTriVertsF32.count() == 0) {
     for([i32 mut] pz{0}; pz < 9; ++pz) { g.hwTriVertsF32.push(0.0) }
   }

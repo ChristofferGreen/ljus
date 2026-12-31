@@ -5,6 +5,7 @@ import /std/math/*
 import /std/text/*
 import /std/text/view/*
 import<"../io/exr.prime">
+import<"../io/png_decode.prime">
 
 [public struct]
 Texture2D() {
@@ -90,6 +91,18 @@ texture2d_from_exr_image([ExrImage] img, [String] name) {
     tex.rgbaF32.push(a)
   }
   return(tex)
+}
+
+[public return<Texture2D> effects(heap_alloc)]
+texture2d_from_png_bytes([vector<u8>] pngBytes, [bool] isSrgb, [String] name) {
+  [PngDecodeResult] dec{decode_png_rgba8(pngBytes)}
+  if(!dec.ok) {
+    [Texture2D mut] empty{Texture2D{}}
+    empty.isSrgb = isSrgb
+    empty.name = tex_copy_str(name)
+    return(empty)
+  }
+  return(texture2d_from_rgba8(dec.rgba8, dec.width, dec.height, isSrgb, name))
 }
 
 // Crisp 4-quadrant colored UV calibration grid (warm amber, teal, cobalt, crimson tiles

@@ -268,9 +268,9 @@ sh_sample_tex_ch(
     if(ch == 3) { return(1.0f32) }
     return(0.0f32)
   }
-  [i32] w{texMetaI32[mb]}
-  [i32] h{texMetaI32[mb + 1]}
-  [i32] pOff{texMetaI32[mb + 2]}
+  [i32] pOff{texMetaI32[mb]}
+  [i32] w{texMetaI32[mb + 1]}
+  [i32] h{texMetaI32[mb + 2]}
   if(w <= 0 || h <= 0 || pOff + w * h * 4 > texF32.count()) {
     if(ch == 3) { return(1.0f32) }
     return(0.0f32)
