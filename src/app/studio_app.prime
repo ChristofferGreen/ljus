@@ -13,6 +13,7 @@ import<"../io/scene_helpers.prime">
 import<"../render/bvh_cwbvh.prime">
 import<"../render/gpu_env_dof.prime">
 import<"../render/integrator_wavefront.prime">
+import<"../render/nishita_sky.prime">
 import<"../render/postfx.prime">
 import<"../render/region_state.prime">
 import<"../render/showcases.prime">
@@ -227,6 +228,17 @@ LjusApp() {
     this.statusMsg = msg
   }
 
+  [private mut effects(heap_alloc)]
+  updateNishitaSky() {
+    this.scene.sky.enabled = true
+    this.scene.envMap = bake_nishita_sky_env_map(this.scene.sky, 256, 128)
+    this.scene.hasSky = false
+    scene_prepare_env(this.scene)
+    this.sceneEpoch = this.sceneEpoch + 1
+    ljus_render_reset(this.renderCtrl, this.renderBuf)
+    this.statusMsg = stringFrom("Updated Nishita Sky & Sun")
+  }
+
   [public mut effects(heap_alloc, ffi)]
   syncPreviewMeshes() {
     if(!this.previewDirty || !this.vp.isValid()) { return() }
@@ -358,6 +370,9 @@ LjusApp() {
     if(act == StudioAction.presetCornellBox) { this.loadPreset("cornell-box"); return() }
     if(act == StudioAction.presetIridescentSilk) { this.loadPreset("iridescent-silk"); return() }
     if(act == StudioAction.presetAnamorphicStudio) { this.loadPreset("anamorphic-studio"); return() }
+    if(act == StudioAction.presetJadeVolumetric) { this.loadPreset("jade-volumetric"); return() }
+    if(act == StudioAction.presetCausticGlass) { this.loadPreset("caustic-glass"); return() }
+    if(act == StudioAction.presetGoldenHour) { this.loadPreset("golden-hour"); return() }
 
     // Camera & Optics
     if(act == StudioAction.camFovDec) { this.scene.camera.fovYDeg = /std/math/max(14.0f32, this.scene.camera.fovYDeg - 4.0f32); ljus_render_reset(this.renderCtrl, this.renderBuf); return() }
@@ -374,10 +389,11 @@ LjusApp() {
     if(act == StudioAction.anamorphic1x) { this.scene.camera.anamorphicRatio = 1.0f32; ljus_render_reset(this.renderCtrl, this.renderBuf); return() }
     if(act == StudioAction.anamorphic2x) { this.scene.camera.anamorphicRatio = 2.0f32; ljus_render_reset(this.renderCtrl, this.renderBuf); return() }
     if(act == StudioAction.toggleStudioHdri) {
-      if(this.scene.envMap.enabled) {
+      if(this.scene.envMap.enabled && !this.scene.sky.enabled) {
         this.scene.envMap.enabled = false
         this.scene.hasSky = true
       } else {
+        this.scene.sky.enabled = false
         this.scene.envMap = make_studio_hdri_probe(128, 64, 1.0f32)
         this.scene.hasSky = false
       }
@@ -386,6 +402,39 @@ LjusApp() {
       ljus_render_reset(this.renderCtrl, this.renderBuf)
       return()
     }
+    if(act == StudioAction.toggleNishitaSky) {
+      if(this.scene.sky.enabled) {
+        this.scene.sky.enabled = false
+        this.scene.envMap.enabled = false
+        this.scene.hasSky = true
+        scene_prepare_env(this.scene)
+        this.sceneEpoch = this.sceneEpoch + 1
+        ljus_render_reset(this.renderCtrl, this.renderBuf)
+        this.statusMsg = stringFrom("Nishita Sky disabled")
+      } else {
+        this.updateNishitaSky()
+        this.statusMsg = stringFrom("Nishita Sky & Sun enabled")
+      }
+      return()
+    }
+    if(act == StudioAction.skyElevDec) { this.scene.sky.sunElevationDeg = /std/math/max(1.0f32, this.scene.sky.sunElevationDeg - 5.0f32); this.updateNishitaSky(); return() }
+    if(act == StudioAction.skyElevInc) { this.scene.sky.sunElevationDeg = /std/math/min(85.0f32, this.scene.sky.sunElevationDeg + 5.0f32); this.updateNishitaSky(); return() }
+    if(act == StudioAction.skyAzimDec) {
+      [f32 mut] az{this.scene.sky.sunAzimuthDeg - 15.0f32}
+      if(az < 0.0f32) { az = az + 360.0f32 }
+      this.scene.sky.sunAzimuthDeg = az
+      this.updateNishitaSky(); return()
+    }
+    if(act == StudioAction.skyAzimInc) {
+      [f32 mut] az{this.scene.sky.sunAzimuthDeg + 15.0f32}
+      if(az >= 360.0f32) { az = az - 360.0f32 }
+      this.scene.sky.sunAzimuthDeg = az
+      this.updateNishitaSky(); return()
+    }
+    if(act == StudioAction.skyTurbDec) { this.scene.sky.turbidity = /std/math/max(1.2f32, this.scene.sky.turbidity - 0.4f32); this.updateNishitaSky(); return() }
+    if(act == StudioAction.skyTurbInc) { this.scene.sky.turbidity = /std/math/min(8.0f32, this.scene.sky.turbidity + 0.4f32); this.updateNishitaSky(); return() }
+    if(act == StudioAction.skyIntDec) { this.scene.sky.intensity = /std/math/max(0.1f32, this.scene.sky.intensity - 0.2f32); this.updateNishitaSky(); return() }
+    if(act == StudioAction.skyIntInc) { this.scene.sky.intensity = /std/math/min(4.0f32, this.scene.sky.intensity + 0.2f32); this.updateNishitaSky(); return() }
 
     // Quality & Integrator
     if(act == StudioAction.resFast) { this.prefs.resHd = false; ljus_render_reset(this.renderCtrl, this.renderBuf); return() }

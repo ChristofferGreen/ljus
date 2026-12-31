@@ -7,6 +7,10 @@ Pure-PrimeStruct spectral path tracer, physical optics renderer, standalone `lju
 | The Spectral Atelier | Newton SF11 Prism |
 | :---: | :---: |
 | ![The Spectral Atelier — diamond, gold & titanium tori, SF11 prism and collimated beam](docs/gallery/spectral_atelier.png) | ![Newton SF11 Prism — Sellmeier dispersion with collimated xenon slit beam](docs/gallery/newton_prism.png) |
+| **Jade Volumetric (Random-Walk SSS)** | **GPU Spectral Caustics** |
+| ![Jade Volumetric — random-walk subsurface scattering and heterogeneous volume](docs/gallery/jade_volumetric.png) | ![Caustic Glass — GPU spectral forward caustic projection](docs/gallery/caustic_glass.png) |
+| **Golden Hour (Nishita Physical Sky)** | **AgX + Bloom Atelier** |
+| ![Golden Hour — analytical Nishita sun and atmospheric sky](docs/gallery/golden_hour.png) | ![AgX + Bloom Atelier — filmic tone mapping and optical glare](docs/gallery/agx_bloom_atelier.png) |
 | **Hexagonal Bokeh + Studio HDRI** | **Ljus.app Studio UI** |
 | ![Bokeh + Studio HDRI — 6-blade hexagonal thin-lens depth of field](docs/gallery/bokeh_hdri.png) | ![Ljus.app — interactive macOS Studio with progressive GPU raytraced viewport](docs/gallery/ljus_studio_ui.png) |
 
@@ -15,8 +19,11 @@ Pure-PrimeStruct spectral path tracer, physical optics renderer, standalone `lju
 - **100% Pure PrimeStruct** — zero app-owned C++ or Objective-C++ code. Every shader, compute kernel, BVH builder, denoiser, tonemapper, file encoder, and AppKit/Metal studio widget is written in PrimeStruct.
 - **Hero-Wavelength Spectral Transport** — 4-lane spectral path tracing (`src/render/spectrum.prime`, `integrator_wavefront.prime`) with Jakob–Hanika RGB-to-spectrum upsampling, Sellmeier dispersion (`BK7`, `SF11`, `Fused Silica`, `Diamond`, `Water`, `Crown`, `Flint`), CIE D65 illuminant, and linear ACEScg accumulation.
 - **Metal 3.0 Wavefront + M3 Hardware-RT Pipeline** — flattened SOA `GpuScene` packing 8-wide CWBVH TLAS/BLAS, OpenPBR layered materials, `AreaLight` quads, and HDRI equirectangular probes (`gpu_scene.prime`, `gpu_wavefront.prime`, `gpu_hwrt.prime`, `gpu_hwrt_megakernel.prime`).
-- **Forward Caustics & Volumetric Beams** — bidirectional Sellmeier collimated-beam and glass-targeted `AreaLight` caustic photon tracing (`gpu_caustics.prime`, `prism_caustics.prime`) with surface-aware B3-spline / À-Trous smoothing.
-- **Adaptive G-MoN + Variance-Gated À-Trous Denoising & AgX Tonemapping** — GPU-resident firefly suppression, joint-bilateral normal/depth/albedo denoising (`gpu_denoiser.prime`), and AgX / ACES 2.0 GPU tonemapping (`gpu_tonemap.prime`).
+- **GPU Spectral Caustics & Volumetric Beams** — bidirectional Sellmeier collimated-beam and glass-targeted `AreaLight` caustic photon tracing (`gpu_caustics.prime`, `prism_caustics.prime`) with surface-aware B3-spline / À-Trous smoothing.
+- **Nishita Physical Sun & Sky + `.exr` HDRI** — analytical Rayleigh/Mie/Chappuis-ozone atmospheric model (`nishita_sky.prime`) with physically-sized solar disc and equirectangular `.exr` HDRI importance sampling (`gpu_env_dof.prime`).
+- **Random-Walk SSS & Heterogeneous Volumes** — dipole/random-walk subsurface scattering and spatially varying volume rendering for translucent jade, wax, and participating media (`jade-volumetric`).
+- **Post-FX: AgX / ACES 2.0 / PBR Neutral + Glare/Bloom** — live re-resolve post-processing stack (`postfx.prime`, `gpu_tonemap.prime`) with adaptive G-MoN + variance-gated À-Trous denoising (`gpu_denoiser.prime`), white balance, exposure EV, and bloom/glare without resetting SPP accumulation.
+- **Interactive Look-Dev Studio (`Ljus.app`)** — progressive GPU spectral viewport, 10 built-in presets, live Nishita Sky & Sun controls, click-to-pick OpenPBR material inspector, AOV channel switcher, live `.ljus` file-watch sync, and XSI-style Render Region.
 - **Physical Camera & Studio Optics** — polygonal iris bokeh (`Circle`, `6-Hex`, `8-Oct`), `2x` anamorphic oval bokeh, thin-lens depth of field, and `.exr` HDRI probes (`gpu_env_dof.prime`).
 - **Open Formats** — lossless `.ljus` v1 JSON scene format (`src/io/ljus_scene.prime`), Wavefront `.obj` loader (`src/io/obj_tri.prime`), OpenEXR read/write (`src/io/exr.prime`), and pure-PrimeStruct 24-bit RGB PNG encoder (`src/io/png_encode.prime`).
 
@@ -31,6 +38,9 @@ Pure-PrimeStruct spectral path tracer, physical optics renderer, standalone `lju
 | `cornell-box` | **Spectral Cornell Box** — classic GI reference scene |
 | `iridescent-silk` | **Iridescent Silk** — thin-film spectral interference shell |
 | `anamorphic-studio` | **Anamorphic Studio** — `2x` oval bokeh neon studio |
+| `jade-volumetric` | **Jade Volumetric** — random-walk subsurface scattering & heterogeneous volume |
+| `caustic-glass` | **Caustic Glass** — GPU spectral caustics through dispersive glass |
+| `golden-hour` | **Golden Hour Sky** — analytical Nishita physical sun & atmospheric sky |
 
 ## Quick Start
 

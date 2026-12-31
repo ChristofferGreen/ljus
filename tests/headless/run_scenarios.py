@@ -84,13 +84,15 @@ def scenario_boot_and_controls():
         snap.mkdir()
         data.mkdir()
         # 10 = modeShaded, 11 = modeRaytraced, 12 = toggleRegion, 16 = stepRender,
-        # 21 = presetNewtonPrism, 33 = exposureInc, 39 = bladesHex, 42 = anamorphic2x
+        # 21 = presetNewtonPrism, 29 = presetGoldenHour, 33 = exposureInc,
+        # 39 = bladesHex, 42 = anamorphic2x, 46 = skyElevInc
         run_script(
             snap,
             data,
             "command:10;snap:shaded;"
             "command:11;command:16;snap:raytraced;"
             "command:21;command:33;command:39;command:42;command:16;snap:newton_optics;"
+            "command:29;command:46;command:16;snap:golden_hour;"
             "command:10;command:12;command:16;snap:region",
         )
         assert_labels(
@@ -100,7 +102,11 @@ def scenario_boot_and_controls():
                 "Spectral Atelier",
                 "AOV CHANNEL",
                 "STUDIO PRESETS",
-                "OPTICAL CAMERA & BOKEH",
+                "Jade Volumetric",
+                "Caustic Glass",
+                "Golden Hour",
+                "OPTICAL CAMERA & SKY",
+                "Nishita Sky: OFF",
                 "INTEGRATOR & QUALITY",
                 "SCENE TELEMETRY",
                 "Live Sync: ON",
@@ -110,6 +116,11 @@ def scenario_boot_and_controls():
         assert_embedded_viewport_png(snap / "shaded.svg")
         assert_embedded_viewport_png(snap / "raytraced.svg")
         assert_labels(snap / "newton_optics.svg", ["Newton SF11 Prism", "0.25"])
+        assert_labels(
+            snap / "golden_hour.svg",
+            ["Golden Hour Sky", "Nishita Sky: ON", "Elev", "Azim", "Turb", "Int"],
+        )
+        assert_embedded_viewport_png(snap / "golden_hour.svg")
         assert_labels(snap / "region.svg", ["Region ·"])
 
 

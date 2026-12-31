@@ -124,6 +124,13 @@ ljus_render_fingerprint(
   h = ljr_mix(h, prefs.maxBounces)
   h = ljr_mix(h, if(prefs.caustics) { 1 } else { 0 })
   h = ljr_mix(h, if(sc.envMap.enabled) { 1 } else { 0 })
+  h = ljr_mix(h, if(sc.sky.enabled) { 1 } else { 0 })
+  if(sc.sky.enabled) {
+    h = ljr_mix_f(h, sc.sky.sunElevationDeg)
+    h = ljr_mix_f(h, sc.sky.sunAzimuthDeg)
+    h = ljr_mix_f(h, sc.sky.turbidity)
+    h = ljr_mix_f(h, sc.sky.intensity)
+  }
   if(!fullMode) {
     h = ljr_mix_f(h, reg.u0)
     h = ljr_mix_f(h, reg.v0)

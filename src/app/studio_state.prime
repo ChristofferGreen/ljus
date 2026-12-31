@@ -38,6 +38,9 @@ StudioAction() {
   presetCornellBox,
   presetIridescentSilk,
   presetAnamorphicStudio,
+  presetJadeVolumetric,
+  presetCausticGlass,
+  presetGoldenHour,
 
   camFovDec,
   camFovInc,
@@ -53,6 +56,15 @@ StudioAction() {
   anamorphic1x,
   anamorphic2x,
   toggleStudioHdri,
+  toggleNishitaSky,
+  skyElevDec,
+  skyElevInc,
+  skyAzimDec,
+  skyAzimInc,
+  skyTurbDec,
+  skyTurbInc,
+  skyIntDec,
+  skyIntInc,
 
   resFast,
   resHd,
@@ -140,6 +152,9 @@ studio_action_code([StudioAction] a) {
   if(a == StudioAction.presetCornellBox) { return(24) }
   if(a == StudioAction.presetIridescentSilk) { return(25) }
   if(a == StudioAction.presetAnamorphicStudio) { return(26) }
+  if(a == StudioAction.presetJadeVolumetric) { return(27) }
+  if(a == StudioAction.presetCausticGlass) { return(28) }
+  if(a == StudioAction.presetGoldenHour) { return(29) }
   if(a == StudioAction.camFovDec) { return(30) }
   if(a == StudioAction.camFovInc) { return(31) }
   if(a == StudioAction.exposureDec) { return(32) }
@@ -154,6 +169,15 @@ studio_action_code([StudioAction] a) {
   if(a == StudioAction.anamorphic1x) { return(41) }
   if(a == StudioAction.anamorphic2x) { return(42) }
   if(a == StudioAction.toggleStudioHdri) { return(43) }
+  if(a == StudioAction.toggleNishitaSky) { return(44) }
+  if(a == StudioAction.skyElevDec) { return(45) }
+  if(a == StudioAction.skyElevInc) { return(46) }
+  if(a == StudioAction.skyAzimDec) { return(47) }
+  if(a == StudioAction.skyAzimInc) { return(48) }
+  if(a == StudioAction.skyTurbDec) { return(49) }
+  if(a == StudioAction.skyTurbInc) { return(126) }
+  if(a == StudioAction.skyIntDec) { return(127) }
+  if(a == StudioAction.skyIntInc) { return(128) }
   if(a == StudioAction.resFast) { return(50) }
   if(a == StudioAction.resHd) { return(51) }
   if(a == StudioAction.spp16) { return(52) }
@@ -237,6 +261,9 @@ studio_action_from_code([i32] code) {
   if(code == 24) { return(StudioAction.presetCornellBox) }
   if(code == 25) { return(StudioAction.presetIridescentSilk) }
   if(code == 26) { return(StudioAction.presetAnamorphicStudio) }
+  if(code == 27) { return(StudioAction.presetJadeVolumetric) }
+  if(code == 28) { return(StudioAction.presetCausticGlass) }
+  if(code == 29) { return(StudioAction.presetGoldenHour) }
   if(code == 30) { return(StudioAction.camFovDec) }
   if(code == 31) { return(StudioAction.camFovInc) }
   if(code == 32) { return(StudioAction.exposureDec) }
@@ -251,6 +278,15 @@ studio_action_from_code([i32] code) {
   if(code == 41) { return(StudioAction.anamorphic1x) }
   if(code == 42) { return(StudioAction.anamorphic2x) }
   if(code == 43) { return(StudioAction.toggleStudioHdri) }
+  if(code == 44) { return(StudioAction.toggleNishitaSky) }
+  if(code == 45) { return(StudioAction.skyElevDec) }
+  if(code == 46) { return(StudioAction.skyElevInc) }
+  if(code == 47) { return(StudioAction.skyAzimDec) }
+  if(code == 48) { return(StudioAction.skyAzimInc) }
+  if(code == 49) { return(StudioAction.skyTurbDec) }
+  if(code == 126) { return(StudioAction.skyTurbInc) }
+  if(code == 127) { return(StudioAction.skyIntDec) }
+  if(code == 128) { return(StudioAction.skyIntInc) }
   if(code == 50) { return(StudioAction.resFast) }
   if(code == 51) { return(StudioAction.resHd) }
   if(code == 52) { return(StudioAction.spp16) }
@@ -469,6 +505,8 @@ studio_preset_label([StringView] key) {
   if(ljus_str_eq(key, "cornell-box")) { return(stringFrom("Cornell Box")) }
   if(ljus_str_eq(key, "iridescent-silk")) { return(stringFrom("Iridescent Silk")) }
   if(ljus_str_eq(key, "anamorphic-studio")) { return(stringFrom("Anamorphic Studio")) }
+  if(ljus_str_eq(key, "jade-volumetric")) { return(stringFrom("Jade Volumetric")) }
+  if(ljus_str_eq(key, "caustic-glass")) { return(stringFrom("Caustic Glass")) }
   if(ljus_str_eq(key, "golden-hour")) { return(stringFrom("Golden Hour Sky")) }
   return(stringFrom("Custom Scene"))
 }
