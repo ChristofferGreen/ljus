@@ -300,6 +300,35 @@ ljus_serialize_scene([RenderScene] sc) {
   }
   w.endArray()
 
+  // Optional compiled SSA shader graphs (per-material table, bytecode ops, float constants)
+  [bool mut] hasAnyShader{sc.shaderOpsI32.count() > 0 || sc.shaderConstsF32.count() > 0}
+  for([i32 mut] mi{0}; mi < sc.matMeta.count(); ++mi) {
+    if(sc.matMeta[mi].hasShader && sc.matMeta[mi].shaderOpCount > 0) { hasAnyShader = true }
+  }
+  if(hasAnyShader) {
+    w.key("shaders"); w.beginObject()
+    w.key("matTable"); w.beginArray()
+    for([i32 mut] mi{0}; mi < sc.materials.count(); ++mi) {
+      [RenderMaterialMeta] meta{if(mi < sc.matMeta.count()) { sc.matMeta[mi] } else { RenderMaterialMeta{} }}
+      w.intValue(convert<i64>(if(meta.hasShader && meta.shaderOpCount > 0) { 1 } else { 0 }))
+      w.intValue(convert<i64>(meta.shaderOpOffset))
+      w.intValue(convert<i64>(meta.shaderOpCount))
+      w.intValue(convert<i64>(meta.shaderConstOffset))
+    }
+    w.endArray()
+    w.key("ops"); w.beginArray()
+    for([i32 mut] oi{0}; oi < sc.shaderOpsI32.count(); ++oi) {
+      w.intValue(convert<i64>(sc.shaderOpsI32[oi]))
+    }
+    w.endArray()
+    w.key("consts"); w.beginArray()
+    for([i32 mut] ci{0}; ci < sc.shaderConstsF32.count(); ++ci) {
+      w.f64Value(convert<f64>(sc.shaderConstsF32[ci]))
+    }
+    w.endArray()
+    w.endObject()
+  }
+
   // Area lights
   w.key("lights"); w.beginArray()
   for([i32 mut] li{0}; li < sc.lights.count(); ++li) {
@@ -496,6 +525,41 @@ ljus_deserialize_scene([StringView] jsonText) {
   }
   if(sc.materials.count() == 0) {
     scene_add_material(sc, openpbr_default(), RenderMaterialMeta{})
+  }
+
+  // Optional compiled SSA shader graphs (backward compatible when omitted)
+  [i32] shNode{doc.get(root, "shaders")}
+  if(doc.isObject(shNode)) {
+    [i32] shOpsNode{doc.get(shNode, "ops")}
+    if(doc.isArray(shOpsNode)) {
+      for([i32 mut] oi{0}; oi < doc.count(shOpsNode); ++oi) {
+        sc.shaderOpsI32.push(doc.asI32Or(doc.at(shOpsNode, oi), 0))
+      }
+    }
+    [i32] shConstsNode{doc.get(shNode, "consts")}
+    if(doc.isArray(shConstsNode)) {
+      for([i32 mut] ci{0}; ci < doc.count(shConstsNode); ++ci) {
+        sc.shaderConstsF32.push(convert<f32>(doc.asF64Or(doc.at(shConstsNode, ci), 0.0)))
+      }
+    }
+    [i32] shMatNode{doc.get(shNode, "matTable")}
+    if(doc.isArray(shMatNode)) {
+      [i32] tableEntries{doc.count(shMatNode) / 4}
+      [i32] lim{/std/math/min(sc.matMeta.count(), tableEntries)}
+      for([i32 mut] mi{0}; mi < lim; ++mi) {
+        [i32] base{mi * 4}
+        [i32] flag{doc.asI32Or(doc.at(shMatNode, base), 0)}
+        [i32] opOff{doc.asI32Or(doc.at(shMatNode, base + 1), 0)}
+        [i32] opCnt{doc.asI32Or(doc.at(shMatNode, base + 2), 0)}
+        [i32] cOff{doc.asI32Or(doc.at(shMatNode, base + 3), 0)}
+        [RenderMaterialMeta mut] meta{sc.matMeta[mi]}
+        meta.hasShader = flag != 0 && opCnt > 0
+        meta.shaderOpOffset = opOff
+        meta.shaderOpCount = opCnt
+        meta.shaderConstOffset = cOff
+        sc.matMeta[mi] = meta
+      }
+    }
   }
 
   // Lights
