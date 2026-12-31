@@ -1,0 +1,43 @@
+name: Ljus CI (macOS Apple Silicon)
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+jobs:
+  verify:
+    runs-on: macos-14
+    timeout-minutes: 45
+    steps:
+      - name: Checkout Ljus with PrimeStruct submodule
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Ninja
+        run: brew install ninja
+
+      - name: Cache PrimeStruct release build
+        uses: actions/cache@v4
+        with:
+          path: external/PrimeStruct/build-release
+          key: primestruct-${{ runner.os }}-${{ hashFiles('external/PrimeStruct/.git', '.gitmodules') }}
+
+      - name: Build PrimeStruct toolchain targets
+        run: |
+          if [ ! -x external/PrimeStruct/build-release/primec ]; then
+            cmake -S external/PrimeStruct -B external/PrimeStruct/build-release -G Ninja -DCMAKE_BUILD_TYPE=Release
+            cmake --build external/PrimeStruct/build-release --target \
+              primec \
+              primec_gfx_metal_lib \
+              primec_ui_appkit_lib \
+              primec_gfx_headless_lib \
+              primec_ui_headless_lib \
+              primec_ui_highlight_lib
+          fi
+
+      - name: Run Ljus VM unit tests, CLI & headless UI scenarios, and AppKit build
+        run: |
+          PRIMESTRUCT="$PWD/external/PrimeStruct" ./tools/check.sh
