@@ -15,6 +15,7 @@ import<"nishita_sky.prime">
 import<"gpu_textures.prime">
 import<"shader_eval.prime">
 import<"gpu_volumes.prime">
+import<"motion_blur.prime">
 
 // Procedural texture tags for RenderMaterialMeta.
 [public return<i32> effects(none)] TEX_NONE() { return(0) }
@@ -187,6 +188,7 @@ RenderCamera() {
   [public f32] fovYDeg{45.0}; [public f32] aspect{1.0}
   [public f32] apertureRadius{0.0}; [public f32] focusDistance{3.5}; [public i32] apertureBlades{6}
   [public f32] apertureRotation{0.0}; [public f32] anamorphicRatio{1.0}
+  [public CameraMotion] motion{CameraMotion{}}
 }
 
 [public return<Ray> effects(none)]

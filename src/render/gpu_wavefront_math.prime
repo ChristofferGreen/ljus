@@ -121,7 +121,10 @@ import /std/math/*
               else {
                 if(dim == 8) { slope = 0.8191725134f32 }
                 else {
-                  if(dim >= 9) { slope = 0.6710436067f32 }
+                  if(dim == 9) { slope = 0.6710436067f32 }
+                  else {
+                    if(dim >= 10) { slope = 0.4655712319f32 }
+                  }
                 }
               }
             }

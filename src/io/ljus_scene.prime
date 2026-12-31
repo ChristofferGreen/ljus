@@ -221,6 +221,15 @@ ljus_serialize_scene([RenderScene] sc) {
   w.key("apertureBlades"); w.intValue(convert<i64>(sc.camera.apertureBlades))
   w.key("apertureRotation"); w.f64Value(convert<f64>(sc.camera.apertureRotation))
   w.key("anamorphicRatio"); w.f64Value(convert<f64>(sc.camera.anamorphicRatio))
+  w.key("motion"); w.beginObject()
+  w.key("enabled"); w.boolValue(sc.camera.motion.enabled)
+  w.key("shutterOpen"); w.f64Value(convert<f64>(sc.camera.motion.shutterOpen))
+  w.key("shutterClose"); w.f64Value(convert<f64>(sc.camera.motion.shutterClose))
+  w.key("endEye"); lj_w_vec3(w, sc.camera.motion.endEye)
+  w.key("endTarget"); lj_w_vec3(w, sc.camera.motion.endTarget)
+  w.key("endUp"); lj_w_vec3(w, sc.camera.motion.endUp)
+  w.key("endFovYDeg"); w.f64Value(convert<f64>(sc.camera.motion.endFovYDeg))
+  w.endObject()
   w.endObject()
 
   // Environment
@@ -461,6 +470,16 @@ ljus_deserialize_scene([StringView] jsonText) {
     sc.camera.apertureBlades = doc.asI32Or(doc.get(cNode, "apertureBlades"), sc.camera.apertureBlades)
     sc.camera.apertureRotation = lj_r_f32(doc, doc.get(cNode, "apertureRotation"), sc.camera.apertureRotation)
     sc.camera.anamorphicRatio = lj_r_f32(doc, doc.get(cNode, "anamorphicRatio"), sc.camera.anamorphicRatio)
+    [i32] motNode{doc.get(cNode, "motion")}
+    if(doc.isObject(motNode)) {
+      sc.camera.motion.enabled = lj_r_bool(doc, doc.get(motNode, "enabled"), false)
+      sc.camera.motion.shutterOpen = lj_r_f32(doc, doc.get(motNode, "shutterOpen"), sc.camera.motion.shutterOpen)
+      sc.camera.motion.shutterClose = lj_r_f32(doc, doc.get(motNode, "shutterClose"), sc.camera.motion.shutterClose)
+      sc.camera.motion.endEye = lj_r_vec3(doc, doc.get(motNode, "endEye"), sc.camera.motion.endEye)
+      sc.camera.motion.endTarget = lj_r_vec3(doc, doc.get(motNode, "endTarget"), sc.camera.motion.endTarget)
+      sc.camera.motion.endUp = lj_r_vec3(doc, doc.get(motNode, "endUp"), sc.camera.motion.endUp)
+      sc.camera.motion.endFovYDeg = lj_r_f32(doc, doc.get(motNode, "endFovYDeg"), sc.camera.motion.endFovYDeg)
+    }
   }
 
   // Environment

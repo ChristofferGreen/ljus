@@ -56,42 +56,39 @@ import<"gpu_sms.prime">
 
   [f32] sx{2.0 * (convert<f32>(px) + jx) / convert<f32>(/std/math/max(1, fullW)) - 1.0}
   [f32] sy{1.0 - 2.0 * (convert<f32>(py) + jy) / convert<f32>(/std/math/max(1, fullH))}
-  [f32] hw{/std/gpu/buffer_load(globalsF32, 12)}; [f32] hh{/std/gpu/buffer_load(globalsF32, 13)}
-  [f32] dxR{/std/gpu/buffer_load(globalsF32, 3) + /std/gpu/buffer_load(globalsF32, 6) * (sx * hw) + /std/gpu/buffer_load(globalsF32, 9) * (sy * hh)}
-  [f32] dyR{/std/gpu/buffer_load(globalsF32, 4) + /std/gpu/buffer_load(globalsF32, 7) * (sx * hw) + /std/gpu/buffer_load(globalsF32, 10) * (sy * hh)}
-  [f32] dzR{/std/gpu/buffer_load(globalsF32, 5) + /std/gpu/buffer_load(globalsF32, 8) * (sx * hw) + /std/gpu/buffer_load(globalsF32, 11) * (sy * hh)}
+  [f32 mut] oX{/std/gpu/buffer_load(globalsF32, 0)}; [f32 mut] oY{/std/gpu/buffer_load(globalsF32, 1)}; [f32 mut] oZ{/std/gpu/buffer_load(globalsF32, 2)}
+  [f32 mut] fx{/std/gpu/buffer_load(globalsF32, 3)}; [f32 mut] fy{/std/gpu/buffer_load(globalsF32, 4)}; [f32 mut] fz{/std/gpu/buffer_load(globalsF32, 5)}
+  [f32 mut] rxB{/std/gpu/buffer_load(globalsF32, 6)}; [f32 mut] ryB{/std/gpu/buffer_load(globalsF32, 7)}; [f32 mut] rzB{/std/gpu/buffer_load(globalsF32, 8)}
+  [f32 mut] uxB{/std/gpu/buffer_load(globalsF32, 9)}; [f32 mut] uyB{/std/gpu/buffer_load(globalsF32, 10)}; [f32 mut] uzB{/std/gpu/buffer_load(globalsF32, 11)}
+  [f32 mut] hw{/std/gpu/buffer_load(globalsF32, 12)}; [f32 mut] hh{/std/gpu/buffer_load(globalsF32, 13)}
+  if(/std/gpu/buffer_load(globalsF32, 518) > 0.5f32) {
+    [f32] uT{gwf_blue_qmc(px, py, sampleIdx, 10, baseSeed)}; [f32] tSh{gwf_clamp(/std/gpu/buffer_load(globalsF32, 519) + uT * (/std/gpu/buffer_load(globalsF32, 520) - /std/gpu/buffer_load(globalsF32, 519)), 0.0f32, 1.0f32)}; [f32] iT{1.0f32 - tSh}
+    oX = oX * iT + /std/gpu/buffer_load(globalsF32, 521) * tSh; oY = oY * iT + /std/gpu/buffer_load(globalsF32, 522) * tSh; oZ = oZ * iT + /std/gpu/buffer_load(globalsF32, 523) * tSh
+    [f32] tgX{/std/gpu/buffer_load(globalsF32, 532) * iT + /std/gpu/buffer_load(globalsF32, 524) * tSh}; [f32] tgY{/std/gpu/buffer_load(globalsF32, 533) * iT + /std/gpu/buffer_load(globalsF32, 525) * tSh}; [f32] tgZ{/std/gpu/buffer_load(globalsF32, 534) * iT + /std/gpu/buffer_load(globalsF32, 526) * tSh}
+    [f32] upX{/std/gpu/buffer_load(globalsF32, 535) * iT + /std/gpu/buffer_load(globalsF32, 527) * tSh}; [f32] upY{/std/gpu/buffer_load(globalsF32, 536) * iT + /std/gpu/buffer_load(globalsF32, 528) * tSh}; [f32] upZ{/std/gpu/buffer_load(globalsF32, 537) * iT + /std/gpu/buffer_load(globalsF32, 529) * tSh}
+    [f32] fX0{tgX - oX}; [f32] fY0{tgY - oY}; [f32] fZ0{tgZ - oZ}; [f32] fiL{1.0f32 / /std/gpu/max(1.0e-12f32, gwf_sqrt(fX0 * fX0 + fY0 * fY0 + fZ0 * fZ0))}; fx = fX0 * fiL; fy = fY0 * fiL; fz = fZ0 * fiL
+    [f32] rX0{fy * upZ - fz * upY}; [f32] rY0{fz * upX - fx * upZ}; [f32] rZ0{fx * upY - fy * upX}; [f32] riL{1.0f32 / /std/gpu/max(1.0e-12f32, gwf_sqrt(rX0 * rX0 + rY0 * rY0 + rZ0 * rZ0))}; rxB = rX0 * riL; ryB = rY0 * riL; rzB = rZ0 * riL
+    [f32] uX0{ryB * fz - rzB * fy}; [f32] uY0{rzB * fx - rxB * fz}; [f32] uZ0{rxB * fy - ryB * fx}; [f32] uiL{1.0f32 / /std/gpu/max(1.0e-12f32, gwf_sqrt(uX0 * uX0 + uY0 * uY0 + uZ0 * uZ0))}; uxB = uX0 * uiL; uyB = uY0 * uiL; uzB = uZ0 * uiL
+    [f32] halfRad{(/std/gpu/buffer_load(globalsF32, 538) * iT + /std/gpu/buffer_load(globalsF32, 530) * tSh) * 0.00872664626f32}; hh = /std/gpu/sin(halfRad) / /std/gpu/max(1.0e-6f32, /std/gpu/cos(halfRad)); hw = hh * /std/gpu/buffer_load(globalsF32, 531)
+  }
+  [f32] dxR{fx + rxB * (sx * hw) + uxB * (sy * hh)}; [f32] dyR{fy + ryB * (sx * hw) + uyB * (sy * hh)}; [f32] dzR{fz + rzB * (sx * hw) + uzB * (sy * hh)}
   [f32] invL{1.0 / /std/gpu/max(1.0e-12, gwf_sqrt(dxR * dxR + dyR * dyR + dzR * dzR))}
-  [f32 mut] oX{/std/gpu/buffer_load(globalsF32, 0)}
-  [f32 mut] oY{/std/gpu/buffer_load(globalsF32, 1)}
-  [f32 mut] oZ{/std/gpu/buffer_load(globalsF32, 2)}
   [f32 mut] dX{dxR * invL}; [f32 mut] dY{dyR * invL}; [f32 mut] dZ{dzR * invL}
   [f32] apR{/std/gpu/buffer_load(globalsF32, 491)}
   if(apR > 1.0e-6f32) {
-    [f32] uL0{gwf_blue_qmc(px, py, sampleIdx, 8, baseSeed)}
-    [f32] uL1{gwf_blue_qmc(px, py, sampleIdx, 9, baseSeed)}
-    [f32] focusDist{/std/gpu/buffer_load(globalsF32, 492)}
-    [i32] blades{convert<i32>(/std/gpu/buffer_load(globalsF32, 493))}
-    [f32] apRot{/std/gpu/buffer_load(globalsF32, 494)}
-    [f32] anaRatio{/std/gpu/buffer_load(globalsF32, 495)}
-    [f32] lx{gwf_aperture_x(uL0, uL1, blades, apRot, apR, anaRatio)}
-    [f32] ly{gwf_aperture_y(uL0, uL1, blades, apRot, apR)}
-    [f32] fx{/std/gpu/buffer_load(globalsF32, 3)}; [f32] fy{/std/gpu/buffer_load(globalsF32, 4)}; [f32] fz{/std/gpu/buffer_load(globalsF32, 5)}
+    [f32] uL0{gwf_blue_qmc(px, py, sampleIdx, 8, baseSeed)}; [f32] uL1{gwf_blue_qmc(px, py, sampleIdx, 9, baseSeed)}
+    [f32] focusDist{/std/gpu/buffer_load(globalsF32, 492)}; [i32] blades{convert<i32>(/std/gpu/buffer_load(globalsF32, 493))}
+    [f32] apRot{/std/gpu/buffer_load(globalsF32, 494)}; [f32] anaRatio{/std/gpu/buffer_load(globalsF32, 495)}
+    [f32] lx{gwf_aperture_x(uL0, uL1, blades, apRot, apR, anaRatio)}; [f32] ly{gwf_aperture_y(uL0, uL1, blades, apRot, apR)}
     [f32] tFocus{focusDist / /std/gpu/max(1.0e-4f32, dX * fx + dY * fy + dZ * fz)}
     [f32] pFx{oX + dX * tFocus}; [f32] pFy{oY + dY * tFocus}; [f32] pFz{oZ + dZ * tFocus}
-    oX = oX + /std/gpu/buffer_load(globalsF32, 6) * lx + /std/gpu/buffer_load(globalsF32, 9) * ly
-    oY = oY + /std/gpu/buffer_load(globalsF32, 7) * lx + /std/gpu/buffer_load(globalsF32, 10) * ly
-    oZ = oZ + /std/gpu/buffer_load(globalsF32, 8) * lx + /std/gpu/buffer_load(globalsF32, 11) * ly
+    oX = oX + rxB * lx + uxB * ly; oY = oY + ryB * lx + uyB * ly; oZ = oZ + rzB * lx + uzB * ly
     [f32] ndx{pFx - oX}; [f32] ndy{pFy - oY}; [f32] ndz{pFz - oZ}
     [f32] nInvL{1.0f32 / /std/gpu/max(1.0e-12f32, gwf_sqrt(ndx * ndx + ndy * ndy + ndz * ndz))}
     dX = ndx * nInvL; dY = ndy * nInvL; dZ = ndz * nInvL
   }
-
-  /std/gpu/buffer_store(pathF32, 0 * numPaths + gid, oX)
-  /std/gpu/buffer_store(pathF32, 1 * numPaths + gid, oY)
-  /std/gpu/buffer_store(pathF32, 2 * numPaths + gid, oZ)
-  /std/gpu/buffer_store(pathF32, 3 * numPaths + gid, dX)
-  /std/gpu/buffer_store(pathF32, 4 * numPaths + gid, dY)
-  /std/gpu/buffer_store(pathF32, 5 * numPaths + gid, dZ)
+  /std/gpu/buffer_store(pathF32, 0 * numPaths + gid, oX); /std/gpu/buffer_store(pathF32, 1 * numPaths + gid, oY); /std/gpu/buffer_store(pathF32, 2 * numPaths + gid, oZ)
+  /std/gpu/buffer_store(pathF32, 3 * numPaths + gid, dX); /std/gpu/buffer_store(pathF32, 4 * numPaths + gid, dY); /std/gpu/buffer_store(pathF32, 5 * numPaths + gid, dZ)
   for([i32 mut] k{6}; k < 10; ++k) { /std/gpu/buffer_store(pathF32, k * numPaths + gid, 1.0) }
   for([i32 mut] k{10}; k < 18; ++k) { /std/gpu/buffer_store(pathF32, k * numPaths + gid, 0.0) }
   [f32] u0{gwf_frac01(uWl)}

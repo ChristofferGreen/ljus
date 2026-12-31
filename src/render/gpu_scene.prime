@@ -31,12 +31,13 @@ import<"gpu_volumes.prime">
 [public return<i32> effects(none)] GPU_LIGHT_F32_STRIDE() { return(20) }
 [public return<i32> effects(none)] GPU_LIGHT_I32_STRIDE() { return(2) }
 
-// Fixed offsets inside globalsF32 (501 floats total).
+// Fixed offsets inside globalsF32 (539 floats total).
 [public return<i32> effects(none)] GPU_GLOB_D65_OFFSET() { return(30) }
 [public return<i32> effects(none)] GPU_GLOB_CIE_OFFSET() { return(125) }
 [public return<i32> effects(none)] GPU_GLOB_GGXE_OFFSET() { return(410) }
 [public return<i32> effects(none)] GPU_GLOB_SPEC_SAMPLES() { return(95) }
 [public return<i32> effects(none)] GPU_GLOB_DOF_HDRI_OFFSET() { return(491) }
+[public return<i32> effects(none)] GPU_GLOB_MOTION_OFFSET() { return(518) }
 
 [public struct]
 GpuScene() {
@@ -426,6 +427,20 @@ upload_gpu_scene([RenderScene] sc) {
   g.globalsF32.push(vb.emissionRgb.x); g.globalsF32.push(vb.emissionRgb.y); g.globalsF32.push(vb.emissionRgb.z)
   g.globalsF32.push(vb.noiseScale)                                      // 516
   g.globalsF32.push(vb.noiseThreshold)                                  // 517
+
+  // 7c. Camera motion blur shutter & end pose (globalsF32[518..538]).
+  [CameraMotion] cm{sc.camera.motion}
+  g.globalsF32.push(if(cm.enabled) { 1.0f32 } else { 0.0f32 })          // 518
+  g.globalsF32.push(cm.shutterOpen)                                     // 519
+  g.globalsF32.push(cm.shutterClose)                                    // 520
+  g.globalsF32.push(cm.endEye.x); g.globalsF32.push(cm.endEye.y); g.globalsF32.push(cm.endEye.z)
+  g.globalsF32.push(cm.endTarget.x); g.globalsF32.push(cm.endTarget.y); g.globalsF32.push(cm.endTarget.z)
+  g.globalsF32.push(cm.endUp.x); g.globalsF32.push(cm.endUp.y); g.globalsF32.push(cm.endUp.z)
+  g.globalsF32.push(cm.endFovYDeg)                                      // 530
+  g.globalsF32.push(/std/math/max(0.05f32, sc.camera.aspect))           // 531
+  g.globalsF32.push(sc.camera.target.x); g.globalsF32.push(sc.camera.target.y); g.globalsF32.push(sc.camera.target.z)
+  g.globalsF32.push(sc.camera.up.x); g.globalsF32.push(sc.camera.up.y); g.globalsF32.push(sc.camera.up.z)
+  g.globalsF32.push(sc.camera.fovYDeg)                                  // 538
 
   // Pad empty vectors so /std/gpu/upload always receives >= 1 element.
   gpu_pad_f32(g.nodeF32); gpu_pad_i32(g.nodeI32); gpu_pad_i32(g.bvhIndexI32)

@@ -20,6 +20,7 @@ import<"./io/png_encode.prime">
 import<"./io/scene_helpers.prime">
 import<"./render/film_color.prime">
 import<"./render/gpu_env_dof.prime">
+import<"./render/motion_blur.prime">
 import<"./render/integrator_wavefront.prime">
 import<"./render/prism_caustics.prime">
 import<"./render/showcases.prime">
@@ -104,6 +105,42 @@ cli_write_file_string([String] path, [String] text) {
   return(writeFileAtomic(path, bytes.slice(), false))
 }
 
+[private return<String> effects(heap_alloc)]
+cli_frame_out_path([String copy] outPath, [i32] frameIdx, [i32] totalFrames) {
+  if(totalFrames <= 1) { return(outPath) }
+  [StringView] v{outPath.view()}
+  [i32 mut] lastDot{-1}
+  [i32 mut] lastSlash{-1}
+  for([i32 mut] i{0}; i < v.count(); ++i) {
+    [i32] b{convert<i32>(v.byteAt(i))}
+    if(b == 47) { lastSlash = i }
+    if(b == 46) { lastDot = i }
+  }
+  [i32] split{if(lastDot > lastSlash) { lastDot } else { v.count() }}
+  [String mut] res{stringFrom("")}
+  for([i32 mut] i{0}; i < split; ++i) {
+    res.pushByte(v.byteAt(i))
+  }
+  res.append("_")
+  [i32] idx{/std/math/max(0, frameIdx)}
+  if(idx < 10) { res.append("000") }
+  else {
+    if(idx < 100) { res.append("00") }
+    else {
+      if(idx < 1000) { res.append("0") }
+    }
+  }
+  res.appendI64(convert<i64>(idx))
+  if(split < v.count()) {
+    for([i32 mut] i{split}; i < v.count(); ++i) {
+      res.pushByte(v.byteAt(i))
+    }
+  } else {
+    res.append(".png")
+  }
+  return(res)
+}
+
 [private return<void> effects(io_out)]
 cli_print_usage() {
   print_line("Ljus - Pure-PrimeStruct Spectral Path Tracer (Metal GPU CLI)")
@@ -117,6 +154,7 @@ cli_print_usage() {
   print_line("       [--tonemap <agx|aces|pbr-neutral>] [--white-balance <K>]")
   print_line("       [--bloom <0..1>] [--bloom-threshold <val>] [--denoise-strength <0..1>]")
   print_line("       [--aperture <R>] [--focus <D>] [--blades <N>] [--anamorphic <ratio>]")
+  print_line("       [--shutter <0..1>] [--turntable-frames <N>]")
   print_line("       [--no-denoise] [--no-caustics] [--sms]")
 }
 
@@ -143,6 +181,8 @@ main([array<string>] args) {
   [bool mut] hasBladesOverride{false}
   [f32 mut] anamorphicOverride{1.0f32}
   [bool mut] hasAnamorphicOverride{false}
+  [f32 mut] shutter{0.0f32}
+  [i32 mut] turntableFrames{0}
   [bool mut] doDenoise{true}
   [bool mut] doCaustics{true}
   [bool mut] doSms{false}
@@ -205,6 +245,8 @@ main([array<string>] args) {
       if(!matched && ljus_str_eq(av, "--focus")) { focusOverride = /std/math/max(0.05f32, cli_parse_f32(vv, 4.0f32)); hasFocusOverride = true; i = i + 1; matched = true }
       if(!matched && ljus_str_eq(av, "--blades")) { bladesOverride = /std/math/max(0, cli_parse_i32(vv, 0)); hasBladesOverride = true; i = i + 1; matched = true }
       if(!matched && ljus_str_eq(av, "--anamorphic")) { anamorphicOverride = /std/math/max(0.25f32, cli_parse_f32(vv, 1.0f32)); hasAnamorphicOverride = true; i = i + 1; matched = true }
+      if(!matched && ljus_str_eq(av, "--shutter")) { shutter = /std/math/clamp(cli_parse_f32(vv, shutter), 0.0f32, 1.0f32); i = i + 1; matched = true }
+      if(!matched && ljus_str_eq(av, "--turntable-frames")) { turntableFrames = /std/math/max(0, cli_parse_i32(vv, turntableFrames)); i = i + 1; matched = true }
       if(!matched) {
         print_line_error("Unknown argument:")
         print_line_error(a)
@@ -302,92 +344,113 @@ main([array<string>] args) {
 
   [i64] t0{ps_os_monotonic_ms()}
   ljus_finalize_scene_env(sc)
-  [GpuScene] gpuSc{upload_gpu_scene(sc)}
-  [bool] hasAreaCaustics{doCaustics && gpuSc.hasGlassBounds && gpuSc.lightCount > 0}
-  [RenderConfig] cfg{RenderConfig{
-    [width] width, [height] height, [spp] spp, [maxBounces] maxBounces,
-    [baseSeed] 2026u64, [useAgx] true, [exposure] exposure, [enableSms] doSms
-  }}
+  [i32] totalFrames{if(turntableFrames > 0) { turntableFrames } else { 1 }}
+  [Vec3] baseEye{sc.camera.eye}
+  [Vec3] baseTarget{sc.camera.target}
+  [Vec3] baseUp{sc.camera.up}
+  [f32] baseFovY{sc.camera.fovYDeg}
 
-  [RenderFilm mut] film{film_new(width, height)}
-  [RenderFilm mut] rawFilm{film_new(width, height)}
-  [bool mut] hasDenoisedPair{false}
-  if(spp >= 10) {
-    if(doDenoise && denoiseStrength > 0.0f32 && denoiseStrength < 1.0f32) {
-      rawFilm = render_scene_gpu_gmon_filtered(sc, gpuSc, cfg, hasAreaCaustics, 0)
-      film = render_scene_gpu_gmon_filtered(sc, gpuSc, cfg, hasAreaCaustics, 4)
-      hasDenoisedPair = true
-    } else {
-      [i32] passes{if(doDenoise && denoiseStrength > 0.0f32) { 4 } else { 0 }}
-      film = render_scene_gpu_gmon_filtered(sc, gpuSc, cfg, hasAreaCaustics, passes)
+  if(turntableFrames <= 0 && shutter > 0.0f32 && !sc.camera.motion.enabled) {
+    sc.camera.motion = make_single_frame_shutter_motion(baseEye, baseTarget, baseUp, baseFovY, shutter)
+  }
+
+  for([i32 mut] frameIdx{0}; frameIdx < totalFrames; ++frameIdx) {
+    if(turntableFrames > 0) {
+      [TurntableFrameCamera] tfc{make_turntable_camera_motion(baseEye, baseTarget, baseUp, baseFovY, frameIdx, turntableFrames, shutter)}
+      sc.camera.eye = tfc.startEye
+      sc.camera.target = tfc.startTarget
+      sc.camera.up = tfc.startUp
+      sc.camera.fovYDeg = tfc.startFovYDeg
+      sc.camera.motion = tfc.motion
     }
-  } else {
-    render_scene_gpu_spp_batch_ex(sc, gpuSc, cfg, film, 0, spp, hasAreaCaustics)
-    if(doDenoise && denoiseStrength > 0.0f32) {
-      if(denoiseStrength < 1.0f32) {
-        rawFilm = film
+    [String] frameOutPath{cli_frame_out_path(outPath, frameIdx, totalFrames)}
+    [GpuScene] gpuSc{upload_gpu_scene(sc)}
+    [bool] hasAreaCaustics{doCaustics && gpuSc.hasGlassBounds && gpuSc.lightCount > 0}
+    [RenderConfig] cfg{RenderConfig{
+      [width] width, [height] height, [spp] spp, [maxBounces] maxBounces,
+      [baseSeed] 2026u64, [useAgx] true, [exposure] exposure, [enableSms] doSms
+    }}
+
+    [RenderFilm mut] film{film_new(width, height)}
+    [RenderFilm mut] rawFilm{film_new(width, height)}
+    [bool mut] hasDenoisedPair{false}
+    if(spp >= 10) {
+      if(doDenoise && denoiseStrength > 0.0f32 && denoiseStrength < 1.0f32) {
+        rawFilm = render_scene_gpu_gmon_filtered(sc, gpuSc, cfg, hasAreaCaustics, 0)
+        film = render_scene_gpu_gmon_filtered(sc, gpuSc, cfg, hasAreaCaustics, 4)
         hasDenoisedPair = true
+      } else {
+        [i32] passes{if(doDenoise && denoiseStrength > 0.0f32) { 4 } else { 0 }}
+        film = render_scene_gpu_gmon_filtered(sc, gpuSc, cfg, hasAreaCaustics, passes)
       }
-      gpu_filter_camera_film_aov(film, 3)
-    }
-  }
-
-  if(doCaustics && sc.hasCollimatedBeam && beamPhotons > 0) {
-    [CausticAccum mut] beamAcc{trace_spectral_caustic_beam_to_accum_gpu(sc, gpuSc, sc.collimatedBeam, film, beamPhotons, 9001u64)}
-    gpu_smooth_caustic_accum(film, beamAcc)
-    caustic_accum_merge_into_film(film, beamAcc)
-    if(hasDenoisedPair) { caustic_accum_merge_into_film(rawFilm, beamAcc) }
-  }
-  if(hasAreaCaustics && areaPhotons > 0) {
-    [CausticAccum mut] areaAcc{trace_area_light_caustics_to_accum_gpu(sc, gpuSc, film, areaPhotons, 7001u64)}
-    gpu_smooth_arealight_caustic_accum(film, areaAcc, 4)
-    caustic_accum_merge_into_film(film, areaAcc)
-    if(hasDenoisedPair) { caustic_accum_merge_into_film(rawFilm, areaAcc) }
-  }
-  if(doSms) {
-    [CausticAccum] smsAcc{trace_sms_caustics_to_accum_gpu(sc, gpuSc, cfg, film)}
-    caustic_accum_merge_into_film(film, smsAcc)
-    if(hasDenoisedPair) { caustic_accum_merge_into_film(rawFilm, smsAcc) }
-  }
-
-  [i32 mut] writeRc{1}
-  if(ljus_ends_with_ci(outPath.view(), ".exr")) {
-    [ExrImage] exrImg{film_to_exr(film)}
-    [vector<i32>] exrI32{exr_encode_bytes(exrImg)}
-    [vector<u8> mut] exrBytes{vector<u8>()}
-    for([i32 mut] i{0}; i < exrI32.count(); ++i) {
-      exrBytes.push(convert<u8>(exrI32[i]))
-    }
-    writeRc = cli_write_file_u8(outPath, exrBytes)
-  } else {
-    [PostFxConfig] pfx{PostFxConfig{
-      [tonemapper] tonemapper,
-      [exposureEv] exposure,
-      [whiteBalanceK] whiteBalanceK,
-      [bloomStrength] bloomStrength,
-      [bloomThreshold] bloomThreshold,
-      [bloomRadius] 6,
-      [denoiseStrength] denoiseStrength
-    }}
-    [vector<i32>] rgba{if(hasDenoisedPair) {
-      postfx_resolve_film_pair_rgba8_i32(rawFilm, film, true, 0, pfx)
     } else {
-      postfx_resolve_film_pair_rgba8_i32(film, film, false, 0, pfx)
-    }}
-    [vector<u8>] pngBytes{encode_png_rgba_as_rgb(rgba, width, height)}
-    writeRc = cli_write_file_u8(outPath, pngBytes)
-  }
-  if(writeRc != 0) {
-    print_line_error("Failed to write output image:")
-    print_line_error(outPath)
-    return(1)
-  }
+      render_scene_gpu_spp_batch_ex(sc, gpuSc, cfg, film, 0, spp, hasAreaCaustics)
+      if(doDenoise && denoiseStrength > 0.0f32) {
+        if(denoiseStrength < 1.0f32) {
+          rawFilm = film
+          hasDenoisedPair = true
+        }
+        gpu_filter_camera_film_aov(film, 3)
+      }
+    }
 
-  [i64] elapsedMs{ps_os_monotonic_ms() - t0}
-  [String mut] done{stringFrom("Rendered ")}
-  done.appendI64(convert<i64>(width)); done.append("x"); done.appendI64(convert<i64>(height))
-  done.append(" @ "); done.appendI64(convert<i64>(spp)); done.append(" spp in ")
-  done.appendI64(elapsedMs); done.append(" ms -> "); done.appendString(outPath)
-  print_line(done)
+    if(doCaustics && sc.hasCollimatedBeam && beamPhotons > 0) {
+      [CausticAccum mut] beamAcc{trace_spectral_caustic_beam_to_accum_gpu(sc, gpuSc, sc.collimatedBeam, film, beamPhotons, 9001u64)}
+      gpu_smooth_caustic_accum(film, beamAcc)
+      caustic_accum_merge_into_film(film, beamAcc)
+      if(hasDenoisedPair) { caustic_accum_merge_into_film(rawFilm, beamAcc) }
+    }
+    if(hasAreaCaustics && areaPhotons > 0) {
+      [CausticAccum mut] areaAcc{trace_area_light_caustics_to_accum_gpu(sc, gpuSc, film, areaPhotons, 7001u64)}
+      gpu_smooth_arealight_caustic_accum(film, areaAcc, 4)
+      caustic_accum_merge_into_film(film, areaAcc)
+      if(hasDenoisedPair) { caustic_accum_merge_into_film(rawFilm, areaAcc) }
+    }
+    if(doSms) {
+      [CausticAccum] smsAcc{trace_sms_caustics_to_accum_gpu(sc, gpuSc, cfg, film)}
+      caustic_accum_merge_into_film(film, smsAcc)
+      if(hasDenoisedPair) { caustic_accum_merge_into_film(rawFilm, smsAcc) }
+    }
+
+    [i32 mut] writeRc{1}
+    if(ljus_ends_with_ci(frameOutPath.view(), ".exr")) {
+      [ExrImage] exrImg{film_to_exr(film)}
+      [vector<i32>] exrI32{exr_encode_bytes(exrImg)}
+      [vector<u8> mut] exrBytes{vector<u8>()}
+      for([i32 mut] i{0}; i < exrI32.count(); ++i) {
+        exrBytes.push(convert<u8>(exrI32[i]))
+      }
+      writeRc = cli_write_file_u8(frameOutPath, exrBytes)
+    } else {
+      [PostFxConfig] pfx{PostFxConfig{
+        [tonemapper] tonemapper,
+        [exposureEv] exposure,
+        [whiteBalanceK] whiteBalanceK,
+        [bloomStrength] bloomStrength,
+        [bloomThreshold] bloomThreshold,
+        [bloomRadius] 6,
+        [denoiseStrength] denoiseStrength
+      }}
+      [vector<i32>] rgba{if(hasDenoisedPair) {
+        postfx_resolve_film_pair_rgba8_i32(rawFilm, film, true, 0, pfx)
+      } else {
+        postfx_resolve_film_pair_rgba8_i32(film, film, false, 0, pfx)
+      }}
+      [vector<u8>] pngBytes{encode_png_rgba_as_rgb(rgba, width, height)}
+      writeRc = cli_write_file_u8(frameOutPath, pngBytes)
+    }
+    if(writeRc != 0) {
+      print_line_error("Failed to write output image:")
+      print_line_error(frameOutPath)
+      return(1)
+    }
+
+    [i64] elapsedMs{ps_os_monotonic_ms() - t0}
+    [String mut] done{stringFrom("Rendered ")}
+    done.appendI64(convert<i64>(width)); done.append("x"); done.appendI64(convert<i64>(height))
+    done.append(" @ "); done.appendI64(convert<i64>(spp)); done.append(" spp in ")
+    done.appendI64(elapsedMs); done.append(" ms -> "); done.appendString(frameOutPath)
+    print_line(done)
+  }
   return(0)
 }

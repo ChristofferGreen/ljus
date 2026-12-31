@@ -1,0 +1,194 @@
+// Physical Camera Motion Blur & Turntable Orbital Camera Unit Tests.
+// Runs directly on the PrimeStruct VM via: primec --test tests/unit/render_motion_blur_test.prime
+import /std/test/*
+import /std/math/*
+import /std/collections/*
+import<"../../src/math/mat4.prime">
+import<"../../src/render/film_color.prime">
+import<"../../src/render/bvh_cwbvh.prime">
+import<"../../src/render/bsdf_layered.prime">
+import<"../../src/render/motion_blur.prime">
+import<"../../src/render/integrator_wavefront.prime">
+import<"../../src/render/gpu_scene.prime">
+import<"../../src/render/gpu_wavefront.prime">
+import<"../../src/io/ljus_scene.prime">
+
+[private return<bool> effects(none)]
+mb_is_finite([f32] x) {
+  return(x == x && x > -1.0e20 && x < 1.0e20)
+}
+
+[private return<bool> effects(none)]
+mb_near([f32] a, [f32] b, [f32] eps) {
+  return(/std/math/abs(a - b) <= eps)
+}
+
+[private return<RenderScene> effects(heap_alloc)]
+build_motion_blur_test_scene([bool] enableMotion) {
+  [RenderScene mut] sc{RenderScene{}}
+  sc.hasSky = true
+  sc.envIntensity = 1.0
+
+  // Mat 0: Bright emitter sphere
+  [OpenPbrMaterial mut] mEmit{openpbr_default()}
+  mEmit.baseColor = Vec3{1.0, 0.85, 0.6}
+  mEmit.emissionColor = Vec3{1.0, 0.85, 0.6}
+  mEmit.emissionLuminance = 12.0
+  scene_add_material(sc, mEmit, RenderMaterialMeta{})
+
+  // Mat 1: Matte grey sphere
+  [OpenPbrMaterial mut] mGrey{openpbr_default()}
+  mGrey.baseColor = Vec3{0.65, 0.65, 0.68}
+  scene_add_material(sc, mGrey, RenderMaterialMeta{})
+
+  [vector<RenderTri> mut] tris{vector<RenderTri>()}
+  push_smooth_sphere_tris(tris, Vec3{0.0, 0.0, 0.0}, 0.55, 12, 8, 0)
+  push_smooth_sphere_tris(tris, Vec3{1.1, 0.0, -0.5}, 0.45, 12, 8, 1)
+
+  [CwbvhBlas] blas{cwbvh_blas_build(tris)}
+  [vector<TlasInstance> mut] insts{vector<TlasInstance>()}
+  insts.push(tlas_instance_new(0, 0, mat4_identity(), blas.bounds))
+  [vector<CwbvhBlas> mut] blases{vector<CwbvhBlas>()}
+  blases.push(blas)
+  sc.tlas = cwbvh_tlas_build(blases, insts)
+
+  [CameraMotion] mot{CameraMotion{
+    [enabled] enableMotion,
+    [shutterOpen] 0.0f32,
+    [shutterClose] 1.0f32,
+    [endEye] Vec3{2.4, 0.4, 3.2},
+    [endTarget] Vec3{0.0, 0.0, 0.0},
+    [endUp] Vec3{0.0, 1.0, 0.0},
+    [endFovYDeg] 36.0f32
+  }}
+  sc.camera = RenderCamera{
+    [eye] Vec3{-0.8, 0.4, 3.6},
+    [target] Vec3{0.0, 0.0, 0.0},
+    [up] Vec3{0.0, 1.0, 0.0},
+    [fovYDeg] 36.0f32,
+    [aspect] 1.0f32,
+    [motion] mot
+  }
+  scene_prepare_env(sc)
+  return(sc)
+}
+
+[test effects(none) return<void>]
+test_camera_motion_lerp_bounds_and_midpoint() {
+  [Vec3] sEye{Vec3{0.0, 1.0, 4.0}}
+  [Vec3] sTarget{Vec3{0.0, 0.0, 0.0}}
+  [Vec3] sUp{Vec3{0.0, 1.0, 0.0}}
+  [f32] sFov{40.0f32}
+  [CameraMotion] mot{CameraMotion{
+    [enabled] true,
+    [shutterOpen] 0.0f32,
+    [shutterClose] 0.5f32,
+    [endEye] Vec3{2.0, 3.0, 6.0},
+    [endTarget] Vec3{1.0, -1.0, 2.0},
+    [endUp] Vec3{0.0, 1.0, 0.0},
+    [endFovYDeg] 50.0f32
+  }}
+
+  [CameraPoseAtTime] p0{camera_motion_lerp(sEye, sTarget, sUp, sFov, mot, 0.0f32)}
+  assert(mb_near(p0.eye.x, 0.0f32, 1.0e-5f32) && mb_near(p0.eye.y, 1.0f32, 1.0e-5f32) && mb_near(p0.eye.z, 4.0f32, 1.0e-5f32))
+  assert(mb_near(p0.fovYDeg, 40.0f32, 1.0e-5f32))
+
+  [CameraPoseAtTime] p1{camera_motion_lerp(sEye, sTarget, sUp, sFov, mot, 1.0f32)}
+  assert(mb_near(p1.eye.x, 2.0f32, 1.0e-5f32) && mb_near(p1.eye.y, 3.0f32, 1.0e-5f32) && mb_near(p1.eye.z, 6.0f32, 1.0e-5f32))
+  assert(mb_near(p1.target.x, 1.0f32, 1.0e-5f32) && mb_near(p1.target.y, -1.0f32, 1.0e-5f32) && mb_near(p1.target.z, 2.0f32, 1.0e-5f32))
+  assert(mb_near(p1.fovYDeg, 50.0f32, 1.0e-5f32))
+
+  [CameraPoseAtTime] pm{camera_motion_lerp(sEye, sTarget, sUp, sFov, mot, 0.5f32)}
+  assert(mb_near(pm.eye.x, 1.0f32, 1.0e-5f32) && mb_near(pm.eye.y, 2.0f32, 1.0e-5f32) && mb_near(pm.eye.z, 5.0f32, 1.0e-5f32))
+  assert(mb_near(pm.target.x, 0.5f32, 1.0e-5f32) && mb_near(pm.target.y, -0.5f32, 1.0e-5f32) && mb_near(pm.target.z, 1.0f32, 1.0e-5f32))
+  assert(mb_near(pm.fovYDeg, 45.0f32, 1.0e-5f32))
+
+  [CameraMotion mut] off{mot}
+  off.enabled = false
+  [CameraPoseAtTime] pOff{camera_motion_lerp(sEye, sTarget, sUp, sFov, off, 1.0f32)}
+  assert(mb_near(pOff.eye.x, sEye.x, 1.0e-5f32) && mb_near(pOff.fovYDeg, sFov, 1.0e-5f32))
+}
+
+[test effects(none) return<void>]
+test_turntable_camera_motion_radius_and_azimuth() {
+  [Vec3] baseEye{Vec3{0.0, 1.2, 5.0}}
+  [Vec3] baseTarget{Vec3{0.0, 0.2, 0.0}}
+  [Vec3] baseUp{Vec3{0.0, 1.0, 0.0}}
+  [f32] baseRadius{vec3_length(baseEye.sub(baseTarget))}
+
+  [i32] totalFrames{8}
+  [f32] shutter{0.5f32}
+  [TurntableFrameCamera] f0{make_turntable_camera_motion(baseEye, baseTarget, baseUp, 36.0f32, 0, totalFrames, shutter)}
+  [TurntableFrameCamera] f1{make_turntable_camera_motion(baseEye, baseTarget, baseUp, 36.0f32, 1, totalFrames, shutter)}
+  [TurntableFrameCamera] f2{make_turntable_camera_motion(baseEye, baseTarget, baseUp, 36.0f32, 2, totalFrames, shutter)}
+
+  // Radius preserved for both start and shutter-end eyes
+  assert(mb_near(vec3_length(f0.startEye.sub(baseTarget)), baseRadius, 1.0e-4f32))
+  assert(mb_near(vec3_length(f0.motion.endEye.sub(baseTarget)), baseRadius, 1.0e-4f32))
+  assert(mb_near(vec3_length(f1.startEye.sub(baseTarget)), baseRadius, 1.0e-4f32))
+  assert(mb_near(vec3_length(f2.startEye.sub(baseTarget)), baseRadius, 1.0e-4f32))
+
+  // Frame 2 of 8 = 90 deg rotation: (0, y, 5) -> (5, y, 0)
+  assert(mb_near(f2.startEye.x, 5.0f32, 1.0e-4f32))
+  assert(mb_near(f2.startEye.z, 0.0f32, 1.0e-4f32))
+
+  // Frame 1 azimuth advances by 2*pi / 8 = pi/4
+  [f32] expectedDTheta{6.28318530718f32 / convert<f32>(totalFrames)}
+  [f32] ang0{/std/math/atan2(f0.startEye.x - baseTarget.x, f0.startEye.z - baseTarget.z)}
+  [f32] ang1{/std/math/atan2(f1.startEye.x - baseTarget.x, f1.startEye.z - baseTarget.z)}
+  assert(mb_near(ang1 - ang0, expectedDTheta, 1.0e-4f32))
+  assert(f0.motion.enabled)
+  assert(mb_near(f0.motion.shutterClose, shutter, 1.0e-5f32))
+}
+
+[test effects(heap_alloc) return<void>]
+test_ljus_v1_json_roundtrip_camera_motion() {
+  [RenderScene mut] sc{build_motion_blur_test_scene(true)}
+  sc.camera.motion.shutterOpen = 0.1f32
+  sc.camera.motion.shutterClose = 0.75f32
+  sc.camera.motion.endEye = Vec3{1.5, 2.5, 4.5}
+  sc.camera.motion.endTarget = Vec3{-0.25, 0.5, 0.75}
+  sc.camera.motion.endUp = Vec3{0.0, 1.0, 0.0}
+  sc.camera.motion.endFovYDeg = 42.5f32
+
+  [String] jsonText{ljus_serialize_scene(sc)}
+  [LjusSceneLoadResult] loaded{ljus_deserialize_scene(jsonText.view())}
+  assert(loaded.ok)
+  assert(loaded.scene.camera.motion.enabled)
+  assert(mb_near(loaded.scene.camera.motion.shutterOpen, 0.1f32, 1.0e-4f32))
+  assert(mb_near(loaded.scene.camera.motion.shutterClose, 0.75f32, 1.0e-4f32))
+  assert(mb_near(loaded.scene.camera.motion.endEye.x, 1.5f32, 1.0e-4f32))
+  assert(mb_near(loaded.scene.camera.motion.endEye.y, 2.5f32, 1.0e-4f32))
+  assert(mb_near(loaded.scene.camera.motion.endEye.z, 4.5f32, 1.0e-4f32))
+  assert(mb_near(loaded.scene.camera.motion.endTarget.x, -0.25f32, 1.0e-4f32))
+  assert(mb_near(loaded.scene.camera.motion.endTarget.y, 0.5f32, 1.0e-4f32))
+  assert(mb_near(loaded.scene.camera.motion.endTarget.z, 0.75f32, 1.0e-4f32))
+  assert(mb_near(loaded.scene.camera.motion.endFovYDeg, 42.5f32, 1.0e-4f32))
+}
+
+[test effects(heap_alloc, gpu_dispatch) return<void>]
+test_render_scene_to_film_gpu_motion_blur() {
+  [RenderScene] scStatic{build_motion_blur_test_scene(false)}
+  [RenderScene] scMotion{build_motion_blur_test_scene(true)}
+  [RenderConfig] cfg{RenderConfig{
+    [width] 16, [height] 16, [spp] 4, [maxBounces] 3, [baseSeed] 42u64
+  }}
+  [RenderFilm] fStatic{render_scene_to_film_gpu(scStatic, cfg)}
+  [RenderFilm] fMotion{render_scene_to_film_gpu(scMotion, cfg)}
+
+  [f32 mut] maxDiff{0.0f32}
+  [f32 mut] sumDiff{0.0f32}
+  for([i32 mut] y{0}; y < 16; ++y) {
+    for([i32 mut] x{0}; x < 16; ++x) {
+      [Vec3] cs{film_pixel_rgb(fStatic, x, y)}
+      [Vec3] cm{film_pixel_rgb(fMotion, x, y)}
+      assert(mb_is_finite(cm.x) && mb_is_finite(cm.y) && mb_is_finite(cm.z))
+      assert(cm.x >= 0.0f32 && cm.y >= 0.0f32 && cm.z >= 0.0f32)
+      [f32] d{/std/math/abs(cm.x - cs.x) + /std/math/abs(cm.y - cs.y) + /std/math/abs(cm.z - cs.z)}
+      sumDiff = sumDiff + d
+      if(d > maxDiff) { maxDiff = d }
+    }
+  }
+  assert(maxDiff > 1.0e-2f32)
+  assert(sumDiff > 0.5f32)
+}

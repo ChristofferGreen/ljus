@@ -1,0 +1,124 @@
+// Pure-PrimeStruct Physical Camera Motion Blur & Turntable Orbital Helpers.
+// Zero /std/ui/* or FFI imports so primec --test runs directly on the VM.
+import /std/math/*
+import<"../math/mat4.prime">
+
+[public struct]
+CameraMotion() {
+  [public bool] enabled{false}
+  [public f32] shutterOpen{0.0}
+  [public f32] shutterClose{0.5}
+  [public Vec3] endEye{Vec3{0.0, 0.0, 5.0}}
+  [public Vec3] endTarget{Vec3{0.0, 0.0, 0.0}}
+  [public Vec3] endUp{Vec3{0.0, 1.0, 0.0}}
+  [public f32] endFovYDeg{36.0}
+}
+
+[public struct]
+CameraPoseAtTime() {
+  [public Vec3] eye{Vec3{0.0, 0.0, 5.0}}
+  [public Vec3] target{Vec3{0.0, 0.0, 0.0}}
+  [public Vec3] up{Vec3{0.0, 1.0, 0.0}}
+  [public f32] fovYDeg{36.0}
+}
+
+[public struct]
+TurntableFrameCamera() {
+  [public Vec3] startEye{Vec3{0.0, 0.0, 5.0}}
+  [public Vec3] startTarget{Vec3{0.0, 0.0, 0.0}}
+  [public Vec3] startUp{Vec3{0.0, 1.0, 0.0}}
+  [public f32] startFovYDeg{36.0}
+  [public CameraMotion] motion{CameraMotion{}}
+}
+
+[private return<f32> effects(none)]
+mb_two_pi() { return(6.28318530718f32) }
+
+[private return<Vec3> effects(none)]
+mb_lerp_vec3([Vec3] a, [Vec3] b, [f32] t) {
+  [f32] inv{1.0f32 - t}
+  return(Vec3{a.x * inv + b.x * t, a.y * inv + b.y * t, a.z * inv + b.z * t})
+}
+
+[private return<Vec3> effects(none)]
+mb_rotate_y([Vec3] v, [f32] angleRad) {
+  [f32] c{/std/math/cos(angleRad)}
+  [f32] s{/std/math/sin(angleRad)}
+  return(Vec3{v.x * c + v.z * s, v.y, -v.x * s + v.z * c})
+}
+
+// Interpolates camera eye, target, up, and vertical FOV at normalized shutter time t in [0, 1].
+[public return<CameraPoseAtTime> effects(none)]
+camera_motion_lerp(
+  [Vec3] startEye, [Vec3] startTarget, [Vec3] startUp, [f32] startFovY,
+  [CameraMotion] motion, [f32] tIn
+) {
+  if(!motion.enabled) {
+    return(CameraPoseAtTime{
+      [eye] startEye, [target] startTarget, [up] startUp, [fovYDeg] startFovY
+    })
+  }
+  [f32] t{/std/math/clamp(tIn, 0.0f32, 1.0f32)}
+  [Vec3] rawUp{mb_lerp_vec3(startUp, motion.endUp, t)}
+  [Vec3] normUp{if(vec3_length(rawUp) > 1.0e-6f32) { vec3_normalize(rawUp) } else { Vec3{0.0, 1.0, 0.0} }}
+  return(CameraPoseAtTime{
+    [eye] mb_lerp_vec3(startEye, motion.endEye, t),
+    [target] mb_lerp_vec3(startTarget, motion.endTarget, t),
+    [up] normUp,
+    [fovYDeg] startFovY * (1.0f32 - t) + motion.endFovYDeg * t
+  })
+}
+
+// Computes start and shutter-end orbital camera poses around baseTarget for frameIdx of totalFrames
+// across a full 360-degree turntable sweep with shutter interval shutterFraction in [0, 1].
+[public return<TurntableFrameCamera> effects(none)]
+make_turntable_camera_motion(
+  [Vec3] baseEye, [Vec3] baseTarget, [Vec3] baseUp, [f32] baseFovY,
+  [i32] frameIdx, [i32] totalFrames, [f32] shutterFraction
+) {
+  [i32] n{/std/math/max(1, totalFrames)}
+  [f32] sf{/std/math/clamp(shutterFraction, 0.0f32, 1.0f32)}
+  [f32] dTheta{mb_two_pi() / convert<f32>(n)}
+  [f32] theta0{convert<f32>(frameIdx) * dTheta}
+  [f32] theta1{theta0 + sf * dTheta}
+  [Vec3] offset{baseEye.sub(baseTarget)}
+  [Vec3] startEye{baseTarget.add(mb_rotate_y(offset, theta0))}
+  [Vec3] endEye{baseTarget.add(mb_rotate_y(offset, theta1))}
+  [Vec3] startUp{mb_rotate_y(baseUp, theta0)}
+  [Vec3] endUp{mb_rotate_y(baseUp, theta1)}
+  [CameraMotion] mot{CameraMotion{
+    [enabled] sf > 1.0e-5f32,
+    [shutterOpen] 0.0f32,
+    [shutterClose] sf,
+    [endEye] endEye,
+    [endTarget] baseTarget,
+    [endUp] endUp,
+    [endFovYDeg] baseFovY
+  }}
+  return(TurntableFrameCamera{
+    [startEye] startEye,
+    [startTarget] baseTarget,
+    [startUp] startUp,
+    [startFovYDeg] baseFovY,
+    [motion] mot
+  })
+}
+
+// Subtle horizontal orbital sweep for single-frame --shutter renders when no turntable is active.
+[public return<CameraMotion> effects(none)]
+make_single_frame_shutter_motion(
+  [Vec3] baseEye, [Vec3] baseTarget, [Vec3] baseUp, [f32] baseFovY, [f32] shutterFraction
+) {
+  [f32] sf{/std/math/clamp(shutterFraction, 0.0f32, 1.0f32)}
+  [f32] sweepRad{0.14f32 * sf}
+  [Vec3] offset{baseEye.sub(baseTarget)}
+  return(CameraMotion{
+    [enabled] sf > 1.0e-5f32,
+    [shutterOpen] 0.0f32,
+    [shutterClose] sf,
+    [endEye] baseTarget.add(mb_rotate_y(offset, sweepRad)),
+    [endTarget] baseTarget,
+    [endUp] mb_rotate_y(baseUp, sweepRad),
+    [endFovYDeg] baseFovY
+  })
+}
