@@ -229,7 +229,7 @@ import<"gpu_wavefront_math.prime">
         [f32] sF{if(frontFace) { 1.0f32 } else { -1.0f32 }}
         [f32] nX{wnx * nI * sF}; [f32] nY{wny * nI * sF}; [f32] nZ{wnz * nI * sF}
         [f32] hpx{rox + rdx * hitT}; [f32] hpy{roy + rdy * hitT}; [f32] hpz{roz + rdz * hitT}
-        [i32] mId{/std/gpu/buffer_load(triI32, hitPrim * 2 + 1)}; [i32] mfb{mId * 48}; [i32] mib{mId * 8}
+        [i32] mId{/std/gpu/buffer_load(triI32, hitPrim * 2 + 1)}; [i32] mfb{mId * 48}; [i32] mib{mId * 12}
 
         if(/std/gpu/buffer_load(matI32, mib + 2) != 0 || /std/gpu/buffer_load(matF32, mfb + 13) >= 0.5f32) {
           [f32] sIor{/std/gpu/buffer_load(matF32, mfb + 12)}
@@ -456,7 +456,7 @@ import<"gpu_wavefront_math.prime">
           [f32] sF{if(frontFace) { 1.0f32 } else { -1.0f32 }}
           [f32] nX{wnx * nI * sF}; [f32] nY{wny * nI * sF}; [f32] nZ{wnz * nI * sF}
           [f32] hpx{rox + rdx * hitT}; [f32] hpy{roy + rdy * hitT}; [f32] hpz{roz + rdz * hitT}
-          [i32] mId{/std/gpu/buffer_load(triI32, hitPrim * 2 + 1)}; [i32] mfb{mId * 48}; [i32] mib{mId * 8}
+          [i32] mId{/std/gpu/buffer_load(triI32, hitPrim * 2 + 1)}; [i32] mfb{mId * 48}; [i32] mib{mId * 12}
 
           if(/std/gpu/buffer_load(matI32, mib + 2) != 0 || /std/gpu/buffer_load(matF32, mfb + 13) >= 0.5f32) {
             [f32] sIor{/std/gpu/buffer_load(matF32, mfb + 12)}

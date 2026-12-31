@@ -16,6 +16,7 @@ import<"bsdf_dielectric.prime">
 import<"bsdf_layered.prime">
 import<"film_color.prime">
 import<"gpu_env_dof.prime">
+import<"gpu_textures.prime">
 import<"shader_eval.prime">
 
 // Procedural texture tags for RenderMaterialMeta.
@@ -61,11 +62,7 @@ wf_spectrum_to_acescg([HeroWavelengths] hw, [F32x4] vals, [f32] invNormY) {
   if(w3 != 0.0) { xyz = xyz.add(cie_xyz_at_nm(hw.lambdaNm.w).mulScalar(w3)) }
   [Vec3] xyzNorm{xyz.mulScalar(0.25 * invNormY)}
   [Vec3] acg{xyz_to_acescg(xyzNorm)}
-  return(Vec3{
-    /std/math/max(0.0, acg.x),
-    /std/math/max(0.0, acg.y),
-    /std/math/max(0.0, acg.z)
-  })
+  return(Vec3{/std/math/max(0.0, acg.x), /std/math/max(0.0, acg.y), /std/math/max(0.0, acg.z)})
 }
 
 // Fast linear-sRGB spectral upsampling using precomputed Jakob-Hanika coefficients.
@@ -158,6 +155,7 @@ RenderMaterialMeta() {
   // Optional compiled SSA shader graph metadata (see shader_eval.prime).
   [public bool] hasShader{false}; [public i32] shaderOpOffset{0}
   [public i32] shaderOpCount{0}; [public i32] shaderConstOffset{0}
+  [public i32] albedoTexId{-1}; [public i32] roughnessTexId{-1}; [public i32] normalTexId{-1}
 }
 
 [public struct]
@@ -232,8 +230,7 @@ RenderScene() {
   [public EnvMapHdri] envMap{EnvMapHdri{}}
   [public bool] hasCollimatedBeam{false}; [public CollimatedBeam] collimatedBeam{CollimatedBeam{}}
   // Shared shader graph bytecode tape & RGBA f32 texture atlas.
-  [public vector<i32>] shaderOpsI32{vector<i32>()}; [public vector<f32>] shaderConstsF32{vector<f32>()}
-  [public vector<f32>] shaderTexF32{vector<f32>()}; [public vector<i32>] shaderTexMetaI32{vector<i32>()}
+  [public vector<i32>] shaderOpsI32{vector<i32>()}; [public vector<f32>] shaderConstsF32{vector<f32>()}; [public vector<f32>] shaderTexF32{vector<f32>()}; [public vector<i32>] shaderTexMetaI32{vector<i32>()}; [public vector<Texture2D>] textures{vector<Texture2D>()}
 }
 
 [public return<i32> effects(heap_alloc)]

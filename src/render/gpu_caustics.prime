@@ -247,7 +247,7 @@ import<"gpu_hwrt_megakernel.prime">
 
   [i32] rawMat{/std/gpu/buffer_load(triI32, hitPrim * 2 + 1)}
   [i32] mId{if(rawMat >= 0 && rawMat < matCount) { rawMat } else { 0 }}
-  [i32] mfb{mId * 48}; [i32] mib{mId * 8}
+  [i32] mfb{mId * 48}; [i32] mib{mId * 12}
 
   if(/std/gpu/buffer_load(matI32, mib + 2) != 0 || /std/gpu/buffer_load(matF32, mfb + 13) >= 0.5) {
     [f32] sIor{/std/gpu/max(1.0, /std/gpu/buffer_load(matF32, mfb + 12))}

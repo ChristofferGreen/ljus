@@ -228,7 +228,7 @@ import<"gpu_wavefront_math.prime">
       }
       if(sBestTri < 0) { step = 5 } else {
         [i32] smR{/std/gpu/buffer_load(triI32, sBestTri * 2 + 1)}; [i32] sm{if(smR >= 0 && smR < matCount) { smR } else { 0 }}
-        if(/std/gpu/buffer_load(matF32, sm * 48 + 13) < 0.5 && /std/gpu/buffer_load(matI32, sm * 8 + 2) == 0) {
+        if(/std/gpu/buffer_load(matF32, sm * 48 + 13) < 0.5 && /std/gpu/buffer_load(matI32, sm * 12 + 2) == 0) {
           tr0 = 0.0; tr1 = 0.0; tr2 = 0.0; tr3 = 0.0; step = 5
         } else {
           [f32] pass{1.0 - gwf_fresnel_diel(0.7, /std/gpu/max(1.0, /std/gpu/buffer_load(matF32, sm * 48 + 12)))}

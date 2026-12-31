@@ -15,6 +15,7 @@ import<"bsdf_microfacet.prime">
 import<"bsdf_layered.prime">
 import<"integrator_wavefront.prime">
 import<"gpu_env_dof.prime">
+import<"gpu_textures.prime">
 
 // Layout strides for flattened GPU tables (shared with gpu_wavefront.prime).
 [public return<i32> effects(none)] GPU_NODE_F32_STRIDE() { return(54) }
@@ -24,7 +25,7 @@ import<"gpu_env_dof.prime">
 [public return<i32> effects(none)] GPU_TRI_F32_STRIDE() { return(24) }
 [public return<i32> effects(none)] GPU_TRI_I32_STRIDE() { return(2) }
 [public return<i32> effects(none)] GPU_MAT_F32_STRIDE() { return(48) }
-[public return<i32> effects(none)] GPU_MAT_I32_STRIDE() { return(8) }
+[public return<i32> effects(none)] GPU_MAT_I32_STRIDE() { return(12) }
 [public return<i32> effects(none)] GPU_LIGHT_F32_STRIDE() { return(20) }
 [public return<i32> effects(none)] GPU_LIGHT_I32_STRIDE() { return(2) }
 
@@ -61,6 +62,9 @@ GpuScene() {
   [public vector<f32>] shaderTexF32{vector<f32>()}
   [public vector<i32>] shaderTexMetaI32{vector<i32>()}
   [public vector<i32>] shaderMatI32{vector<i32>()}
+  [public vector<f32>] texF32{vector<f32>()}
+  [public vector<i32>] texMetaI32{vector<i32>()}
+  [public i32] texCount{0}
   [public vector<f32>] hwTriVertsF32{vector<f32>()}
   [public vector<i32>] hwTriMapI32{vector<i32>()}
   [public i32] tlasNodeCount{0}
@@ -305,6 +309,10 @@ upload_gpu_scene([RenderScene] sc) {
     g.matI32.push(gpu_glass_preset_id(meta.glassPreset))
     g.matI32.push(meta.mediumPriority)
     g.matI32.push(i)
+    g.matI32.push(meta.albedoTexId)
+    g.matI32.push(meta.roughnessTexId)
+    g.matI32.push(meta.normalTexId)
+    g.matI32.push(0)
     g.matI32.push(0)
 
     if(meta.hasShader && meta.shaderOpCount > 0) { g.hasAnyShader = true }
@@ -320,6 +328,8 @@ upload_gpu_scene([RenderScene] sc) {
   for([i32 mut] i{0}; i < sc.shaderTexF32.count(); ++i) { g.shaderTexF32.push(sc.shaderTexF32[i]) }
   for([i32 mut] i{0}; i < sc.shaderTexMetaI32.count(); ++i) { g.shaderTexMetaI32.push(sc.shaderTexMetaI32[i]) }
   g.shaderTexCount = sc.shaderTexMetaI32.count() / 4
+  build_gpu_texture_atlas(sc.textures, g.texF32, g.texMetaI32)
+  g.texCount = sc.textures.count()
 
   // 5. Area Lights.
   [i32] lightCount{sc.lights.count()}

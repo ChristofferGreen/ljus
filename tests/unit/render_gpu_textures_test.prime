@@ -1,0 +1,212 @@
+// GPU 2D UV Texture Atlas (Albedo, Roughness & Normal Maps) Tests.
+// Runs directly on the PrimeStruct VM via: primec --test tests/unit/render_gpu_textures_test.prime
+import /std/test/*
+import /std/math/*
+import /std/collections/*
+import<"../../src/math/mat4.prime">
+import<"../../src/io/exr.prime">
+import<"../../src/io/ljus_scene.prime">
+import<"../../src/render/film_color.prime">
+import<"../../src/render/bvh_cwbvh.prime">
+import<"../../src/render/bsdf_layered.prime">
+import<"../../src/render/gpu_textures.prime">
+import<"../../src/render/integrator_wavefront.prime">
+import<"../../src/render/gpu_scene.prime">
+import<"../../src/render/gpu_wavefront_math.prime">
+import<"../../src/render/gpu_wavefront.prime">
+
+[private return<RenderScene> effects(heap_alloc)]
+build_uv_quad_test_scene([i32] texSize) {
+  [RenderScene mut] sc{RenderScene{}}
+  sc.hasSky = true
+  sc.envIntensity = 1.6
+  sc.envZenith = Vec3{0.95, 0.96, 1.0}
+  sc.envHorizon = Vec3{0.92, 0.92, 0.90}
+  sc.envGround = Vec3{0.45, 0.45, 0.45}
+
+  sc.textures.push(make_procedural_uv_grid_texture(texSize, texSize))
+  sc.textures.push(make_procedural_normal_ripple_texture(texSize, texSize))
+
+  // Mat 0: Diffuse quad with UV albedo texture (0) and ripple normal map (1).
+  [OpenPbrMaterial mut] mQuad{openpbr_default()}
+  mQuad.baseColor = Vec3{0.5, 0.5, 0.5}
+  mQuad.specularWeight = 0.25
+  mQuad.specularRoughness = 0.35
+  [RenderMaterialMeta mut] meta{RenderMaterialMeta{}}
+  meta.albedoTexId = 0
+  meta.normalTexId = 1
+  scene_add_material(sc, mQuad, meta)
+
+  // Mat 1: Area light emitter.
+  [OpenPbrMaterial mut] mLt{openpbr_default()}
+  mLt.emissionColor = Vec3{1.0, 0.98, 0.95}
+  mLt.emissionLuminance = 8.0
+  scene_add_material(sc, mLt, RenderMaterialMeta{})
+
+  [vector<RenderTri> mut] tris{vector<RenderTri>()}
+  [Vec3] n{Vec3{0.0, 0.0, 1.0}}
+  // Full quad spanning [-1, 1] x [-1, 1] at z = 0 with UVs [0, 1] x [0, 1].
+  tris.push(RenderTri{
+    [v0] Vec3{-1.0, 1.0, 0.0}, [v1] Vec3{-1.0, -1.0, 0.0}, [v2] Vec3{1.0, -1.0, 0.0},
+    [n0] n, [n1] n, [n2] n,
+    [uv0] Vec2{0.0, 0.0}, [uv1] Vec2{0.0, 1.0}, [uv2] Vec2{1.0, 1.0},
+    [primId] 0, [materialId] 0
+  })
+  tris.push(RenderTri{
+    [v0] Vec3{-1.0, 1.0, 0.0}, [v1] Vec3{1.0, -1.0, 0.0}, [v2] Vec3{1.0, 1.0, 0.0},
+    [n0] n, [n1] n, [n2] n,
+    [uv0] Vec2{0.0, 0.0}, [uv1] Vec2{1.0, 1.0}, [uv2] Vec2{1.0, 0.0},
+    [primId] 1, [materialId] 0
+  })
+
+  [CwbvhBlas] blas{cwbvh_blas_build(tris)}
+  [vector<TlasInstance> mut] insts{vector<TlasInstance>()}
+  insts.push(tlas_instance_new(0, 0, mat4_identity(), blas.bounds))
+  [vector<CwbvhBlas> mut] blases{vector<CwbvhBlas>()}
+  blases.push(blas)
+  sc.tlas = cwbvh_tlas_build(blases, insts)
+
+  sc.lights.push(make_area_light_quad(Vec3{0.0, 1.2, 2.2}, Vec3{1.2, 0.0, 0.0}, Vec3{0.0, 0.6, 0.0}, Vec3{1.0, 0.98, 0.95}, 8.0, 1))
+
+  sc.camera = RenderCamera{
+    [eye] Vec3{0.0, 0.0, 2.4},
+    [target] Vec3{0.0, 0.0, 0.0},
+    [up] Vec3{0.0, 1.0, 0.0},
+    [fovYDeg] 46.0,
+    [aspect] 1.0
+  }
+  scene_prepare_env(sc)
+  return(sc)
+}
+
+[private return<f32> effects(none)]
+vec3_dist([Vec3] a, [Vec3] b) {
+  [f32] dx{a.x - b.x}; [f32] dy{a.y - b.y}; [f32] dz{a.z - b.z}
+  return(/std/math/sqrt(dx * dx + dy * dy + dz * dz))
+}
+
+[private return<Vec3> effects(none)]
+test_pixel_albedo([RenderFilm] film, [i32] x, [i32] y) {
+  [i32] i{y * film.width + x}
+  [f32] w{film.weightSum[i]}
+  if(w <= 1.0e-6f32) { return(Vec3{0.0, 0.0, 0.0}) }
+  [f32] inv{1.0f32 / w}
+  return(Vec3{film.albedoR[i] * inv, film.albedoG[i] * inv, film.albedoB[i] * inv})
+}
+
+[private return<Vec3> effects(none)]
+test_pixel_normal([RenderFilm] film, [i32] x, [i32] y) {
+  [i32] i{y * film.width + x}
+  [f32] w{film.weightSum[i]}
+  if(w <= 1.0e-6f32) { return(Vec3{0.0, 0.0, 0.0}) }
+  [f32] inv{1.0f32 / w}
+  return(Vec3{film.normalX[i] * inv, film.normalY[i] * inv, film.normalZ[i] * inv})
+}
+
+[test effects(heap_alloc) return<void>]
+test_texture2d_from_rgba8_and_exr_and_atlas() {
+  // sRGB mid-grey (128/255 ~= 0.502) should linearize to ~0.216, while linear stays ~0.502.
+  [vector<u8> mut] rgba{vector<u8>()}
+  rgba.push(128u8); rgba.push(255u8); rgba.push(0u8); rgba.push(192u8)
+  rgba.push(255u8); rgba.push(0u8); rgba.push(128u8); rgba.push(255u8)
+  [Texture2D] srgbTex{texture2d_from_rgba8(rgba, 2, 1, true, "srgb")}
+  [Texture2D] linTex{texture2d_from_rgba8(rgba, 2, 1, false, "linear")}
+  assert(srgbTex.width == 2 && srgbTex.height == 1)
+  assert(srgbTex.rgbaF32.count() == 8)
+  assert(srgbTex.rgbaF32[0] > 0.20f32 && srgbTex.rgbaF32[0] < 0.24f32)
+  assert(srgbTex.rgbaF32[1] > 0.99f32)
+  assert(srgbTex.rgbaF32[2] < 0.001f32)
+  assert(/std/math/abs(srgbTex.rgbaF32[3] - (192.0f32 / 255.0f32)) < 0.01f32)
+  assert(/std/math/abs(linTex.rgbaF32[0] - (128.0f32 / 255.0f32)) < 0.01f32)
+
+  // EXR image conversion (without alpha -> alpha defaults to 1.0).
+  [ExrImage mut] exr{exr_image_new(2, 1)}
+  [vector<f32> mut] rP{vector<f32>()}; rP.push(0.25f32); rP.push(0.75f32)
+  [vector<f32> mut] gP{vector<f32>()}; gP.push(0.50f32); gP.push(0.10f32)
+  [vector<f32> mut] bP{vector<f32>()}; bP.push(0.80f32); bP.push(0.20f32)
+  exr_add_channel(exr, "R", rP)
+  exr_add_channel(exr, "G", gP)
+  exr_add_channel(exr, "B", bP)
+  [Texture2D] exrTex{texture2d_from_exr_image(exr, "from_exr")}
+  assert(exrTex.width == 2 && exrTex.height == 1 && !exrTex.isSrgb)
+  assert(exrTex.rgbaF32.count() == 8)
+  assert(/std/math/abs(exrTex.rgbaF32[0] - 0.25f32) < 1.0e-5f32)
+  assert(/std/math/abs(exrTex.rgbaF32[1] - 0.50f32) < 1.0e-5f32)
+  assert(/std/math/abs(exrTex.rgbaF32[2] - 0.80f32) < 1.0e-5f32)
+  assert(/std/math/abs(exrTex.rgbaF32[3] - 1.0f32) < 1.0e-5f32)
+
+  // Empty atlas padding.
+  [vector<Texture2D>] emptyTexs{vector<Texture2D>()}
+  [vector<f32> mut] texF32{vector<f32>()}
+  [vector<i32> mut] texMeta{vector<i32>()}
+  build_gpu_texture_atlas(emptyTexs, texF32, texMeta)
+  assert(texF32.count() == 4)
+  assert(texMeta.count() == 4)
+  assert(/std/math/abs(texF32[3] - 1.0f32) < 1.0e-5f32)
+
+  // Multi-texture packing offsets.
+  [vector<Texture2D> mut] texs{vector<Texture2D>()}
+  texs.push(srgbTex)
+  texs.push(exrTex)
+  build_gpu_texture_atlas(texs, texF32, texMeta)
+  assert(texF32.count() == 16)
+  assert(texMeta.count() == 8)
+  assert(texMeta[0] == 0 && texMeta[1] == 2 && texMeta[2] == 1 && texMeta[3] == 1)
+  assert(texMeta[4] == 8 && texMeta[5] == 2 && texMeta[6] == 1 && texMeta[7] == 0)
+  assert(/std/math/abs(texF32[8] - 0.25f32) < 1.0e-5f32)
+}
+
+[test effects(heap_alloc, gpu_dispatch) return<void>]
+test_gpu_uv_grid_and_normal_ripple_render() {
+  [RenderScene] sc{build_uv_quad_test_scene(32)}
+  [RenderConfig] cfg{RenderConfig{
+    [width] 32, [height] 32, [spp] 2, [maxBounces] 2, [baseSeed] 42u64
+  }}
+  [RenderFilm] film{render_scene_to_film_gpu(sc, cfg)}
+
+  // Sample centers of the 4 quadrants: TL (amber), TR (teal), BL (cobalt), BR (crimson).
+  [Vec3] aTL{test_pixel_albedo(film, 8, 8)}
+  [Vec3] aTR{test_pixel_albedo(film, 23, 8)}
+  [Vec3] aBL{test_pixel_albedo(film, 8, 23)}
+  [Vec3] aBR{test_pixel_albedo(film, 23, 23)}
+  assert(vec3_dist(aTL, aTR) > 0.25f32)
+  assert(vec3_dist(aTL, aBL) > 0.25f32)
+  assert(vec3_dist(aTL, aBR) > 0.25f32)
+  assert(vec3_dist(aTR, aBR) > 0.25f32)
+
+  // Beauty AOV should also reflect distinct quadrant colors.
+  [Vec3] bTL{film_pixel_rgb(film, 8, 8)}
+  [Vec3] bTR{film_pixel_rgb(film, 23, 8)}
+  [Vec3] bBL{film_pixel_rgb(film, 8, 23)}
+  [Vec3] bBR{film_pixel_rgb(film, 23, 23)}
+  assert(vec3_dist(bTL, bTR) > 0.1f32)
+  assert(vec3_dist(bTL, bBL) > 0.1f32)
+  assert(vec3_dist(bTL, bBR) > 0.1f32)
+
+  // Normal AOV should show ripple perturbation (non-constant XY deviation from flat (0,0,1)).
+  [f32 mut] maxDevXY{0.0f32}
+  for([i32 mut] y{6}; y < 26; ++y) {
+    for([i32 mut] x{6}; x < 26; ++x) {
+      [Vec3] n{test_pixel_normal(film, x, y)}
+      [f32] dev{/std/math/sqrt(n.x * n.x + n.y * n.y)}
+      if(dev > maxDevXY) { maxDevXY = dev }
+    }
+  }
+  assert(maxDevXY > 0.08f32)
+}
+
+[test effects(heap_alloc) return<void>]
+test_ljus_scene_texture_roundtrip() {
+  [RenderScene] sc{build_uv_quad_test_scene(8)}
+  [String] json{ljus_serialize_scene(sc)}
+  [LjusSceneLoadResult] loaded{ljus_deserialize_scene(json.view())}
+  assert(loaded.ok)
+  assert(loaded.scene.textures.count() == 2)
+  assert(loaded.scene.textures[0].width == 8 && loaded.scene.textures[0].height == 8)
+  assert(loaded.scene.textures[0].isSrgb)
+  assert(!loaded.scene.textures[1].isSrgb)
+  assert(loaded.scene.textures[0].rgbaF32.count() == 256)
+  assert(loaded.scene.matMeta[0].albedoTexId == 0)
+  assert(loaded.scene.matMeta[0].normalTexId == 1)
+  assert(loaded.scene.matMeta[0].roughnessTexId == -1)
+}

@@ -13,6 +13,7 @@ import<"../render/spectrum.prime">
 import<"../render/bvh_cwbvh.prime">
 import<"../render/bsdf_layered.prime">
 import<"../render/gpu_env_dof.prime">
+import<"../render/gpu_textures.prime">
 import<"../render/integrator_wavefront.prime">
 
 [public struct]
@@ -141,6 +142,9 @@ lj_w_material([/std/json/Writer mut] w, [OpenPbrMaterial] mat, [RenderMaterialMe
   w.key("glassPreset"); w.intValue(convert<i64>(lj_glass_id(meta.glassPreset)))
   w.key("mediumPriority"); w.intValue(convert<i64>(meta.mediumPriority))
   w.key("absorptionSigma"); lj_w_vec3(w, meta.absorptionSigma)
+  w.key("albedoTexId"); w.intValue(convert<i64>(meta.albedoTexId))
+  w.key("roughnessTexId"); w.intValue(convert<i64>(meta.roughnessTexId))
+  w.key("normalTexId"); w.intValue(convert<i64>(meta.normalTexId))
   w.endObject()
   w.endObject()
 }
@@ -189,6 +193,9 @@ lj_r_material([/std/json/Document] doc, [i32] node, [RenderScene mut] sc) {
     meta.glassPreset = lj_glass_from_id(doc.asI32Or(doc.get(mNode, "glassPreset"), 0))
     meta.mediumPriority = doc.asI32Or(doc.get(mNode, "mediumPriority"), meta.mediumPriority)
     meta.absorptionSigma = lj_r_vec3(doc, doc.get(mNode, "absorptionSigma"), meta.absorptionSigma)
+    meta.albedoTexId = doc.asI32Or(doc.get(mNode, "albedoTexId"), -1)
+    meta.roughnessTexId = doc.asI32Or(doc.get(mNode, "roughnessTexId"), -1)
+    meta.normalTexId = doc.asI32Or(doc.get(mNode, "normalTexId"), -1)
   }
   scene_add_material(sc, mat, meta)
 }
@@ -254,6 +261,36 @@ ljus_serialize_scene([RenderScene] sc) {
   w.key("power"); w.f64Value(convert<f64>(sc.collimatedBeam.power))
   w.key("beamScatterSigma"); w.f64Value(convert<f64>(sc.collimatedBeam.beamScatterSigma))
   w.endObject()
+
+  // Textures (GPU 2D UV atlas)
+  w.key("textures"); w.beginArray()
+  for([i32 mut] ti{0}; ti < sc.textures.count(); ++ti) {
+    [Texture2D] tex{sc.textures[ti]}
+    w.beginObject()
+    w.key("width"); w.intValue(convert<i64>(tex.width))
+    w.key("height"); w.intValue(convert<i64>(tex.height))
+    w.key("isSrgb"); w.boolValue(tex.isSrgb)
+    w.key("name"); w.stringValue(tex.name.view())
+    [i32] npx{tex.width * tex.height}
+    if(npx > 0 && npx <= 65536 && tex.rgbaF32.count() >= npx * 4) {
+      w.key("rgba8"); w.beginArray()
+      for([i32 mut] pi{0}; pi < npx * 4; ++pi) {
+        [i32] q{/std/math/clamp(convert<i32>(/std/math/floor(tex.rgbaF32[pi] * 255.0f32 + 0.5f32)), 0, 255)}
+        w.intValue(convert<i64>(q))
+      }
+      w.endArray()
+    } else {
+      if(npx > 0 && tex.rgbaF32.count() >= npx * 4) {
+        w.key("rgbaF32"); w.beginArray()
+        for([i32 mut] pi{0}; pi < npx * 4; ++pi) {
+          w.f64Value(convert<f64>(tex.rgbaF32[pi]))
+        }
+        w.endArray()
+      }
+    }
+    w.endObject()
+  }
+  w.endArray()
 
   // Materials
   w.key("materials"); w.beginArray()
@@ -416,6 +453,37 @@ ljus_deserialize_scene([StringView] jsonText) {
     sc.collimatedBeam.halfHeightV = lj_r_f32(doc, doc.get(bNode, "halfHeightV"), sc.collimatedBeam.halfHeightV)
     sc.collimatedBeam.power = lj_r_f32(doc, doc.get(bNode, "power"), sc.collimatedBeam.power)
     sc.collimatedBeam.beamScatterSigma = lj_r_f32(doc, doc.get(bNode, "beamScatterSigma"), sc.collimatedBeam.beamScatterSigma)
+  }
+
+  // Textures (GPU 2D UV atlas)
+  [i32] texsNode{doc.get(root, "textures")}
+  if(doc.isArray(texsNode)) {
+    for([i32 mut] ti{0}; ti < doc.count(texsNode); ++ti) {
+      [i32] tn{doc.at(texsNode, ti)}
+      if(doc.isObject(tn)) {
+        [Texture2D mut] tex{Texture2D{}}
+        tex.width = doc.asI32Or(doc.get(tn, "width"), 0)
+        tex.height = doc.asI32Or(doc.get(tn, "height"), 0)
+        tex.isSrgb = lj_r_bool(doc, doc.get(tn, "isSrgb"), true)
+        [i32] nNode{doc.get(tn, "name")}
+        if(doc.isString(nNode)) { tex.name = lj_str(doc.text(nNode)) }
+        [i32] r8Node{doc.get(tn, "rgba8")}
+        [i32] rfNode{doc.get(tn, "rgbaF32")}
+        if(doc.isArray(r8Node) && doc.count(r8Node) > 0) {
+          [f32] inv255{1.0f32 / 255.0f32}
+          for([i32 mut] pi{0}; pi < doc.count(r8Node); ++pi) {
+            tex.rgbaF32.push(convert<f32>(/std/math/clamp(doc.asI32Or(doc.at(r8Node, pi), 0), 0, 255)) * inv255)
+          }
+        } else {
+          if(doc.isArray(rfNode) && doc.count(rfNode) > 0) {
+            for([i32 mut] pi{0}; pi < doc.count(rfNode); ++pi) {
+              tex.rgbaF32.push(convert<f32>(doc.asF64Or(doc.at(rfNode, pi), 0.0)))
+            }
+          }
+        }
+        sc.textures.push(tex)
+      }
+    }
   }
 
   // Materials

@@ -1,0 +1,228 @@
+// GPU 2D UV Texture Atlas (Albedo, Roughness & Normal Maps).
+// Pure domain module (zero /std/ui/* or FFI imports) so primec --test runs on the VM.
+import /std/collections/*
+import /std/math/*
+import /std/text/*
+import /std/text/view/*
+import<"../io/exr.prime">
+
+[public struct]
+Texture2D() {
+  [public i32] width{0}
+  [public i32] height{0}
+  [public vector<f32>] rgbaF32{vector<f32>()}
+  [public bool] isSrgb{true}
+  [public String] name{""}
+}
+
+[private return<f32> effects(none)]
+tex_srgb_to_linear([f32] cIn) {
+  [f32] c{/std/math/clamp(cIn, 0.0f32, 1.0f32)}
+  if(c <= 0.04045f32) { return(c / 12.92f32) }
+  return(/std/math/pow((c + 0.055f32) / 1.055f32, 2.4f32))
+}
+
+[private return<String> effects(heap_alloc)]
+tex_copy_str([String] s) {
+  [mut] out{String{}}
+  out.appendBytes(s.view().data, s.view().count())
+  return(out)
+}
+
+[private return<String> effects(heap_alloc)]
+tex_from_view([StringView] v) {
+  [mut] out{String{}}
+  out.appendBytes(v.data, v.count())
+  return(out)
+}
+
+[public return<Texture2D> effects(heap_alloc)]
+texture2d_from_rgba8(
+  [vector<u8>] rgba, [i32] width, [i32] height, [bool] isSrgb, [String] name
+) {
+  [Texture2D mut] tex{Texture2D{}}
+  if(width <= 0 || height <= 0) {
+    tex.name = tex_copy_str(name)
+    tex.isSrgb = isSrgb
+    return(tex)
+  }
+  tex.width = width
+  tex.height = height
+  tex.isSrgb = isSrgb
+  tex.name = tex_copy_str(name)
+  [i32] count{width * height}
+  [f32] inv255{1.0f32 / 255.0f32}
+  for([i32 mut] i{0}; i < count; ++i) {
+    [i32] base{i * 4}
+    [f32] r0{if(base + 0 < rgba.count()) { convert<f32>(convert<i32>(rgba[base + 0])) * inv255 } else { 0.0f32 }}
+    [f32] g0{if(base + 1 < rgba.count()) { convert<f32>(convert<i32>(rgba[base + 1])) * inv255 } else { 0.0f32 }}
+    [f32] b0{if(base + 2 < rgba.count()) { convert<f32>(convert<i32>(rgba[base + 2])) * inv255 } else { 0.0f32 }}
+    [f32] a0{if(base + 3 < rgba.count()) { convert<f32>(convert<i32>(rgba[base + 3])) * inv255 } else { 1.0f32 }}
+    tex.rgbaF32.push(if(isSrgb) { tex_srgb_to_linear(r0) } else { r0 })
+    tex.rgbaF32.push(if(isSrgb) { tex_srgb_to_linear(g0) } else { g0 })
+    tex.rgbaF32.push(if(isSrgb) { tex_srgb_to_linear(b0) } else { b0 })
+    tex.rgbaF32.push(a0)
+  }
+  return(tex)
+}
+
+[public return<Texture2D> effects(heap_alloc)]
+texture2d_from_exr_image([ExrImage] img, [String] name) {
+  [Texture2D mut] tex{Texture2D{}}
+  tex.isSrgb = false
+  tex.name = tex_copy_str(name)
+  if(img.width <= 0 || img.height <= 0) { return(tex) }
+  tex.width = img.width
+  tex.height = img.height
+  [i32] chR{exr_find_channel(img, "R")}
+  [i32] chG{exr_find_channel(img, "G")}
+  [i32] chB{exr_find_channel(img, "B")}
+  [i32] chA{exr_find_channel(img, "A")}
+  [i32] count{img.width * img.height}
+  for([i32 mut] i{0}; i < count; ++i) {
+    [f32] r{if(chR >= 0 && i < img.channels[chR].pixels.count()) { img.channels[chR].pixels[i] } else { 0.0f32 }}
+    [f32] g{if(chG >= 0 && i < img.channels[chG].pixels.count()) { img.channels[chG].pixels[i] } else { 0.0f32 }}
+    [f32] b{if(chB >= 0 && i < img.channels[chB].pixels.count()) { img.channels[chB].pixels[i] } else { 0.0f32 }}
+    [f32] a{if(chA >= 0 && i < img.channels[chA].pixels.count()) { img.channels[chA].pixels[i] } else { 1.0f32 }}
+    tex.rgbaF32.push(r)
+    tex.rgbaF32.push(g)
+    tex.rgbaF32.push(b)
+    tex.rgbaF32.push(a)
+  }
+  return(tex)
+}
+
+// Crisp 4-quadrant colored UV calibration grid (warm amber, teal, cobalt, crimson tiles
+// with alternating sub-tiles and thin white/dark grid lines).
+[public return<Texture2D> effects(heap_alloc)]
+make_procedural_uv_grid_texture([i32] width, [i32] height) {
+  [Texture2D mut] tex{Texture2D{}}
+  [i32] w{/std/math/max(1, width)}
+  [i32] h{/std/math/max(1, height)}
+  tex.width = w
+  tex.height = h
+  tex.isSrgb = true
+  tex.name = tex_from_view("procedural_uv_grid")
+  for([i32 mut] y{0}; y < h; ++y) {
+    [f32] v{(convert<f32>(y) + 0.5f32) / convert<f32>(h)}
+    for([i32 mut] x{0}; x < w; ++x) {
+      [f32] u{(convert<f32>(x) + 0.5f32) / convert<f32>(w)}
+      [bool] right{u >= 0.5f32}
+      [bool] bottom{v >= 0.5f32}
+      [f32 mut] r{0.0f32}; [f32 mut] g{0.0f32}; [f32 mut] b{0.0f32}
+      if(!right && !bottom) {
+        // Warm amber
+        r = 0.90f32; g = 0.52f32; b = 0.09f32
+      } else {
+        if(right && !bottom) {
+          // Teal
+          r = 0.06f32; g = 0.62f32; b = 0.56f32
+        } else {
+          if(!right && bottom) {
+            // Cobalt
+            r = 0.12f32; g = 0.30f32; b = 0.85f32
+          } else {
+            // Crimson
+            r = 0.82f32; g = 0.11f32; b = 0.18f32
+          }
+        }
+      }
+      // Subtle 8x8 sub-checker modulation within each quadrant.
+      [i32] subU{convert<i32>(/std/math/floor(u * 8.0f32))}
+      [i32] subV{convert<i32>(/std/math/floor(v * 8.0f32))}
+      [i32] subSum{subU + subV}
+      if(subSum - (subSum / 2) * 2 != 0) {
+        r = r * 0.72f32; g = g * 0.72f32; b = b * 0.72f32
+      }
+      // Thin grid lines on quadrant boundaries and sub-cells.
+      [f32] fu{u * 8.0f32 - /std/math/floor(u * 8.0f32)}
+      [f32] fv{v * 8.0f32 - /std/math/floor(v * 8.0f32)}
+      [bool] onBorder{u < 0.02f32 || u > 0.98f32 || v < 0.02f32 || v > 0.98f32}
+      [bool] onCross{/std/math/abs(u - 0.5f32) < 0.015f32 || /std/math/abs(v - 0.5f32) < 0.015f32}
+      [bool] onMinor{fu < 0.06f32 || fu > 0.94f32 || fv < 0.06f32 || fv > 0.94f32}
+      if(onBorder || onCross) {
+        r = 0.95f32; g = 0.95f32; b = 0.95f32
+      } else {
+        if(onMinor) {
+          r = r * 0.25f32; g = g * 0.25f32; b = b * 0.25f32
+        }
+      }
+      tex.rgbaF32.push(r)
+      tex.rgbaF32.push(g)
+      tex.rgbaF32.push(b)
+      tex.rgbaF32.push(1.0f32)
+    }
+  }
+  return(tex)
+}
+
+// Tangent-space normal map with concentric ripple waves encoded in [0, 1].
+[public return<Texture2D> effects(heap_alloc)]
+make_procedural_normal_ripple_texture([i32] width, [i32] height) {
+  [Texture2D mut] tex{Texture2D{}}
+  [i32] w{/std/math/max(1, width)}
+  [i32] h{/std/math/max(1, height)}
+  tex.width = w
+  tex.height = h
+  tex.isSrgb = false
+  tex.name = tex_from_view("procedural_normal_ripple")
+  [f32] freq{34.0f32}
+  [f32] amp{0.55f32}
+  for([i32 mut] y{0}; y < h; ++y) {
+    [f32] v{(convert<f32>(y) + 0.5f32) / convert<f32>(h)}
+    [f32] dy{v - 0.5f32}
+    for([i32 mut] x{0}; x < w; ++x) {
+      [f32] u{(convert<f32>(x) + 0.5f32) / convert<f32>(w)}
+      [f32] dx{u - 0.5f32}
+      [f32] r{/std/math/sqrt(dx * dx + dy * dy)}
+      [f32 mut] nx{0.0f32}; [f32 mut] ny{0.0f32}; [f32 mut] nz{1.0f32}
+      if(r > 1.0e-5f32) {
+        [f32] slope{amp * /std/math/cos(r * freq) * /std/math/max(0.0f32, 1.0f32 - r * 1.4f32)}
+        [f32] ux{dx / r}; [f32] uy{dy / r}
+        nx = -ux * slope
+        ny = -uy * slope
+        nz = 1.0f32
+        [f32] invL{1.0f32 / /std/math/sqrt(nx * nx + ny * ny + nz * nz)}
+        nx = nx * invL; ny = ny * invL; nz = nz * invL
+      }
+      tex.rgbaF32.push(/std/math/clamp(nx * 0.5f32 + 0.5f32, 0.0f32, 1.0f32))
+      tex.rgbaF32.push(/std/math/clamp(ny * 0.5f32 + 0.5f32, 0.0f32, 1.0f32))
+      tex.rgbaF32.push(/std/math/clamp(nz * 0.5f32 + 0.5f32, 0.0f32, 1.0f32))
+      tex.rgbaF32.push(1.0f32)
+    }
+  }
+  return(tex)
+}
+
+// Packs all textures contiguously into texF32Out (4 floats/texel) and texMetaI32Out
+// (stride 4: [floatOffset, width, height, flags]). Pads empty outputs with [0,0,0,1] / [0,0,0,0].
+[public return<void> effects(heap_alloc)]
+build_gpu_texture_atlas(
+  [vector<Texture2D>] textures,
+  [vector<f32> mut] texF32Out,
+  [vector<i32> mut] texMetaI32Out
+) {
+  texF32Out.clear()
+  texMetaI32Out.clear()
+  for([i32 mut] ti{0}; ti < textures.count(); ++ti) {
+    [Texture2D] tex{textures[ti]}
+    [i32] floatOffset{texF32Out.count()}
+    [i32] w{/std/math/max(0, tex.width)}
+    [i32] h{/std/math/max(0, tex.height)}
+    [i32] flags{if(tex.isSrgb) { 1 } else { 0 }}
+    texMetaI32Out.push(floatOffset)
+    texMetaI32Out.push(w)
+    texMetaI32Out.push(h)
+    texMetaI32Out.push(flags)
+    [i32] expected{w * h * 4}
+    for([i32 mut] i{0}; i < expected; ++i) {
+      texF32Out.push(if(i < tex.rgbaF32.count()) { tex.rgbaF32[i] } else { if(i - (i / 4) * 4 == 3) { 1.0f32 } else { 0.0f32 } })
+    }
+  }
+  if(texF32Out.count() == 0) {
+    texF32Out.push(0.0f32); texF32Out.push(0.0f32); texF32Out.push(0.0f32); texF32Out.push(1.0f32)
+  }
+  if(texMetaI32Out.count() == 0) {
+    texMetaI32Out.push(0); texMetaI32Out.push(0); texMetaI32Out.push(0); texMetaI32Out.push(0)
+  }
+}
