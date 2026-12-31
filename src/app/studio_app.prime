@@ -8,6 +8,7 @@ import /std/ui/canvas/*
 import /std/ui/native/*
 import<"../math/mat4.prime">
 import<"../gfx/viewport.prime">
+import<"../io/ljus_scene.prime">
 import<"../io/scene_helpers.prime">
 import<"../render/bvh_cwbvh.prime">
 import<"../render/gpu_env_dof.prime">
@@ -58,9 +59,21 @@ LjusApp() {
   [public i32 mut] blitQuadToken{0i32}
   [public bool mut] previewDirty{true}
 
+  // Live .ljus file-watch sync state
+  [public String mut] watchedFilePath{stringFrom("")}
+  [public u64 mut] watchHandle{0u64}
+  [public bool mut] liveSyncEnabled{true}
+  [public u64 mut] lastLoadedFileHash{0u64}
+
+  // Selected material inspector state
+  [public i32 mut] selectedMatId{-1}
+
   // Camera drag state
   [public bool mut] dragging{false}
   [public bool mut] panDrag{false}
+  [public bool mut] maybeClickPick{false}
+  [public f64 mut] dragStartX{0.0}
+  [public f64 mut] dragStartY{0.0}
   [public f64 mut] lastMouseX{0.0}
   [public f64 mut] lastMouseY{0.0}
   [public i32 mut] winW{1280}
@@ -77,8 +90,35 @@ LjusApp() {
     this.loadPreset("atelier")
   }
 
+  [public mut effects(ffi)]
+  stopWatching() {
+    if(this.watchHandle != 0u64) {
+      ps_ui_folder_unwatch(this.watchHandle)
+      this.watchHandle = 0u64
+    }
+  }
+
+  [public mut effects(heap_alloc, ffi)]
+  startWatching([String] filePath) {
+    this.stopWatching()
+    if(this.isHeadless || !this.liveSyncEnabled || filePath.view().count() == 0) { return() }
+    [String] parentDir{studio_parent_dir(filePath.view())}
+    if(parentDir.view().count() > 0) {
+      this.watchHandle = ps_ui_folder_watch(parentDir)
+    }
+  }
+
+  [public mut effects(ffi)]
+  shutdown() {
+    this.stopWatching()
+  }
+
   [public mut effects(heap_alloc, ffi)]
   loadPreset([StringView] key) {
+    this.stopWatching()
+    this.watchedFilePath = stringFrom("")
+    this.lastLoadedFileHash = 0u64
+    this.selectedMatId = -1
     [StudioMetrics] m{studio_compute_metrics(convert<f64>(this.winW), convert<f64>(this.winH), this.showInspector)}
     [f32] asp{convert<f32>(m.vpW / /std/math/max(1.0f64, m.vpH))}
     this.scene = build_ljus_preset_scene(key, asp)
@@ -106,10 +146,78 @@ LjusApp() {
       this.presetKey = stringFrom("")
       this.sceneTitle = stringFrom("Custom Scene")
       this.currentPath = res.path
+      this.selectedMatId = -1
       this.sceneEpoch = this.sceneEpoch + 1
       this.previewDirty = true
       ljus_render_reset(this.renderCtrl, this.renderBuf)
+      if(ljus_ends_with_ci(res.path.view(), ".ljus")) {
+        [String] text{ps_ui_read_text(res.path)}
+        this.watchedFilePath = res.path
+        this.lastLoadedFileHash = studio_fnv1a_hash(text.view())
+        this.startWatching(res.path)
+      } else {
+        this.stopWatching()
+        this.watchedFilePath = stringFrom("")
+        this.lastLoadedFileHash = 0u64
+      }
     }
+  }
+
+  [public mut effects(heap_alloc, ffi)]
+  reloadWatchedScene() {
+    if(!this.liveSyncEnabled || this.watchedFilePath.view().count() == 0) { return() }
+    [String] text{ps_ui_read_text(this.watchedFilePath)}
+    if(text.view().count() == 0) { return() }
+    [u64] newHash{studio_fnv1a_hash(text.view())}
+    if(newHash == this.lastLoadedFileHash) { return() }
+    [StudioMetrics] m{studio_compute_metrics(convert<f64>(this.winW), convert<f64>(this.winH), this.showInspector)}
+    [f32] asp{convert<f32>(m.vpW / /std/math/max(1.0f64, m.vpH))}
+    [LjusSceneLoadResult] loaded{ljus_deserialize_scene(text.view())}
+    if(!loaded.ok) {
+      [String mut] err{stringFrom("Live-reload skipped (invalid .ljus): ")}
+      err.appendString(loaded.error)
+      this.statusMsg = err
+      return()
+    }
+    [RenderScene mut] sc{loaded.scene}
+    sc.camera.aspect = /std/math/max(0.25f32, asp)
+    this.scene = sc
+    this.lastLoadedFileHash = newHash
+    if(this.selectedMatId >= this.scene.materials.count()) {
+      this.selectedMatId = -1
+    }
+    this.sceneEpoch = this.sceneEpoch + 1
+    this.previewDirty = true
+    ljus_render_reset(this.renderCtrl, this.renderBuf)
+    [String mut] msg{stringFrom("Live-reloaded ")}
+    msg.appendString(this.watchedFilePath)
+    this.statusMsg = msg
+  }
+
+  [public mut effects(heap_alloc)]
+  pickMaterialAt([f64] mx, [f64] my) {
+    [StudioMetrics] m{studio_compute_metrics(convert<f64>(this.winW), convert<f64>(this.winH), this.showInspector)}
+    if(mx < m.vpX || mx > m.vpX + m.vpW || my < m.vpY || my > m.vpY + m.vpH) { return() }
+    [f32] u{convert<f32>((mx - m.vpX) / /std/math/max(1.0f64, m.vpW))}
+    [f32] v{convert<f32>((my - m.vpY) / /std/math/max(1.0f64, m.vpH))}
+    [Ray] ray{render_camera_ray(this.scene.camera, u, v)}
+    [RayHit] hit{cwbvh_tlas_intersect_closest(this.scene.tlas, ray, 1.0e-3f32, 1.0e20f32)}
+    if(hit.hit && hit.materialId >= 0 && hit.materialId < this.scene.materials.count()) {
+      this.selectedMatId = hit.materialId
+      [String mut] msg{stringFrom("Selected Material #")}
+      msg.appendI64(convert<i64>(hit.materialId))
+      this.statusMsg = msg
+    }
+  }
+
+  [private mut effects(heap_alloc)]
+  commitMaterialEdit() {
+    this.sceneEpoch = this.sceneEpoch + 1
+    this.previewDirty = true
+    ljus_render_reset(this.renderCtrl, this.renderBuf)
+    [String mut] msg{stringFrom("Updated Material #")}
+    msg.appendI64(convert<i64>(this.selectedMatId))
+    this.statusMsg = msg
   }
 
   [public mut effects(heap_alloc, ffi)]
@@ -288,6 +396,98 @@ LjusApp() {
     if(act == StudioAction.toggleDenoise) { this.prefs.denoise = !this.prefs.denoise; ljus_render_retonemap(this.renderCtrl, this.renderBuf, this.prefs); return() }
     if(act == StudioAction.toggleCaustics) { this.prefs.caustics = !this.prefs.caustics; ljus_render_reset(this.renderCtrl, this.renderBuf); return() }
 
+    // Live File-Watch Sync
+    if(act == StudioAction.reloadWatchedScene) { this.reloadWatchedScene(); return() }
+    if(act == StudioAction.toggleLiveSync) {
+      this.liveSyncEnabled = !this.liveSyncEnabled
+      if(this.liveSyncEnabled && this.watchedFilePath.view().count() > 0) {
+        this.startWatching(this.watchedFilePath)
+        this.statusMsg = stringFrom("Live Sync enabled")
+      } else {
+        this.stopWatching()
+        this.statusMsg = stringFrom("Live Sync paused")
+      }
+      return()
+    }
+
+    // AOV Channel Switcher (never resets SPP accumulation!)
+    if(act == StudioAction.aovBeauty) { this.prefs.aovMode = 0; ljus_render_retonemap(this.renderCtrl, this.renderBuf, this.prefs); this.statusMsg = stringFrom("AOV: Beauty"); return() }
+    if(act == StudioAction.aovCaustics) { this.prefs.aovMode = 1; ljus_render_retonemap(this.renderCtrl, this.renderBuf, this.prefs); this.statusMsg = stringFrom("AOV: Caustics"); return() }
+    if(act == StudioAction.aovAlbedo) { this.prefs.aovMode = 2; ljus_render_retonemap(this.renderCtrl, this.renderBuf, this.prefs); this.statusMsg = stringFrom("AOV: Albedo"); return() }
+    if(act == StudioAction.aovNormal) { this.prefs.aovMode = 3; ljus_render_retonemap(this.renderCtrl, this.renderBuf, this.prefs); this.statusMsg = stringFrom("AOV: Normal"); return() }
+    if(act == StudioAction.aovDepth) { this.prefs.aovMode = 4; ljus_render_retonemap(this.renderCtrl, this.renderBuf, this.prefs); this.statusMsg = stringFrom("AOV: Depth"); return() }
+    if(act == StudioAction.aovVariance) { this.prefs.aovMode = 5; ljus_render_retonemap(this.renderCtrl, this.renderBuf, this.prefs); this.statusMsg = stringFrom("AOV: Variance Heatmap"); return() }
+
+    // Selected Material Inspector edits
+    if(act == StudioAction.clearSelectedMat) { this.selectedMatId = -1; this.statusMsg = stringFrom("Cleared material selection"); return() }
+    [i32] mid{this.selectedMatId}
+    if(mid >= 0 && mid < this.scene.materials.count()) {
+      if(act == StudioAction.matSwatchIvory) { studio_apply_material_swatch(this.scene, mid, 0); this.commitMaterialEdit(); return() }
+      if(act == StudioAction.matSwatchGold) { studio_apply_material_swatch(this.scene, mid, 1); this.commitMaterialEdit(); return() }
+      if(act == StudioAction.matSwatchEmerald) { studio_apply_material_swatch(this.scene, mid, 2); this.commitMaterialEdit(); return() }
+      if(act == StudioAction.matSwatchSapphire) { studio_apply_material_swatch(this.scene, mid, 3); this.commitMaterialEdit(); return() }
+      if(act == StudioAction.matSwatchRuby) { studio_apply_material_swatch(this.scene, mid, 4); this.commitMaterialEdit(); return() }
+      if(act == StudioAction.matSwatchObsidian) { studio_apply_material_swatch(this.scene, mid, 5); this.commitMaterialEdit(); return() }
+      if(act == StudioAction.matMetalDec) {
+        [OpenPbrMaterial mut] mt{this.scene.materials[mid]}
+        mt.baseMetalness = /std/math/max(0.0f32, mt.baseMetalness - 0.25f32)
+        this.scene.materials[mid] = mt
+        this.commitMaterialEdit(); return()
+      }
+      if(act == StudioAction.matMetalInc) {
+        [OpenPbrMaterial mut] mt{this.scene.materials[mid]}
+        mt.baseMetalness = /std/math/min(1.0f32, mt.baseMetalness + 0.25f32)
+        this.scene.materials[mid] = mt
+        this.commitMaterialEdit(); return()
+      }
+      if(act == StudioAction.matRoughDec) {
+        [OpenPbrMaterial mut] mt{this.scene.materials[mid]}
+        mt.specularRoughness = /std/math/max(0.01f32, mt.specularRoughness - 0.05f32)
+        this.scene.materials[mid] = mt
+        this.commitMaterialEdit(); return()
+      }
+      if(act == StudioAction.matRoughInc) {
+        [OpenPbrMaterial mut] mt{this.scene.materials[mid]}
+        mt.specularRoughness = /std/math/min(1.0f32, mt.specularRoughness + 0.05f32)
+        this.scene.materials[mid] = mt
+        this.commitMaterialEdit(); return()
+      }
+      if(act == StudioAction.matGlassCycle) {
+        studio_cycle_material_glass(this.scene, mid)
+        this.commitMaterialEdit(); return()
+      }
+      if(act == StudioAction.matThinFilmToggle) {
+        [OpenPbrMaterial mut] mt{this.scene.materials[mid]}
+        if(mt.thinFilmWeight > 0.1f32) { mt.thinFilmWeight = 0.0f32 } else { mt.thinFilmWeight = 1.0f32 }
+        this.scene.materials[mid] = mt
+        this.commitMaterialEdit(); return()
+      }
+      if(act == StudioAction.matThinFilmDec) {
+        [OpenPbrMaterial mut] mt{this.scene.materials[mid]}
+        mt.thinFilmThicknessNm = /std/math/max(60.0f32, mt.thinFilmThicknessNm - 60.0f32)
+        this.scene.materials[mid] = mt
+        this.commitMaterialEdit(); return()
+      }
+      if(act == StudioAction.matThinFilmInc) {
+        [OpenPbrMaterial mut] mt{this.scene.materials[mid]}
+        mt.thinFilmThicknessNm = /std/math/min(1500.0f32, mt.thinFilmThicknessNm + 60.0f32)
+        this.scene.materials[mid] = mt
+        this.commitMaterialEdit(); return()
+      }
+      if(act == StudioAction.matEmitDec) {
+        [OpenPbrMaterial mut] mt{this.scene.materials[mid]}
+        mt.emissionLuminance = /std/math/max(0.0f32, mt.emissionLuminance - 1.0f32)
+        this.scene.materials[mid] = mt
+        this.commitMaterialEdit(); return()
+      }
+      if(act == StudioAction.matEmitInc) {
+        [OpenPbrMaterial mut] mt{this.scene.materials[mid]}
+        mt.emissionLuminance = /std/math/min(50.0f32, mt.emissionLuminance + 1.0f32)
+        this.scene.materials[mid] = mt
+        this.commitMaterialEdit(); return()
+      }
+    }
+
     // File Dialogs
     if(act == StudioAction.openScene) {
       [String] path{ps_ui_open_panel("Open Ljus Scene (.ljus) or Wavefront OBJ (.obj)")}
@@ -395,7 +595,8 @@ LjusApp() {
     studio_draw_ui(
       this.canvas, m, this.hits, this.scene, this.sceneTitle, this.presetKey,
       this.raytracedMode, this.showInspector, this.prefs, this.renderCtrl.region,
-      this.renderCtrl.previewW, this.renderCtrl.previewH, this.statusMsg
+      this.renderCtrl.previewW, this.renderCtrl.previewH,
+      this.liveSyncEnabled, this.selectedMatId, this.statusMsg
     )
     this.canvas.end()
   }

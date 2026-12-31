@@ -25,6 +25,17 @@ import<"./studio_state.prime">
 [private return<u64> effects(none)] c_status_ok_tx() { return(0x7CE3B0FFu64) }
 
 [private return<void> effects(heap_alloc)]
+ui_swatch(
+  [Canvas mut] canvas, [vector<StudioHitRect> mut] hits,
+  [f64] x, [f64] y, [f64] w, [f64] h,
+  [u64] color, [StudioAction] action
+) {
+  canvas.fillRect(x, y, w, h, 4.0, color)
+  canvas.strokeRect(x, y, w, h, 4.0, 1.0, c_border())
+  hits.push(StudioHitRect{[rect] StudioRect{[x] x, [y] y, [w] w, [h] h}, [action] action})
+}
+
+[private return<void> effects(heap_alloc)]
 ui_button(
   [Canvas mut] canvas, [vector<StudioHitRect> mut] hits,
   [f64] x, [f64] y, [f64] w, [f64] h,
@@ -94,6 +105,8 @@ studio_draw_ui(
   [StudioPrefs] prefs,
   [RenderRegionState] reg,
   [i32] previewW, [i32] previewH,
+  [bool] liveSyncEnabled,
+  [i32] selectedMatId,
   [String] statusMsg
 ) {
   hits = vector<StudioHitRect>()
@@ -178,96 +191,153 @@ studio_draw_ui(
     canvas.strokeRect(m.inspX, m.inspY, m.inspectorW, m.inspH, 0.0, 1.0, c_border())
     [f64] cx{m.inspX + 10.0}
     [f64] cw{m.inspectorW - 20.0}
-    [f64] halfW{(cw - 28.0) * 0.5}
-    [f64 mut] cy{m.inspY + 10.0}
+    [f64] px0{cx + 10.0}
+    [f64] rw{cw - 20.0}
+    [f64] halfW{(rw - 4.0) * 0.5}
+    [f64] px1{px0 + halfW + 4.0}
+    [f64 mut] cy{m.inspY + 6.0}
+    [bool] hasMat{selectedMatId >= 0 && selectedMatId < sc.materials.count() && selectedMatId < sc.matMeta.count()}
+
+    // 0. AOV CHANNEL bar (compact 1-row, 6 pills)
+    [f64] aCardH{48.0}
+    ui_card(canvas, cx, cy, cw, aCardH, "AOV CHANNEL")
+    [f64] abW{(rw - 15.0) / 6.0}
+    [f64] apy{cy + 22.0}
+    ui_button(canvas, hits, px0, apy, abW, 20.0, "Bty", StudioAction.aovBeauty, prefs.aovMode == 0, false)
+    ui_button(canvas, hits, px0 + (abW + 3.0), apy, abW, 20.0, "Cst", StudioAction.aovCaustics, prefs.aovMode == 1, false)
+    ui_button(canvas, hits, px0 + (abW + 3.0) * 2.0, apy, abW, 20.0, "Alb", StudioAction.aovAlbedo, prefs.aovMode == 2, false)
+    ui_button(canvas, hits, px0 + (abW + 3.0) * 3.0, apy, abW, 20.0, "Nrm", StudioAction.aovNormal, prefs.aovMode == 3, false)
+    ui_button(canvas, hits, px0 + (abW + 3.0) * 4.0, apy, abW, 20.0, "Dep", StudioAction.aovDepth, prefs.aovMode == 4, false)
+    ui_button(canvas, hits, px0 + (abW + 3.0) * 5.0, apy, abW, 20.0, "Var", StudioAction.aovVariance, prefs.aovMode == 5, false)
+    cy = cy + aCardH + 6.0
+
+    // 0b. SELECTED MATERIAL card (shown when a surface is click-picked)
+    if(hasMat) {
+      [f64] mCardH{164.0}
+      [String mut] mTitle{stringFrom("SELECTED MATERIAL #")}
+      mTitle.appendI64(convert<i64>(selectedMatId))
+      ui_card(canvas, cx, cy, cw, mCardH, mTitle)
+      ui_button(canvas, hits, cx + cw - 30.0, cy + 5.0, 20.0, 16.0, "x", StudioAction.clearSelectedMat, false, false)
+
+      [OpenPbrMaterial] sm{sc.materials[selectedMatId]}
+      [RenderMaterialMeta] smMeta{sc.matMeta[selectedMatId]}
+
+      [f64] swW{(rw - 20.0) / 6.0}
+      [f64] swY{cy + 24.0}
+      ui_swatch(canvas, hits, px0, swY, swW, 18.0, 0xE0D9C7FFu64, StudioAction.matSwatchIvory)
+      ui_swatch(canvas, hits, px0 + (swW + 4.0), swY, swW, 18.0, 0xF0B847FFu64, StudioAction.matSwatchGold)
+      ui_swatch(canvas, hits, px0 + (swW + 4.0) * 2.0, swY, swW, 18.0, 0x1A9E5CFFu64, StudioAction.matSwatchEmerald)
+      ui_swatch(canvas, hits, px0 + (swW + 4.0) * 3.0, swY, swW, 18.0, 0x1F4DC7FFu64, StudioAction.matSwatchSapphire)
+      ui_swatch(canvas, hits, px0 + (swW + 4.0) * 4.0, swY, swW, 18.0, 0xC21C2EFFu64, StudioAction.matSwatchRuby)
+      ui_swatch(canvas, hits, px0 + (swW + 4.0) * 5.0, swY, swW, 18.0, 0x14171CFFu64, StudioAction.matSwatchObsidian)
+
+      [f64 mut] mry{cy + 47.0}
+      ui_stepper_row(canvas, hits, px0, mry, rw, "Metalness", fmt_f32_2(sm.baseMetalness), StudioAction.matMetalDec, StudioAction.matMetalInc); mry = mry + 22.0
+      ui_stepper_row(canvas, hits, px0, mry, rw, "Roughness", fmt_f32_2(sm.specularRoughness), StudioAction.matRoughDec, StudioAction.matRoughInc); mry = mry + 22.0
+
+      [String mut] gLbl{stringFrom("Glass: ")}
+      gLbl.appendString(studio_glass_preset_label(sm, smMeta))
+      ui_button(canvas, hits, px0, mry, rw, 20.0, gLbl, StudioAction.matGlassCycle, sm.transmissionWeight >= 0.35f32 && smMeta.isGlass, false); mry = mry + 23.0
+
+      [f64] tfBtnW{rw - 56.0}
+      [String mut] tfLbl{if(sm.thinFilmWeight > 0.1f32) { stringFrom("Film ") } else { stringFrom("Film OFF ") }}
+      tfLbl.appendI64(convert<i64>(sm.thinFilmThicknessNm)); tfLbl.append("nm")
+      ui_button(canvas, hits, px0, mry, tfBtnW, 20.0, tfLbl, StudioAction.matThinFilmToggle, sm.thinFilmWeight > 0.1f32, false)
+      ui_button(canvas, hits, px0 + tfBtnW + 4.0, mry, 24.0, 20.0, "-", StudioAction.matThinFilmDec, false, false)
+      ui_button(canvas, hits, px0 + tfBtnW + 32.0, mry, 24.0, 20.0, "+", StudioAction.matThinFilmInc, false, false); mry = mry + 23.0
+
+      ui_stepper_row(canvas, hits, px0, mry, rw, "Emission", fmt_f32_2(sm.emissionLuminance), StudioAction.matEmitDec, StudioAction.matEmitInc)
+      cy = cy + mCardH + 6.0
+    }
 
     // 1. STUDIO PRESETS card
-    [f64] pCardH{134.0}
+    [f64] pCardH{if(hasMat) { 116.0 } else { 126.0 }}
+    [f64] pStep{if(hasMat) { 22.0 } else { 24.0 }}
+    [f64] pBtnH{if(hasMat) { 19.0 } else { 21.0 }}
     ui_card(canvas, cx, cy, cw, pCardH, "STUDIO PRESETS")
-    [f64] px0{cx + 12.0}
-    [f64] px1{px0 + halfW + 4.0}
-    [f64 mut] py{cy + 26.0}
-    ui_button(canvas, hits, px0, py, halfW, 22.0, "Spectral Atelier", StudioAction.presetAtelier, ljus_str_eq(presetKey.view(), "atelier"), false)
-    ui_button(canvas, hits, px1, py, halfW, 22.0, "Newton SF11 Prism", StudioAction.presetNewtonPrism, ljus_str_eq(presetKey.view(), "newton-prism"), false)
-    py = py + 26.0
-    ui_button(canvas, hits, px0, py, halfW, 22.0, "Bokeh + HDRI", StudioAction.presetBokehHdri, ljus_str_eq(presetKey.view(), "bokeh-hdri"), false)
-    ui_button(canvas, hits, px1, py, halfW, 22.0, "Glass Sphere", StudioAction.presetGlassSphere, ljus_str_eq(presetKey.view(), "glass-sphere"), false)
-    py = py + 26.0
-    ui_button(canvas, hits, px0, py, halfW, 22.0, "Cornell Box", StudioAction.presetCornellBox, ljus_str_eq(presetKey.view(), "cornell-box"), false)
-    ui_button(canvas, hits, px1, py, halfW, 22.0, "Iridescent Silk", StudioAction.presetIridescentSilk, ljus_str_eq(presetKey.view(), "iridescent-silk"), false)
-    py = py + 26.0
-    ui_button(canvas, hits, px0, py, cw - 24.0, 22.0, "Anamorphic Studio (2x Oval Bokeh)", StudioAction.presetAnamorphicStudio, ljus_str_eq(presetKey.view(), "anamorphic-studio"), false)
-    cy = cy + pCardH + 10.0
+    [f64 mut] py{cy + 23.0}
+    ui_button(canvas, hits, px0, py, halfW, pBtnH, "Spectral Atelier", StudioAction.presetAtelier, ljus_str_eq(presetKey.view(), "atelier"), false)
+    ui_button(canvas, hits, px1, py, halfW, pBtnH, "Newton SF11 Prism", StudioAction.presetNewtonPrism, ljus_str_eq(presetKey.view(), "newton-prism"), false)
+    py = py + pStep
+    ui_button(canvas, hits, px0, py, halfW, pBtnH, "Bokeh + HDRI", StudioAction.presetBokehHdri, ljus_str_eq(presetKey.view(), "bokeh-hdri"), false)
+    ui_button(canvas, hits, px1, py, halfW, pBtnH, "Glass Sphere", StudioAction.presetGlassSphere, ljus_str_eq(presetKey.view(), "glass-sphere"), false)
+    py = py + pStep
+    ui_button(canvas, hits, px0, py, halfW, pBtnH, "Cornell Box", StudioAction.presetCornellBox, ljus_str_eq(presetKey.view(), "cornell-box"), false)
+    ui_button(canvas, hits, px1, py, halfW, pBtnH, "Iridescent Silk", StudioAction.presetIridescentSilk, ljus_str_eq(presetKey.view(), "iridescent-silk"), false)
+    py = py + pStep
+    ui_button(canvas, hits, px0, py, rw, pBtnH, "Anamorphic Studio (2x Oval Bokeh)", StudioAction.presetAnamorphicStudio, ljus_str_eq(presetKey.view(), "anamorphic-studio"), false)
+    cy = cy + pCardH + 6.0
 
     // 2. OPTICAL CAMERA & BOKEH card
-    [f64] cCardH{216.0}
+    [f64] cCardH{if(hasMat) { 178.0 } else { 198.0 }}
+    [f64] cStep{if(hasMat) { 21.0 } else { 24.0 }}
     ui_card(canvas, cx, cy, cw, cCardH, "OPTICAL CAMERA & BOKEH")
-    [f64 mut] ry{cy + 28.0}
-    [f64] rw{cw - 24.0}
-    ui_stepper_row(canvas, hits, px0, ry, rw, "FOV (deg)", fmt_f32_2(sc.camera.fovYDeg), StudioAction.camFovDec, StudioAction.camFovInc); ry = ry + 26.0
-    ui_stepper_row(canvas, hits, px0, ry, rw, "Exposure (EV)", fmt_f32_2(prefs.exposure), StudioAction.exposureDec, StudioAction.exposureInc); ry = ry + 26.0
-    ui_stepper_row(canvas, hits, px0, ry, rw, "Aperture R", fmt_f32_2(sc.camera.apertureRadius), StudioAction.apertureDec, StudioAction.apertureInc); ry = ry + 26.0
-    ui_stepper_row(canvas, hits, px0, ry, rw, "Focus Dist", fmt_f32_2(sc.camera.focusDistance), StudioAction.focusDec, StudioAction.focusInc); ry = ry + 28.0
+    [f64 mut] ry{cy + 23.0}
+    ui_stepper_row(canvas, hits, px0, ry, rw, "FOV (deg)", fmt_f32_2(sc.camera.fovYDeg), StudioAction.camFovDec, StudioAction.camFovInc); ry = ry + cStep
+    ui_stepper_row(canvas, hits, px0, ry, rw, "Exposure (EV)", fmt_f32_2(prefs.exposure), StudioAction.exposureDec, StudioAction.exposureInc); ry = ry + cStep
+    ui_stepper_row(canvas, hits, px0, ry, rw, "Aperture R", fmt_f32_2(sc.camera.apertureRadius), StudioAction.apertureDec, StudioAction.apertureInc); ry = ry + cStep
+    ui_stepper_row(canvas, hits, px0, ry, rw, "Focus Dist", fmt_f32_2(sc.camera.focusDistance), StudioAction.focusDec, StudioAction.focusInc); ry = ry + cStep
 
     canvas.text(px0, ry + 13.5, 10.5, 500, c_text_dim(), TextAlign.left, "Iris")
     [f64] ix{px0 + 34.0}
     [f64] ibw{(rw - 42.0) / 3.0}
-    ui_button(canvas, hits, ix, ry, ibw, 20.0, "Circle", StudioAction.bladesCircle, sc.camera.apertureBlades < 3, false)
-    ui_button(canvas, hits, ix + ibw + 4.0, ry, ibw, 20.0, "6-Hex", StudioAction.bladesHex, sc.camera.apertureBlades == 6, false)
-    ui_button(canvas, hits, ix + (ibw + 4.0) * 2.0, ry, ibw, 20.0, "8-Oct", StudioAction.bladesOct, sc.camera.apertureBlades == 8, false)
-    ry = ry + 26.0
+    ui_button(canvas, hits, ix, ry, ibw, 19.0, "Circle", StudioAction.bladesCircle, sc.camera.apertureBlades < 3, false)
+    ui_button(canvas, hits, ix + ibw + 4.0, ry, ibw, 19.0, "6-Hex", StudioAction.bladesHex, sc.camera.apertureBlades == 6, false)
+    ui_button(canvas, hits, ix + (ibw + 4.0) * 2.0, ry, ibw, 19.0, "8-Oct", StudioAction.bladesOct, sc.camera.apertureBlades == 8, false)
+    ry = ry + cStep
 
     canvas.text(px0, ry + 13.5, 10.5, 500, c_text_dim(), TextAlign.left, "Lens")
     [f64] ax{px0 + 34.0}
     [f64] abw{(rw - 38.0) * 0.5}
-    ui_button(canvas, hits, ax, ry, abw, 20.0, "1x Sph", StudioAction.anamorphic1x, sc.camera.anamorphicRatio < 1.5f32, false)
-    ui_button(canvas, hits, ax + abw + 4.0, ry, abw, 20.0, "2x Anam", StudioAction.anamorphic2x, sc.camera.anamorphicRatio >= 1.5f32, false)
-    ry = ry + 26.0
+    ui_button(canvas, hits, ax, ry, abw, 19.0, "1x Sph", StudioAction.anamorphic1x, sc.camera.anamorphicRatio < 1.5f32, false)
+    ui_button(canvas, hits, ax + abw + 4.0, ry, abw, 19.0, "2x Anam", StudioAction.anamorphic2x, sc.camera.anamorphicRatio >= 1.5f32, false)
+    ry = ry + cStep
 
     [String] hdriLbl{if(sc.envMap.enabled) { stringFrom("Studio HDRI: ON") } else { stringFrom("Studio HDRI: OFF") }}
-    ui_button(canvas, hits, px0, ry, rw, 22.0, hdriLbl, StudioAction.toggleStudioHdri, sc.envMap.enabled, false)
-    cy = cy + cCardH + 10.0
+    ui_button(canvas, hits, px0, ry, rw, 20.0, hdriLbl, StudioAction.toggleStudioHdri, sc.envMap.enabled, false)
+    cy = cy + cCardH + 6.0
 
     // 3. INTEGRATOR & QUALITY card
-    [f64] qCardH{210.0}
+    [f64] qCardH{if(hasMat) { 166.0 } else { 190.0 }}
+    [f64] qStep{if(hasMat) { 21.0 } else { 24.0 }}
     ui_card(canvas, cx, cy, cw, qCardH, "INTEGRATOR & QUALITY")
-    ry = cy + 28.0
+    ry = cy + 23.0
     canvas.text(px0, ry + 13.5, 10.5, 500, c_text_dim(), TextAlign.left, "Preview")
     [f64] rx{px0 + 52.0}
     [f64] rbw{(rw - 56.0) * 0.5}
-    ui_button(canvas, hits, rx, ry, rbw, 20.0, "Fast 480", StudioAction.resFast, !prefs.resHd, false)
-    ui_button(canvas, hits, rx + rbw + 4.0, ry, rbw, 20.0, "HD 800", StudioAction.resHd, prefs.resHd, false)
-    ry = ry + 26.0
+    ui_button(canvas, hits, rx, ry, rbw, 19.0, "Fast 480", StudioAction.resFast, !prefs.resHd, false)
+    ui_button(canvas, hits, rx + rbw + 4.0, ry, rbw, 19.0, "HD 800", StudioAction.resHd, prefs.resHd, false)
+    ry = ry + qStep
 
     canvas.text(px0, ry + 13.5, 10.5, 500, c_text_dim(), TextAlign.left, "SPP")
     [f64] sx{px0 + 34.0}
     [f64] sbw{(rw - 46.0) * 0.25}
-    ui_button(canvas, hits, sx, ry, sbw, 20.0, "16", StudioAction.spp16, prefs.targetSpp == 16, false)
-    ui_button(canvas, hits, sx + (sbw + 4.0), ry, sbw, 20.0, "64", StudioAction.spp64, prefs.targetSpp == 64, false)
-    ui_button(canvas, hits, sx + (sbw + 4.0) * 2.0, ry, sbw, 20.0, "256", StudioAction.spp256, prefs.targetSpp == 256, false)
-    ui_button(canvas, hits, sx + (sbw + 4.0) * 3.0, ry, sbw, 20.0, "512", StudioAction.spp512, prefs.targetSpp == 512, false)
-    ry = ry + 26.0
+    ui_button(canvas, hits, sx, ry, sbw, 19.0, "16", StudioAction.spp16, prefs.targetSpp == 16, false)
+    ui_button(canvas, hits, sx + (sbw + 4.0), ry, sbw, 19.0, "64", StudioAction.spp64, prefs.targetSpp == 64, false)
+    ui_button(canvas, hits, sx + (sbw + 4.0) * 2.0, ry, sbw, 19.0, "256", StudioAction.spp256, prefs.targetSpp == 256, false)
+    ui_button(canvas, hits, sx + (sbw + 4.0) * 3.0, ry, sbw, 19.0, "512", StudioAction.spp512, prefs.targetSpp == 512, false)
+    ry = ry + qStep
 
     [String mut] bStr{stringFrom("")}
     bStr.appendI64(convert<i64>(prefs.maxBounces))
     ui_stepper_row(canvas, hits, px0, ry, rw, "Max Bounces", bStr, StudioAction.bouncesDec, StudioAction.bouncesInc)
-    ry = ry + 26.0
+    ry = ry + qStep
 
     [String] denLbl{if(prefs.denoise) { stringFrom("G-MoN / SVGF Denoise: ON") } else { stringFrom("G-MoN / SVGF Denoise: OFF") }}
-    ui_button(canvas, hits, px0, ry, rw, 22.0, denLbl, StudioAction.toggleDenoise, prefs.denoise, false)
-    ry = ry + 26.0
+    ui_button(canvas, hits, px0, ry, rw, 20.0, denLbl, StudioAction.toggleDenoise, prefs.denoise, false)
+    ry = ry + qStep
 
     [String] cauLbl{if(prefs.caustics) { stringFrom("Forward Caustics & Beams: ON") } else { stringFrom("Forward Caustics & Beams: OFF") }}
-    ui_button(canvas, hits, px0, ry, rw, 22.0, cauLbl, StudioAction.toggleCaustics, prefs.caustics, false)
-    ry = ry + 28.0
+    ui_button(canvas, hits, px0, ry, rw, 20.0, cauLbl, StudioAction.toggleCaustics, prefs.caustics, false)
+    ry = ry + qStep + 1.0
 
-    ui_button(canvas, hits, px0, ry, halfW, 24.0, "Restart", StudioAction.restartRender, false, false)
-    ui_button(canvas, hits, px1, ry, halfW, 24.0, "Render HQ…", StudioAction.renderToFile, false, true)
-    cy = cy + qCardH + 10.0
+    ui_button(canvas, hits, px0, ry, halfW, 21.0, "Restart", StudioAction.restartRender, false, false)
+    ui_button(canvas, hits, px1, ry, halfW, 21.0, "Render HQ…", StudioAction.renderToFile, false, true)
+    cy = cy + qCardH + 6.0
 
-    // 4. SCENE TELEMETRY card
-    [f64] tCardH{/std/math/max(100.0f64, m.inspY + m.inspH - cy - 10.0f64)}
-    if(tCardH >= 96.0) {
+    // 4. SCENE TELEMETRY card (with Live Sync toggle)
+    [f64] tCardH{m.inspY + m.inspH - cy - 6.0}
+    if(tCardH >= 90.0) {
       ui_card(canvas, cx, cy, cw, tCardH, "SCENE TELEMETRY")
       [i32] triCount{ljus_scene_tri_count(sc)}
       [String mut] t1{stringFrom("Tris: ")}; t1.appendI64(convert<i64>(triCount))
@@ -276,9 +346,11 @@ studio_draw_ui(
       t2.append("   ·   Lights: "); t2.appendI64(convert<i64>(sc.lights.count()))
       [String mut] t3{stringFrom("Beam: ")}; t3.append(if(sc.hasCollimatedBeam) { "On" } else { "Off" })
       t3.append("   ·   HDRI: "); t3.append(if(sc.envMap.enabled) { "Loaded" } else { "Sky" })
-      canvas.text(px0, cy + 38.0, 10.5, 500, c_text(), TextAlign.left, t1)
-      canvas.text(px0, cy + 56.0, 10.5, 500, c_text(), TextAlign.left, t2)
-      canvas.text(px0, cy + 74.0, 10.5, 500, c_text_dim(), TextAlign.left, t3)
+      canvas.text(px0, cy + 35.0, 10.0, 500, c_text(), TextAlign.left, t1)
+      canvas.text(px0, cy + 51.0, 10.0, 500, c_text(), TextAlign.left, t2)
+      canvas.text(px0, cy + 67.0, 10.0, 500, c_text_dim(), TextAlign.left, t3)
+      [String] syncLbl{if(liveSyncEnabled) { stringFrom("Live Sync: ON") } else { stringFrom("Live Sync: OFF") }}
+      ui_button(canvas, hits, px0, cy + tCardH - 27.0, rw, 20.0, syncLbl, StudioAction.toggleLiveSync, liveSyncEnabled, false)
     }
   }
 

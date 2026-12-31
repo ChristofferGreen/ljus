@@ -1,0 +1,53 @@
+// Unit test for all 6 AOV visualization modes in src/render/film_aov.prime.
+import /std/collections/*
+import /std/math/*
+import /std/text/*
+import<"../../src/render/film_color.prime">
+import<"../../src/render/film_aov.prime">
+
+[test return<i32> effects(heap_alloc)]
+test_film_aov_all_modes() {
+  [RenderFilm mut] film{film_new(2, 2)}
+  // Pixel (0, 0): bright warm sample, red albedo, +Y normal, depth 0.0 (near), variance 0.0
+  film_add_sample(film, 0, 0, Vec3{1.0f32, 0.6f32, 0.2f32}, Vec3{0.8f32, 0.1f32, 0.1f32}, Vec3{0.0f32, 1.0f32, 0.0f32}, Vec3{0.0f32, 0.0f32, 0.0f32}, Vec3{0.5f32, 0.9f32, 1.2f32}, 0.0f32, 0.0f32)
+  film.primaryDepth[0] = 0.0f32
+
+  // Pixel (1, 0): sky-depth pixel (d >= 1e10), high variance from two divergent samples
+  film_add_sample(film, 1, 0, Vec3{0.0f32, 0.0f32, 0.0f32}, Vec3{0.0f32, 0.0f32, 0.0f32}, Vec3{0.0f32, 0.0f32, 1.0f32}, Vec3{0.0f32, 0.0f32, 0.0f32}, Vec3{0.0f32, 0.0f32, 0.0f32}, 0.0f32, 0.0f32)
+  film_add_sample(film, 1, 0, Vec3{2.0f32, 2.0f32, 2.0f32}, Vec3{0.0f32, 0.0f32, 0.0f32}, Vec3{0.0f32, 0.0f32, 1.0f32}, Vec3{0.0f32, 0.0f32, 0.0f32}, Vec3{0.0f32, 0.0f32, 0.0f32}, 0.0f32, 0.0f32)
+  film.primaryDepth[1] = 1.0e20f32
+
+  // Pixel (0, 1): mid depth 5.555 (~0.5 grayscale)
+  film_add_sample(film, 0, 1, Vec3{0.2f32, 0.2f32, 0.2f32}, Vec3{0.0f32, 0.0f32, 1.0f32}, Vec3{-1.0f32, 0.0f32, 0.0f32}, Vec3{0.0f32, 0.0f32, 0.0f32}, Vec3{0.0f32, 0.0f32, 0.0f32}, 0.0f32, 0.0f32)
+  film.primaryDepth[2] = 5.555f32
+
+  // 0: Beauty
+  [vector<i32>] beauty{film_aov_to_rgba8_bytes(film, 0, 0.0f32, true)}
+  if(beauty.count() != 16 || beauty[0] <= 50 || beauty[3] != 255) { return(1) }
+
+  // 1: Caustics (pixel 0 has blue-dominant caustic, pixel 2 is zero)
+  [vector<i32>] caust{film_aov_to_rgba8_bytes(film, 1, 0.0f32, true)}
+  if(caust.count() != 16 || caust[2] <= caust[0]) { return(2) }
+  if(caust[8] != 0 || caust[9] != 0 || caust[10] != 0) { return(3) }
+
+  // 2: Albedo (pixel 0 is red-dominant, pixel 2 is pure blue)
+  [vector<i32>] alb{film_aov_to_rgba8_bytes(film, 2, 0.0f32, true)}
+  if(alb.count() != 16 || alb[0] <= 200 || alb[1] >= 120 || alb[10] != 255) { return(4) }
+
+  // 3: Normal (pixel 0 is (0,1,0) -> (128,255,128); pixel 2 is (-1,0,0) -> (0,128,128))
+  [vector<i32>] nrm{film_aov_to_rgba8_bytes(film, 3, 0.0f32, true)}
+  if(nrm.count() != 16) { return(5) }
+  if(nrm[0] != 128 || nrm[1] != 255 || nrm[2] != 128) { return(6) }
+  if(nrm[8] != 0 || nrm[9] != 128) { return(7) }
+
+  // 4: Depth (pixel 0 = near 255, pixel 1 = sky 0, pixel 2 = mid ~128)
+  [vector<i32>] dep{film_aov_to_rgba8_bytes(film, 4, 0.0f32, true)}
+  if(dep.count() != 16 || dep[0] != 255 || dep[4] != 0) { return(8) }
+  if(dep[8] <= 115 || dep[8] >= 140) { return(9) }
+
+  // 5: Variance (pixel 0 = 0 variance dark, pixel 1 = high variance bright)
+  [vector<i32>] vr{film_aov_to_rgba8_bytes(film, 5, 0.0f32, true)}
+  if(vr.count() != 16) { return(10) }
+  if(vr[4] + vr[5] + vr[6] <= vr[0] + vr[1] + vr[2] + 150) { return(11) }
+  return(0)
+}

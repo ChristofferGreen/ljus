@@ -23,6 +23,7 @@ install_ljus_menu_bar() {
 
   fileMenu{ps_ui_menu_create("File")}
   ps_ui_menu_add_item(fileMenu, "Open Scene / OBJ…", "cmd+o", studio_action_code(StudioAction.openScene))
+  ps_ui_menu_add_item(fileMenu, "Reload Scene", "cmd+r", studio_action_code(StudioAction.reloadWatchedScene))
   ps_ui_menu_add_item(fileMenu, "Save .ljus…", "cmd+s", studio_action_code(StudioAction.saveScene))
   ps_ui_menu_add_item(fileMenu, "Load HDRI (.exr)…", "", studio_action_code(StudioAction.loadHdri))
   ps_ui_menu_add_separator(fileMenu)
@@ -51,6 +52,13 @@ install_ljus_menu_bar() {
   viewMenu{ps_ui_menu_create("View")}
   ps_ui_menu_add_item(viewMenu, "Frame Scene", "f", studio_action_code(StudioAction.frameScene))
   ps_ui_menu_add_item(viewMenu, "Toggle Inspector", "i", studio_action_code(StudioAction.toggleInspector))
+  ps_ui_menu_add_separator(viewMenu)
+  ps_ui_menu_add_item(viewMenu, "AOV: Beauty", "", studio_action_code(StudioAction.aovBeauty))
+  ps_ui_menu_add_item(viewMenu, "AOV: Caustics", "", studio_action_code(StudioAction.aovCaustics))
+  ps_ui_menu_add_item(viewMenu, "AOV: Albedo", "", studio_action_code(StudioAction.aovAlbedo))
+  ps_ui_menu_add_item(viewMenu, "AOV: Normal", "", studio_action_code(StudioAction.aovNormal))
+  ps_ui_menu_add_item(viewMenu, "AOV: Depth", "", studio_action_code(StudioAction.aovDepth))
+  ps_ui_menu_add_item(viewMenu, "AOV: Variance", "", studio_action_code(StudioAction.aovVariance))
   ps_ui_menu_bar_add(viewMenu)
 
   winMenu{ps_ui_menu_create("Window")}
@@ -118,6 +126,11 @@ main([array<string>] args) {
       }
       handled = true
     }
+    if(!handled && ev.kind == UiEventKind.other && ev.code == 14) {
+      app.reloadWatchedScene()
+      app.renderFrame()
+      handled = true
+    }
     if(!handled && ev.kind == UiEventKind.command) {
       app.runAction(studio_action_from_code(ev.command))
       app.renderFrame()
@@ -150,6 +163,9 @@ main([array<string>] args) {
           } else {
             app.dragging = true
             app.panDrag = (ev.modifiers != 0)
+            app.maybeClickPick = (ev.modifiers == 0)
+            app.dragStartX = mx
+            app.dragStartY = my
             app.lastMouseX = mx
             app.lastMouseY = my
           }
@@ -184,6 +200,14 @@ main([array<string>] args) {
       handled = true
     }
     if(!handled && ev.kind == UiEventKind.mouseUp) {
+      if(app.maybeClickPick) {
+        [f64] ddx{ev.x - app.dragStartX}
+        [f64] ddy{ev.y - app.dragStartY}
+        if(ddx * ddx + ddy * ddy < 16.0) {
+          app.pickMaterialAt(ev.x, ev.y)
+        }
+        app.maybeClickPick = false
+      }
       app.dragging = false
       region_end_drag(app.renderCtrl.region)
       app.renderFrame()
@@ -199,5 +223,6 @@ main([array<string>] args) {
     }
   }
 
+  app.shutdown()
   return(0)
 }

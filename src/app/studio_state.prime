@@ -4,11 +4,13 @@ import /std/gfx/viewport/*
 import /std/math/*
 import /std/text/*
 import /std/ui/canvas/*
+import<"../math/bits.prime">
 import<"../math/mat4.prime">
 import<"../render/bvh_cwbvh.prime">
 import<"../render/bsdf_layered.prime">
 import<"../render/integrator_wavefront.prime">
 import<"../render/region_state.prime">
+import<"../render/spectrum.prime">
 import<"../io/scene_helpers.prime">
 
 [public enum]
@@ -60,7 +62,35 @@ StudioAction() {
   bouncesDec,
   bouncesInc,
   toggleDenoise,
-  toggleCaustics
+  toggleCaustics,
+
+  reloadWatchedScene,
+  toggleLiveSync,
+
+  aovBeauty,
+  aovCaustics,
+  aovAlbedo,
+  aovNormal,
+  aovDepth,
+  aovVariance,
+
+  clearSelectedMat,
+  matSwatchIvory,
+  matSwatchGold,
+  matSwatchEmerald,
+  matSwatchSapphire,
+  matSwatchRuby,
+  matSwatchObsidian,
+  matMetalDec,
+  matMetalInc,
+  matRoughDec,
+  matRoughInc,
+  matGlassCycle,
+  matThinFilmToggle,
+  matThinFilmDec,
+  matThinFilmInc,
+  matEmitDec,
+  matEmitInc
 }
 
 [public return<i32> effects(none)]
@@ -108,6 +138,31 @@ studio_action_code([StudioAction] a) {
   if(a == StudioAction.bouncesInc) { return(57) }
   if(a == StudioAction.toggleDenoise) { return(58) }
   if(a == StudioAction.toggleCaustics) { return(59) }
+  if(a == StudioAction.reloadWatchedScene) { return(60) }
+  if(a == StudioAction.toggleLiveSync) { return(61) }
+  if(a == StudioAction.aovBeauty) { return(70) }
+  if(a == StudioAction.aovCaustics) { return(71) }
+  if(a == StudioAction.aovAlbedo) { return(72) }
+  if(a == StudioAction.aovNormal) { return(73) }
+  if(a == StudioAction.aovDepth) { return(74) }
+  if(a == StudioAction.aovVariance) { return(75) }
+  if(a == StudioAction.clearSelectedMat) { return(80) }
+  if(a == StudioAction.matSwatchIvory) { return(81) }
+  if(a == StudioAction.matSwatchGold) { return(82) }
+  if(a == StudioAction.matSwatchEmerald) { return(83) }
+  if(a == StudioAction.matSwatchSapphire) { return(84) }
+  if(a == StudioAction.matSwatchRuby) { return(85) }
+  if(a == StudioAction.matSwatchObsidian) { return(86) }
+  if(a == StudioAction.matMetalDec) { return(87) }
+  if(a == StudioAction.matMetalInc) { return(88) }
+  if(a == StudioAction.matRoughDec) { return(89) }
+  if(a == StudioAction.matRoughInc) { return(90) }
+  if(a == StudioAction.matGlassCycle) { return(91) }
+  if(a == StudioAction.matThinFilmToggle) { return(92) }
+  if(a == StudioAction.matThinFilmDec) { return(93) }
+  if(a == StudioAction.matThinFilmInc) { return(94) }
+  if(a == StudioAction.matEmitDec) { return(95) }
+  if(a == StudioAction.matEmitInc) { return(96) }
   return(0)
 }
 
@@ -156,6 +211,31 @@ studio_action_from_code([i32] code) {
   if(code == 57) { return(StudioAction.bouncesInc) }
   if(code == 58) { return(StudioAction.toggleDenoise) }
   if(code == 59) { return(StudioAction.toggleCaustics) }
+  if(code == 60) { return(StudioAction.reloadWatchedScene) }
+  if(code == 61) { return(StudioAction.toggleLiveSync) }
+  if(code == 70) { return(StudioAction.aovBeauty) }
+  if(code == 71) { return(StudioAction.aovCaustics) }
+  if(code == 72) { return(StudioAction.aovAlbedo) }
+  if(code == 73) { return(StudioAction.aovNormal) }
+  if(code == 74) { return(StudioAction.aovDepth) }
+  if(code == 75) { return(StudioAction.aovVariance) }
+  if(code == 80) { return(StudioAction.clearSelectedMat) }
+  if(code == 81) { return(StudioAction.matSwatchIvory) }
+  if(code == 82) { return(StudioAction.matSwatchGold) }
+  if(code == 83) { return(StudioAction.matSwatchEmerald) }
+  if(code == 84) { return(StudioAction.matSwatchSapphire) }
+  if(code == 85) { return(StudioAction.matSwatchRuby) }
+  if(code == 86) { return(StudioAction.matSwatchObsidian) }
+  if(code == 87) { return(StudioAction.matMetalDec) }
+  if(code == 88) { return(StudioAction.matMetalInc) }
+  if(code == 89) { return(StudioAction.matRoughDec) }
+  if(code == 90) { return(StudioAction.matRoughInc) }
+  if(code == 91) { return(StudioAction.matGlassCycle) }
+  if(code == 92) { return(StudioAction.matThinFilmToggle) }
+  if(code == 93) { return(StudioAction.matThinFilmDec) }
+  if(code == 94) { return(StudioAction.matThinFilmInc) }
+  if(code == 95) { return(StudioAction.matEmitDec) }
+  if(code == 96) { return(StudioAction.matEmitInc) }
   return(StudioAction.none)
 }
 
@@ -182,6 +262,7 @@ StudioPrefs() {
   [public bool mut] denoise{true}
   [public bool mut] caustics{true}
   [public bool mut] useStudioHdri{false}
+  [public i32 mut] aovMode{0}
 }
 
 [public struct]
@@ -311,4 +392,131 @@ studio_preset_label([StringView] key) {
   if(ljus_str_eq(key, "iridescent-silk")) { return(stringFrom("Iridescent Silk")) }
   if(ljus_str_eq(key, "anamorphic-studio")) { return(stringFrom("Anamorphic Studio")) }
   return(stringFrom("Custom Scene"))
+}
+
+// 64-bit FNV-1a-style hash using pure arithmetic XOR on the low byte (no bitwise operators).
+[public return<u64> effects(none)]
+studio_fnv1a_hash([StringView] s) {
+  [u64 mut] h{14695981039346656037u64}
+  [i32] n{s.count()}
+  for([i32 mut] i{0}; i < n; ++i) {
+    [u32] b{convert<u32>(s[i])}
+    [u64] hi{h / 256u64}
+    [u32] lo{convert<u32>(h - hi * 256u64)}
+    [u64] xored{hi * 256u64 + convert<u64>(bit_xor_u32(lo, b))}
+    h = xored * 1099511628211u64
+  }
+  return(h)
+}
+
+// Returns the parent directory of a POSIX file path, or "." if no separator is present.
+[public return<String> effects(heap_alloc)]
+studio_parent_dir([StringView] path) {
+  [i32 mut] lastSlash{-1}
+  [i32] n{path.count()}
+  for([i32 mut] i{0}; i < n; ++i) {
+    if(path[i] == 47u8) { lastSlash = i }
+  }
+  if(lastSlash < 0) { return(stringFrom(".")) }
+  if(lastSlash == 0) { return(stringFrom("/")) }
+  [String mut] out{stringFrom("")}
+  out.appendBytes(path.data, lastSlash)
+  return(out)
+}
+
+[public return<String> effects(heap_alloc)]
+studio_glass_preset_label([OpenPbrMaterial] mat, [RenderMaterialMeta] meta) {
+  if(mat.transmissionWeight < 0.35f32 || !meta.isGlass) {
+    return(stringFrom("Opaque"))
+  }
+  if(meta.useGlassPreset) {
+    if(meta.glassPreset == GlassPreset.bk7) { return(stringFrom("BK7 Glass")) }
+    if(meta.glassPreset == GlassPreset.sf11) { return(stringFrom("SF11 Flint")) }
+    if(meta.glassPreset == GlassPreset.diamond) { return(stringFrom("Diamond")) }
+    if(meta.glassPreset == GlassPreset.water) { return(stringFrom("Water")) }
+    if(meta.glassPreset == GlassPreset.crown) { return(stringFrom("Emerald")) }
+    if(meta.glassPreset == GlassPreset.fusedSilica) { return(stringFrom("Silica")) }
+    if(meta.glassPreset == GlassPreset.flint) { return(stringFrom("F2 Flint")) }
+  }
+  return(stringFrom("Glass"))
+}
+
+// Applies one of 6 curated studio swatches to `sc.materials[matId]` & recomputes spectral coeffs.
+// 0=Ivory, 1=24k Gold, 2=Emerald, 3=Sapphire, 4=Ruby, 5=Obsidian.
+[public return<void> effects(none)]
+studio_apply_material_swatch([RenderScene mut] sc, [i32] matId, [i32] swatchIdx) {
+  if(matId < 0 || matId >= sc.materials.count()) { return() }
+  [Vec3 mut] col{Vec3{0.88f32, 0.85f32, 0.78f32}}
+  if(swatchIdx == 1) { col = Vec3{0.94f32, 0.72f32, 0.28f32} }
+  if(swatchIdx == 2) { col = Vec3{0.10f32, 0.62f32, 0.36f32} }
+  if(swatchIdx == 3) { col = Vec3{0.12f32, 0.30f32, 0.78f32} }
+  if(swatchIdx == 4) { col = Vec3{0.76f32, 0.11f32, 0.18f32} }
+  if(swatchIdx == 5) { col = Vec3{0.08f32, 0.09f32, 0.11f32} }
+  [OpenPbrMaterial mut] mat{sc.materials[matId]}
+  mat.baseColor = col
+  if(mat.transmissionWeight > 0.35f32) {
+    mat.transmissionColor = col
+  }
+  sc.materials[matId] = mat
+  if(matId < sc.matMeta.count()) {
+    [RenderMaterialMeta mut] meta{sc.matMeta[matId]}
+    meta.baseSpec = rgb_to_spec_coeffs(mat.baseColor)
+    meta.transSpec = rgb_to_spec_coeffs(mat.transmissionColor)
+    sc.matMeta[matId] = meta
+  }
+}
+
+// Cycles Opaque -> BK7 -> SF11 -> Diamond -> Emerald -> Water -> Opaque.
+[public return<void> effects(none)]
+studio_cycle_material_glass([RenderScene mut] sc, [i32] matId) {
+  if(matId < 0 || matId >= sc.materials.count() || matId >= sc.matMeta.count()) { return() }
+  [OpenPbrMaterial mut] mat{sc.materials[matId]}
+  [RenderMaterialMeta mut] meta{sc.matMeta[matId]}
+  if(mat.transmissionWeight < 0.35f32 || !meta.isGlass) {
+    mat.transmissionWeight = 1.0f32
+    mat.transmissionColor = Vec3{0.97f32, 0.99f32, 1.0f32}
+    mat.transmissionDispersionAbbe = 64.17f32
+    mat.specularIor = 1.5168f32
+    meta.isGlass = true
+    meta.useGlassPreset = true
+    meta.glassPreset = GlassPreset.bk7
+  } else {
+    if(meta.glassPreset == GlassPreset.bk7) {
+      mat.transmissionColor = Vec3{0.98f32, 0.99f32, 1.0f32}
+      mat.transmissionDispersionAbbe = 25.76f32
+      mat.specularIor = 1.7847f32
+      meta.glassPreset = GlassPreset.sf11
+    } else {
+      if(meta.glassPreset == GlassPreset.sf11) {
+        mat.transmissionColor = Vec3{0.99f32, 0.99f32, 1.0f32}
+        mat.transmissionDispersionAbbe = 55.3f32
+        mat.specularIor = 2.417f32
+        meta.glassPreset = GlassPreset.diamond
+      } else {
+        if(meta.glassPreset == GlassPreset.diamond) {
+          mat.transmissionColor = Vec3{0.32f32, 0.88f32, 0.56f32}
+          mat.transmissionDispersionAbbe = 58.0f32
+          mat.specularIor = 1.57f32
+          meta.glassPreset = GlassPreset.crown
+        } else {
+          if(meta.glassPreset == GlassPreset.crown) {
+            mat.transmissionColor = Vec3{0.86f32, 0.95f32, 0.99f32}
+            mat.transmissionDispersionAbbe = 55.8f32
+            mat.specularIor = 1.333f32
+            meta.glassPreset = GlassPreset.water
+          } else {
+            mat.transmissionWeight = 0.0f32
+            mat.transmissionDispersionAbbe = 0.0f32
+            mat.specularIor = 1.5f32
+            meta.isGlass = false
+            meta.useGlassPreset = false
+            meta.glassPreset = GlassPreset.bk7
+          }
+        }
+      }
+    }
+  }
+  meta.transSpec = rgb_to_spec_coeffs(mat.transmissionColor)
+  sc.materials[matId] = mat
+  sc.matMeta[matId] = meta
 }

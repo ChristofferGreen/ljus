@@ -6,6 +6,7 @@ import /std/text/*
 import /std/ui/native/*
 import<"../gfx/viewport.prime">
 import<"../render/film_color.prime">
+import<"../render/film_aov.prime">
 import<"../render/integrator_wavefront.prime">
 import<"../render/prism_caustics.prime">
 import<"../render/gpu_scene.prime">
@@ -138,18 +139,27 @@ ljus_render_reset([LjusRenderCtrl mut] ctrl, [LjusRenderBuffers mut] buf) {
   buf.rgbaBytes = vector<i32>()
 }
 
-// Re-tonemaps the existing accumulated film (fast, no raytracing reset) when Exposure or Denoise toggles.
+// Re-tonemaps the existing accumulated film (fast, no raytracing reset) when Exposure, Denoise, or AOV changes.
 [public return<void> effects(heap_alloc, gpu_dispatch)]
 ljus_render_retonemap([LjusRenderCtrl mut] ctrl, [LjusRenderBuffers mut] buf, [StudioPrefs] prefs) {
   if(!ctrl.initialized || ctrl.region.sppAccum <= 0) { return() }
+  if(prefs.aovMode >= 2) {
+    buf.rgbaBytes = film_aov_to_rgba8_bytes(buf.accumFilm, prefs.aovMode, prefs.exposure, true)
+    ctrl.texDirty = true
+    return()
+  }
   [RenderFilm mut] disp{ljr_clone_film(buf.accumFilm)}
-  if(prefs.denoise) {
+  if(prefs.aovMode == 0 && prefs.denoise) {
     gpu_filter_camera_film_aov(disp, 3)
   }
   if(buf.beamTraced || buf.areaTraced) {
     caustic_accum_merge_into_film(disp, buf.causticAccum)
   }
-  buf.rgbaBytes = film_to_rgba8_bytes_gpu(disp, prefs.exposure, true)
+  if(prefs.aovMode == 0) {
+    buf.rgbaBytes = film_to_rgba8_bytes_gpu(disp, prefs.exposure, true)
+  } else {
+    buf.rgbaBytes = film_aov_to_rgba8_bytes(disp, prefs.aovMode, prefs.exposure, true)
+  }
   ctrl.texDirty = true
 }
 
@@ -221,14 +231,22 @@ ljus_render_step(
     }
   }
 
-  [RenderFilm mut] disp{ljr_clone_film(buf.accumFilm)}
-  if(prefs.denoise) {
-    gpu_filter_camera_film_aov(disp, 3)
+  if(prefs.aovMode >= 2) {
+    buf.rgbaBytes = film_aov_to_rgba8_bytes(buf.accumFilm, prefs.aovMode, prefs.exposure, true)
+  } else {
+    [RenderFilm mut] disp{ljr_clone_film(buf.accumFilm)}
+    if(prefs.aovMode == 0 && prefs.denoise) {
+      gpu_filter_camera_film_aov(disp, 3)
+    }
+    if(buf.beamTraced || buf.areaTraced) {
+      caustic_accum_merge_into_film(disp, buf.causticAccum)
+    }
+    if(prefs.aovMode == 0) {
+      buf.rgbaBytes = film_to_rgba8_bytes_gpu(disp, prefs.exposure, true)
+    } else {
+      buf.rgbaBytes = film_aov_to_rgba8_bytes(disp, prefs.aovMode, prefs.exposure, true)
+    }
   }
-  if(buf.beamTraced || buf.areaTraced) {
-    caustic_accum_merge_into_film(disp, buf.causticAccum)
-  }
-  buf.rgbaBytes = film_to_rgba8_bytes_gpu(disp, prefs.exposure, true)
   ctrl.texDirty = true
   return(true)
 }
