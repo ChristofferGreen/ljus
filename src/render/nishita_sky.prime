@@ -1,0 +1,340 @@
+// Analytical Nishita Physical Sun & Sky Model (Rayleigh + Mie + Chappuis Ozone).
+// Computes single-scattered atmospheric sky radiance with ray-sphere optical depth,
+// physically-sized solar disc (~0.53 deg angular diameter) with limb darkening,
+// ground albedo hemisphere below the horizon, and equirectangular EnvMapHdri baking.
+//
+// Pure domain module (zero /std/ui/* or FFI imports) so primec --test runs on the VM.
+import /std/collections/*
+import /std/math/*
+import<"../math/mat4.prime">
+import<"gpu_env_dof.prime">
+
+[public struct]
+NishitaSkyConfig() {
+  [public bool] enabled{false}
+  [public f32] sunElevationDeg{18.0f32}
+  [public f32] sunAzimuthDeg{35.0f32}
+  [public f32] turbidity{2.2f32}
+  [public f32] ozone{1.0f32}
+  [public f32] altitudeMeters{100.0f32}
+  [public f32] intensity{1.0f32}
+  [public f32] sunDiscScale{1.0f32}
+}
+
+[private return<f32> effects(none)] ns_pi() { return(3.14159265359f32) }
+[private return<f32> effects(none)] ns_two_pi() { return(6.28318530718f32) }
+[private return<f32> effects(none)] ns_deg_to_rad() { return(0.01745329252f32) }
+[private return<f32> effects(none)] ns_earth_radius_km() { return(6360.0f32) }
+[private return<f32> effects(none)] ns_atmo_radius_km() { return(6420.0f32) }
+[private return<f32> effects(none)] ns_h_rayleigh_km() { return(8.0f32) }
+[private return<f32> effects(none)] ns_h_mie_km() { return(1.2f32) }
+// Physical solar angular radius: 0.53 deg diameter / 2 = 0.265 deg in radians.
+[private return<f32> effects(none)] ns_sun_half_angle_rad() { return(0.0046251225f32) }
+
+[private return<f32> effects(none)]
+ns_safe_exp([f32] x) {
+  return(/std/math/exp(/std/math/clamp(x, -60.0f32, 60.0f32)))
+}
+
+[private return<f32> effects(none)]
+ns_sanitize_f32([f32] x) {
+  if(x != x || x < 0.0f32) { return(0.0f32) }
+  if(x > 1.0e5f32) { return(1.0e5f32) }
+  return(x)
+}
+
+// Unit vector pointing toward the sun in Y-up world coordinates.
+[public return<Vec3> effects(none)]
+nishita_sun_direction([NishitaSkyConfig] cfg) {
+  [f32] elev{/std/math/clamp(cfg.sunElevationDeg, -89.0f32, 89.0f32) * ns_deg_to_rad()}
+  [f32] azim{cfg.sunAzimuthDeg * ns_deg_to_rad()}
+  [f32] cosE{/std/math/cos(elev)}
+  [f32] sinE{/std/math/sin(elev)}
+  return(vec3_normalize(Vec3{cosE * /std/math/sin(azim), sinE, cosE * /std/math/cos(azim)}))
+}
+
+// Positive distance from origin (0, roY, 0) along unit ray rd to sphere of radius R centered at origin.
+[private return<f32> effects(none)]
+ns_ray_sphere_exit([f32] roY, [Vec3] rd, [f32] radius) {
+  [f32] b{roY * rd.y}
+  [f32] c{roY * roY - radius * radius}
+  [f32] disc{b * b - c}
+  if(disc <= 0.0f32) { return(0.0f32) }
+  [f32] t{-b + /std/math/sqrt(disc)}
+  if(t < 0.0f32) { return(0.0f32) }
+  return(t)
+}
+
+// Returns true if ray (0, roY, 0) + t * rd intersects the solid Earth sphere before tMax.
+[private return<bool> effects(none)]
+ns_hits_earth([f32] roY, [Vec3] rd, [f32] earthR) {
+  if(rd.y >= 0.0f32) { return(false) }
+  [f32] b{roY * rd.y}
+  [f32] c{roY * roY - earthR * earthR}
+  [f32] disc{b * b - c}
+  if(disc <= 0.0f32) { return(false) }
+  [f32] t0{-b - /std/math/sqrt(disc)}
+  return(t0 > 0.0f32)
+}
+
+// Chappuis ozone vertical density profile (tent centered at 25 km, half-width 15 km).
+[private return<f32> effects(none)]
+ns_ozone_density([f32] heightKm) {
+  [f32] d{1.0f32 - /std/math/abs(heightKm - 25.0f32) / 15.0f32}
+  return(/std/math/max(0.0f32, d))
+}
+
+// Rayleigh phase function.
+[private return<f32> effects(none)]
+ns_phase_rayleigh([f32] mu) {
+  return(3.0f32 / (16.0f32 * ns_pi()) * (1.0f32 + mu * mu))
+}
+
+// Cornette-Shanks Mie phase function with anisotropy g.
+[private return<f32> effects(none)]
+ns_phase_mie([f32] mu, [f32] g) {
+  [f32] g2{g * g}
+  [f32] num{3.0f32 * (1.0f32 - g2) * (1.0f32 + mu * mu)}
+  [f32] denomBase{/std/math/max(1.0e-5f32, 1.0f32 + g2 - 2.0f32 * g * mu)}
+  [f32] denom{8.0f32 * ns_pi() * (2.0f32 + g2) * denomBase * /std/math/sqrt(denomBase)}
+  return(num / denom)
+}
+
+// Optical depth along a ray starting at height-offset position (px, py, pz) in km along unit
+// direction dir to the top of the atmosphere. Returns Vec3{odRayleigh, odMie, odOzone} in km.
+[private return<Vec3> effects(none)]
+ns_light_optical_depth([f32] px, [f32] py, [f32] pz, [Vec3] dir, [i32] steps) {
+  [f32] rE{ns_earth_radius_km()}
+  [f32] rA{ns_atmo_radius_km()}
+  [f32] b{px * dir.x + py * dir.y + pz * dir.z}
+  [f32] r2{px * px + py * py + pz * pz}
+  [f32] c{r2 - rA * rA}
+  [f32] disc{b * b - c}
+  if(disc <= 0.0f32) { return(Vec3{0.0f32, 0.0f32, 0.0f32}) }
+  [f32] tMax{-b + math_sqrt(disc)}
+  if(tMax <= 0.0f32) { return(Vec3{0.0f32, 0.0f32, 0.0f32}) }
+
+  [f32] dt{tMax / convert<f32>(steps)}
+  [f32 mut] odR{0.0f32}
+  [f32 mut] odM{0.0f32}
+  [f32 mut] odO{0.0f32}
+  for([i32 mut] i{0}; i < steps; ++i) {
+    [f32] t{(convert<f32>(i) + 0.5f32) * dt}
+    [f32] sx{px + dir.x * t}
+    [f32] sy{py + dir.y * t}
+    [f32] sz{pz + dir.z * t}
+    [f32] h{/std/math/max(0.0f32, math_sqrt(sx * sx + sy * sy + sz * sz) - rE)}
+    odR = odR + ns_safe_exp(-h / ns_h_rayleigh_km()) * dt
+    odM = odM + ns_safe_exp(-h / ns_h_mie_km()) * dt
+    odO = odO + ns_ozone_density(h) * dt
+  }
+  return(Vec3{odR, odM, odO})
+}
+
+// Single-scattered atmospheric sky radiance (excluding the solar disc) for an upper-hemisphere ray.
+[private return<Vec3> effects(none)]
+ns_eval_atmosphere([NishitaSkyConfig] cfg, [Vec3] dir, [Vec3] sunDir, [i32] viewSteps, [i32] lightSteps) {
+  [f32] rE{ns_earth_radius_km()}
+  [f32] rA{ns_atmo_radius_km()}
+  [f32] altKm{/std/math/clamp(cfg.altitudeMeters, 0.0f32, 50000.0f32) * 0.001f32}
+  [f32] roY{rE + altKm}
+
+  // Sea-level scattering / absorption coefficients (km^-1) in linear sRGB.
+  [Vec3] betaR{Vec3{5.8e-3f32, 13.5e-3f32, 33.1e-3f32}}
+  [f32] turbFactor{/std/math/clamp((cfg.turbidity - 1.0f32) / 1.2f32, 0.25f32, 10.0f32)}
+  [f32] betaMScat{4.2e-3f32 * turbFactor}
+  [f32] betaMExt{betaMScat * 1.11f32}
+  [f32] ozoneScale{/std/math/max(0.0f32, cfg.ozone)}
+  [Vec3] betaO{Vec3{0.650e-3f32 * ozoneScale, 1.881e-3f32 * ozoneScale, 0.085e-3f32 * ozoneScale}}
+
+  [f32] b{roY * dir.y}
+  [f32] c{roY * roY - rA * rA}
+  [f32] disc{b * b - c}
+  if(disc <= 0.0f32) { return(Vec3{0.0f32, 0.0f32, 0.0f32}) }
+  [f32] tMax{-b + math_sqrt(disc)}
+  if(tMax <= 0.0f32) { return(Vec3{0.0f32, 0.0f32, 0.0f32}) }
+
+  [f32] dt{tMax / convert<f32>(viewSteps)}
+  [f32] mu{dir.dot(sunDir)}
+  [f32] pR{ns_phase_rayleigh(mu)}
+  [f32] pM{ns_phase_mie(mu, 0.76f32)}
+
+  [f32 mut] odR{0.0f32}
+  [f32 mut] odM{0.0f32}
+  [f32 mut] odO{0.0f32}
+  [f32 mut] sumRR{0.0f32}; [f32 mut] sumRG{0.0f32}; [f32 mut] sumRB{0.0f32}
+  [f32 mut] sumMR{0.0f32}; [f32 mut] sumMG{0.0f32}; [f32 mut] sumMB{0.0f32}
+
+  for([i32 mut] i{0}; i < viewSteps; ++i) {
+    [f32] t{(convert<f32>(i) + 0.5f32) * dt}
+    [f32] px{dir.x * t}
+    [f32] py{roY + dir.y * t}
+    [f32] pz{dir.z * t}
+    [f32] h{/std/math/max(0.0f32, math_sqrt(px * px + py * py + pz * pz) - rE)}
+
+    [f32] dR{ns_safe_exp(-h / ns_h_rayleigh_km()) * dt}
+    [f32] dM{ns_safe_exp(-h / ns_h_mie_km()) * dt}
+    [f32] dO{ns_ozone_density(h) * dt}
+    odR = odR + dR
+    odM = odM + dM
+    odO = odO + dO
+
+    [Vec3] sunOd{ns_light_optical_depth(px, py, pz, sunDir, lightSteps)}
+    [f32] totR{odR + sunOd.x}
+    [f32] totM{odM + sunOd.y}
+    [f32] totO{odO + sunOd.z}
+
+    [f32] trR{ns_safe_exp(-(betaR.x * totR + betaMExt * totM + betaO.x * totO))}
+    [f32] trG{ns_safe_exp(-(betaR.y * totR + betaMExt * totM + betaO.y * totO))}
+    [f32] trB{ns_safe_exp(-(betaR.z * totR + betaMExt * totM + betaO.z * totO))}
+
+    sumRR = sumRR + trR * dR
+    sumRG = sumRG + trG * dR
+    sumRB = sumRB + trB * dR
+    sumMR = sumMR + trR * dM
+    sumMG = sumMG + trG * dM
+    sumMB = sumMB + trB * dM
+  }
+
+  [f32] sunIrradiance{22.0f32}
+  [f32] outR{sunIrradiance * (sumRR * betaR.x * pR + sumMR * betaMScat * pM)}
+  [f32] outG{sunIrradiance * (sumRG * betaR.y * pR + sumMG * betaMScat * pM)}
+  [f32] outB{sunIrradiance * (sumRB * betaR.z * pR + sumMB * betaMScat * pM)}
+  return(Vec3{ns_sanitize_f32(outR), ns_sanitize_f32(outG), ns_sanitize_f32(outB)})
+}
+
+// Atmospheric transmittance from the observer straight toward the sun.
+[private return<Vec3> effects(none)]
+ns_sun_transmittance([NishitaSkyConfig] cfg, [Vec3] sunDir) {
+  [f32] rE{ns_earth_radius_km()}
+  [f32] altKm{/std/math/clamp(cfg.altitudeMeters, 0.0f32, 50000.0f32) * 0.001f32}
+  [f32] roY{rE + altKm}
+  if(ns_hits_earth(roY, sunDir, rE)) {
+    return(Vec3{0.0f32, 0.0f32, 0.0f32})
+  }
+  [Vec3] betaR{Vec3{5.8e-3f32, 13.5e-3f32, 33.1e-3f32}}
+  [f32] turbFactor{/std/math/clamp((cfg.turbidity - 1.0f32) / 1.2f32, 0.25f32, 10.0f32)}
+  [f32] betaMExt{4.2e-3f32 * turbFactor * 1.11f32}
+  [f32] ozoneScale{/std/math/max(0.0f32, cfg.ozone)}
+  [Vec3] betaO{Vec3{0.650e-3f32 * ozoneScale, 1.881e-3f32 * ozoneScale, 0.085e-3f32 * ozoneScale}}
+  [Vec3] od{ns_light_optical_depth(0.0f32, roY, 0.0f32, sunDir, 8)}
+  return(Vec3{
+    ns_safe_exp(-(betaR.x * od.x + betaMExt * od.y + betaO.x * od.z)),
+    ns_safe_exp(-(betaR.y * od.x + betaMExt * od.y + betaO.y * od.z)),
+    ns_safe_exp(-(betaR.z * od.x + betaMExt * od.y + betaO.z * od.z))
+  })
+}
+
+// Evaluates linear HDR RGB radiance for an arbitrary world-space unit direction.
+// Includes Rayleigh + Mie single scattering, Chappuis ozone absorption, physically-sized
+// solar disc (~0.53 deg angular diameter) with limb darkening, and ground albedo bounce.
+[public return<Vec3> effects(none)]
+nishita_eval_dir([NishitaSkyConfig] cfg, [Vec3] rawDir) {
+  [f32] scale{/std/math/max(0.0f32, cfg.intensity)}
+  if(scale <= 0.0f32) { return(Vec3{0.0f32, 0.0f32, 0.0f32}) }
+
+  [Vec3] dir{vec3_normalize(rawDir)}
+  [Vec3] sunDir{nishita_sun_direction(cfg)}
+
+  // Ground albedo hemisphere below the horizon.
+  if(dir.y < 0.0f32) {
+    [Vec3] hzDir{vec3_normalize(Vec3{dir.x, 0.03f32, dir.z})}
+    [Vec3] hzRad{ns_eval_atmosphere(cfg, hzDir, sunDir, 8, 5)}
+    [f32] sunElevFactor{/std/math/clamp(sunDir.y * 2.5f32 + 0.12f32, 0.02f32, 1.0f32)}
+    [f32] nadirFade{/std/math/clamp(1.0f32 + dir.y * 0.65f32, 0.25f32, 1.0f32)}
+    [f32] groundR{hzRad.x * 0.18f32 * sunElevFactor * nadirFade * scale}
+    [f32] groundG{hzRad.y * 0.16f32 * sunElevFactor * nadirFade * scale}
+    [f32] groundB{hzRad.z * 0.13f32 * sunElevFactor * nadirFade * scale}
+    return(Vec3{ns_sanitize_f32(groundR), ns_sanitize_f32(groundG), ns_sanitize_f32(groundB)})
+  }
+
+  [Vec3 mut] col{ns_eval_atmosphere(cfg, dir, sunDir, 12, 6)}
+
+  // Physical solar disc (~0.53 deg diameter) with Eddington limb darkening.
+  if(cfg.sunDiscScale > 0.0f32 && sunDir.y > -0.02f32) {
+    [f32] cosA{/std/math/clamp(dir.dot(sunDir), -1.0f32, 1.0f32)}
+    [f32] sunHalf{ns_sun_half_angle_rad()}
+    [f32] cosEdge{/std/math/cos(sunHalf)}
+    if(cosA >= cosEdge) {
+      [f32] tEdge{/std/math/clamp((cosA - cosEdge) / /std/math/max(1.0e-7f32, 1.0f32 - cosEdge), 0.0f32, 1.0f32)}
+      [f32] muDisc{math_sqrt(tEdge)}
+      [f32] limb{0.35f32 + 0.65f32 * muDisc}
+      [Vec3] tr{ns_sun_transmittance(cfg, sunDir)}
+      // Calibrated solar disc radiance so sun >> horizon > zenith at golden hour.
+      [f32] discGain{420.0f32 * cfg.sunDiscScale * limb}
+      col = Vec3{
+        col.x + tr.x * discGain,
+        col.y + tr.y * discGain,
+        col.z + tr.z * discGain
+      }
+    }
+  }
+
+  return(Vec3{
+    ns_sanitize_f32(col.x * scale),
+    ns_sanitize_f32(col.y * scale),
+    ns_sanitize_f32(col.z * scale)
+  })
+}
+
+// Bakes the Nishita physical sun & sky into an equirectangular EnvMapHdri.
+// Uses energy-conserving solar disc widening when texel spacing exceeds the 0.53 deg
+// physical sun diameter so the sun is always captured and importance-sampled by the 2D CDF.
+[public return<EnvMapHdri> effects(heap_alloc)]
+bake_nishita_sky_env_map([NishitaSkyConfig] cfg, [i32] width, [i32] height) {
+  [EnvMapHdri mut] env{EnvMapHdri{}}
+  if(width <= 0 || height <= 0) {
+    return(env)
+  }
+  [Vec3] sunDir{nishita_sun_direction(cfg)}
+  [Vec3] sunTr{ns_sun_transmittance(cfg, sunDir)}
+  [f32] sunHalf{ns_sun_half_angle_rad()}
+  [f32] texHalf{/std/math/max(sunHalf, ns_pi() / convert<f32>(height) * 1.15f32)}
+  [f32] cosTexEdge{/std/math/cos(texHalf)}
+  // Conserve solid-angle energy when widening solar disc across an equirectangular texel.
+  [f32] ratio{sunHalf / texHalf}
+  [f32] discEnergyGain{420.0f32 * cfg.sunDiscScale * ratio * ratio}
+  [f32] scale{/std/math/max(0.0f32, cfg.intensity)}
+
+  [NishitaSkyConfig mut] skyOnlyCfg{cfg}
+  skyOnlyCfg.sunDiscScale = 0.0f32
+
+  [f32] pi{ns_pi()}
+  [f32] twoPi{ns_two_pi()}
+  for([i32 mut] y{0}; y < height; ++y) {
+    [f32] v{(convert<f32>(y) + 0.5f32) / convert<f32>(height)}
+    [f32] theta{v * pi}
+    [f32] sinT{/std/math/sin(theta)}
+    [f32] dy{/std/math/cos(theta)}
+    for([i32 mut] x{0}; x < width; ++x) {
+      [f32] u{(convert<f32>(x) + 0.5f32) / convert<f32>(width)}
+      [f32] phi{u * twoPi}
+      [f32] dx{sinT * /std/math/cos(phi)}
+      [f32] dz{sinT * /std/math/sin(phi)}
+      [Vec3] d{Vec3{dx, dy, dz}}
+      [Vec3 mut] col{nishita_eval_dir(skyOnlyCfg, d)}
+      if(cfg.sunDiscScale > 0.0f32 && sunDir.y > -0.02f32 && dy >= -0.02f32) {
+        [f32] cosA{d.dot(sunDir)}
+        if(cosA >= cosTexEdge) {
+          [f32] fall{/std/math/clamp((cosA - cosTexEdge) / /std/math/max(1.0e-6f32, 1.0f32 - cosTexEdge), 0.0f32, 1.0f32)}
+          [f32] w{discEnergyGain * (0.25f32 + 0.75f32 * fall) * scale}
+          col = Vec3{
+            ns_sanitize_f32(col.x + sunTr.x * w),
+            ns_sanitize_f32(col.y + sunTr.y * w),
+            ns_sanitize_f32(col.z + sunTr.z * w)
+          }
+        }
+      }
+      env.rgbF32.push(col.x)
+      env.rgbF32.push(col.y)
+      env.rgbF32.push(col.z)
+    }
+  }
+  env.width = width
+  env.height = height
+  env.intensity = 1.0f32
+  env.rotationY = 0.0f32
+  env.enabled = true
+  // Pre-validate 2D importance-sampling CDF layout (built on demand for GPU upload).
+  return(env)
+}

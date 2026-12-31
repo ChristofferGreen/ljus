@@ -138,6 +138,7 @@ studio_render_hq_to_path([RenderScene] sc, [StudioPrefs] prefs, [i32] width, [i3
   [i32] maxBounces{/std/math/max(2, prefs.maxBounces)}
   [RenderScene mut] renderSc{sc}
   renderSc.camera.aspect = convert<f32>(w) / convert<f32>(h)
+  ljus_finalize_scene_env(renderSc)
   [GpuScene] gpuSc{upload_gpu_scene(renderSc)}
   [RenderConfig] cfg{RenderConfig{
     [width] w, [height] h, [spp] spp, [maxBounces] maxBounces,

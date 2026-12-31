@@ -1,0 +1,217 @@
+// Unit tests for Analytical Nishita Physical Sun & Sky, .exr HDRI disk loading,
+// 2D importance-sampling CDF normalization, and .ljus v1 sky/envPath round-trip.
+// Runs directly on the PrimeStruct VM via: primec --test tests/unit/render_nishita_sky_test.prime
+import /std/test/*
+import /std/collections/*
+import /std/file/*
+import /std/file_path/*
+import /std/math/*
+import /std/text/*
+import /std/text/view/*
+import<"../../src/math/mat4.prime">
+import<"../../src/io/exr.prime">
+import<"../../src/io/ljus_scene.prime">
+import<"../../src/render/gpu_env_dof.prime">
+import<"../../src/render/nishita_sky.prime">
+import<"../../src/render/integrator_wavefront.prime">
+import<"../../src/render/gpu_scene.prime">
+import<"../../src/render/showcases.prime">
+
+[private return<bool> effects(none)]
+ns_t_finite([f32] x) {
+  return(x == x && x > -1.0e20f32 && x < 1.0e20f32)
+}
+
+[private return<f32> effects(none)]
+ns_t_lum([Vec3] c) {
+  return(0.2126f32 * c.x + 0.7152f32 * c.y + 0.0722f32 * c.z)
+}
+
+[private return<void> effects(none)]
+ns_t_assert_vec_valid([Vec3] c) {
+  assert(ns_t_finite(c.x) && ns_t_finite(c.y) && ns_t_finite(c.z))
+  assert(c.x >= 0.0f32 && c.y >= 0.0f32 && c.z >= 0.0f32)
+}
+
+[private return<void> effects(none)]
+ns_t_ignore_err([FileError] err) { }
+
+[private return<i32> effects(file_write) on_error<FileError, ns_t_ignore_err>]
+ns_t_write_bytes([StringView] path, [vector<i32>] bytes, [bool mut] okOut) {
+  [File<Write>] f{/File/openWrite(path)?}
+  for([i32 mut] i{0}; i < bytes.count(); ++i) {
+    f.writeByte(convert<u8>(bytes[i]))?
+  }
+  f.flush()?
+  f.close()?
+  okOut = true
+  return(0)
+}
+
+[private return<bool> effects(none)]
+ns_t_str_eq([StringView] a, [StringView] b) {
+  if(a.count() != b.count()) { return(false) }
+  for([i32 mut] i{0}; i < a.count(); ++i) {
+    if(a.byteAt(i) != b.byteAt(i)) { return(false) }
+  }
+  return(true)
+}
+
+[test effects(none) return<void>]
+test_nishita_zenith_horizon_sun_radiance() {
+  [NishitaSkyConfig] cfg{NishitaSkyConfig{
+    [enabled] true,
+    [sunElevationDeg] 14.0f32,
+    [sunAzimuthDeg] 35.0f32,
+    [turbidity] 2.2f32,
+    [ozone] 1.0f32,
+    [altitudeMeters] 100.0f32,
+    [intensity] 1.0f32,
+    [sunDiscScale] 1.0f32
+  }}
+
+  [Vec3] sunDir{nishita_sun_direction(cfg)}
+  [Vec3] zenith{nishita_eval_dir(cfg, Vec3{0.0f32, 1.0f32, 0.0f32})}
+  [Vec3] horizon{nishita_eval_dir(cfg, vec3_normalize(Vec3{sunDir.x, 0.02f32, sunDir.z}))}
+  [Vec3] sun{nishita_eval_dir(cfg, sunDir)}
+  [Vec3] ground{nishita_eval_dir(cfg, Vec3{0.0f32, -0.5f32, 0.0f32})}
+
+  ns_t_assert_vec_valid(zenith)
+  ns_t_assert_vec_valid(horizon)
+  ns_t_assert_vec_valid(sun)
+  ns_t_assert_vec_valid(ground)
+
+  [f32] lZen{ns_t_lum(zenith)}
+  [f32] lHor{ns_t_lum(horizon)}
+  [f32] lSun{ns_t_lum(sun)}
+  [f32] lGnd{ns_t_lum(ground)}
+
+  assert(lZen > 0.01f32)
+  assert(lHor > lZen)
+  assert(lSun > lHor * 10.0f32)
+  assert(lGnd > 0.0f32 && lGnd < lHor)
+  // Golden-hour sun should be warmer (R > B) while zenith is cooler (B > R).
+  assert(sun.x > sun.z)
+  assert(zenith.z > zenith.x)
+}
+
+[test effects(heap_alloc) return<void>]
+test_nishita_bake_env_map_and_cdf() {
+  [NishitaSkyConfig] cfg{NishitaSkyConfig{
+    [enabled] true,
+    [sunElevationDeg] 16.0f32,
+    [sunAzimuthDeg] 120.0f32,
+    [turbidity] 2.4f32,
+    [ozone] 1.1f32,
+    [altitudeMeters] 150.0f32,
+    [intensity] 1.0f32,
+    [sunDiscScale] 1.0f32
+  }}
+  [i32] w{64}
+  [i32] h{32}
+  [EnvMapHdri] env{bake_nishita_sky_env_map(cfg, w, h)}
+  assert(env.enabled)
+  assert(env.width == w && env.height == h)
+  assert(env.rgbF32.count() == w * h * 3)
+
+  [f32 mut] maxVal{0.0f32}
+  for([i32 mut] i{0}; i < env.rgbF32.count(); ++i) {
+    [f32] v{env.rgbF32[i]}
+    assert(ns_t_finite(v) && v >= 0.0f32)
+    if(v > maxVal) { maxVal = v }
+  }
+  assert(maxVal > 1.0f32)
+
+  [vector<f32>] table{build_gpu_env_table(env)}
+  [i32] wh{w * h}
+  assert(table.count() == 2 * h + 5 * wh)
+  assert(/std/math/abs(table[h - 1] - 1.0f32) < 1.0e-5f32)
+  [f32 mut] pdfSum{0.0f32}
+  for([i32 mut] y{0}; y < h; ++y) {
+    pdfSum = pdfSum + table[h + y]
+    [f32] rowEnd{table[2 * h + y * w + (w - 1)]}
+    assert(/std/math/abs(rowEnd - 1.0f32) < 1.0e-5f32)
+  }
+  assert(/std/math/abs(pdfSum - 1.0f32) < 1.0e-4f32)
+}
+
+[test effects(heap_alloc) return<void>]
+test_ljus_sky_and_envpath_roundtrip() {
+  [RenderScene mut] sc{build_golden_hour_scene(1.6f32)}
+  sc.envPath = stringFrom("/tmp/example_studio.exr")
+  sc.sky.sunElevationDeg = 14.5f32
+  sc.sky.sunAzimuthDeg = 128.0f32
+  sc.sky.turbidity = 2.6f32
+  sc.sky.ozone = 1.25f32
+  sc.sky.altitudeMeters = 250.0f32
+  sc.sky.intensity = 1.35f32
+  sc.sky.sunDiscScale = 1.4f32
+
+  [String] json{ljus_serialize_scene(sc)}
+  [LjusSceneLoadResult] loaded{ljus_deserialize_scene(json.view())}
+  assert(loaded.ok)
+  [bool] pathMatch{ns_t_str_eq(loaded.scene.envPath.view(), "/tmp/example_studio.exr")}
+  assert(pathMatch)
+  assert(loaded.scene.sky.enabled)
+  assert(/std/math/abs(loaded.scene.sky.sunElevationDeg - 14.5f32) < 1.0e-4f32)
+  assert(/std/math/abs(loaded.scene.sky.sunAzimuthDeg - 128.0f32) < 1.0e-4f32)
+  assert(/std/math/abs(loaded.scene.sky.turbidity - 2.6f32) < 1.0e-4f32)
+  assert(/std/math/abs(loaded.scene.sky.ozone - 1.25f32) < 1.0e-4f32)
+  assert(/std/math/abs(loaded.scene.sky.altitudeMeters - 250.0f32) < 1.0e-2f32)
+  assert(/std/math/abs(loaded.scene.sky.intensity - 1.35f32) < 1.0e-4f32)
+  assert(/std/math/abs(loaded.scene.sky.sunDiscScale - 1.4f32) < 1.0e-4f32)
+
+  // Verify upload_gpu_scene automatically bakes Nishita sky into GpuScene when envMap is empty.
+  [RenderScene] gh{build_golden_hour_scene(1.6f32)}
+  [GpuScene] gs{upload_gpu_scene(gh)}
+  assert(gs.hasEnvMap)
+  assert(gs.envWidth == 256 && gs.envHeight == 128)
+  assert(gs.envF32.count() == 2 * 128 + 5 * 256 * 128)
+}
+
+[test effects(heap_alloc, file_read, file_write) return<void>]
+test_exr_envpath_disk_roundtrip() {
+  [i32] w{16}
+  [i32] h{8}
+  [vector<f32> mut] chR{vector<f32>()}
+  [vector<f32> mut] chG{vector<f32>()}
+  [vector<f32> mut] chB{vector<f32>()}
+  for([i32 mut] y{0}; y < h; ++y) {
+    for([i32 mut] x{0}; x < w; ++x) {
+      [f32] fx{convert<f32>(x + 1) / convert<f32>(w)}
+      [f32] fy{convert<f32>(y + 1) / convert<f32>(h)}
+      chR.push(0.5f32 + 4.0f32 * fx)
+      chG.push(0.4f32 + 2.5f32 * fy)
+      chB.push(0.8f32 + 1.5f32 * (1.0f32 - fy))
+    }
+  }
+  [ExrImage mut] img{exr_image_new(w, h)}
+  exr_add_channel(img, "R", chR)
+  exr_add_channel(img, "G", chG)
+  exr_add_channel(img, "B", chB)
+  [vector<i32>] exrBytes{exr_encode_bytes(img)}
+  assert(exrBytes.count() > 64)
+
+  [String] tmpPath{stringFrom("/tmp/ljus_nishita_env_test.exr")}
+  [bool mut] writeOk{false}
+  ns_t_write_bytes(tmpPath.view(), exrBytes, writeOk)
+  assert(writeOk)
+
+  [RenderScene mut] sc{RenderScene{}}
+  sc.envPath = tmpPath
+  sc.envIntensity = 1.0f32
+  sc.sky.enabled = false
+  ljus_finalize_scene_env(sc)
+
+  assert(sc.envMap.enabled)
+  assert(sc.envMap.width == w && sc.envMap.height == h)
+  [f32 mut] sumRgb{0.0f32}
+  for([i32 mut] i{0}; i < sc.envMap.rgbF32.count(); ++i) {
+    sumRgb = sumRgb + sc.envMap.rgbF32[i]
+  }
+  assert(sumRgb > 10.0f32)
+
+  [vector<f32>] table{build_gpu_env_table(sc.envMap)}
+  assert(table.count() == 2 * h + 5 * w * h)
+  assert(/std/math/abs(table[h - 1] - 1.0f32) < 1.0e-5f32)
+}

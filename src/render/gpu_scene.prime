@@ -15,6 +15,7 @@ import<"bsdf_microfacet.prime">
 import<"bsdf_layered.prime">
 import<"integrator_wavefront.prime">
 import<"gpu_env_dof.prime">
+import<"nishita_sky.prime">
 import<"gpu_textures.prime">
 import<"gpu_volumes.prime">
 
@@ -393,11 +394,15 @@ upload_gpu_scene([RenderScene] sc) {
   }
 
   // 7. DoF & HDRI Environment Importance Table (globalsF32[491..500]).
-  [bool] envValid{sc.envMap.enabled && sc.envMap.width > 0 && sc.envMap.height > 0 && sc.envMap.rgbF32.count() >= sc.envMap.width * sc.envMap.height * 3}
+  [EnvMapHdri mut] effectiveEnv{sc.envMap}
+  if(!effectiveEnv.enabled && sc.sky.enabled) {
+    effectiveEnv = bake_nishita_sky_env_map(sc.sky, 256, 128)
+  }
+  [bool] envValid{effectiveEnv.enabled && effectiveEnv.width > 0 && effectiveEnv.height > 0 && effectiveEnv.rgbF32.count() >= effectiveEnv.width * effectiveEnv.height * 3}
   g.hasEnvMap = envValid
-  if(envValid) { g.envWidth = sc.envMap.width } else { g.envWidth = 0 }
-  if(envValid) { g.envHeight = sc.envMap.height } else { g.envHeight = 0 }
-  g.envF32 = build_gpu_env_table(sc.envMap)
+  if(envValid) { g.envWidth = effectiveEnv.width } else { g.envWidth = 0 }
+  if(envValid) { g.envHeight = effectiveEnv.height } else { g.envHeight = 0 }
+  g.envF32 = build_gpu_env_table(effectiveEnv)
   g.globalsF32.push(sc.camera.apertureRadius)                            // 491
   g.globalsF32.push(/std/math/max(0.05f32, sc.camera.focusDistance))    // 492
   g.globalsF32.push(convert<f32>(sc.camera.apertureBlades))             // 493
@@ -406,8 +411,8 @@ upload_gpu_scene([RenderScene] sc) {
   g.globalsF32.push(if(envValid) { 1.0f32 } else { 0.0f32 })            // 496
   g.globalsF32.push(convert<f32>(g.envWidth))                           // 497
   g.globalsF32.push(convert<f32>(g.envHeight))                          // 498
-  g.globalsF32.push(sc.envMap.intensity * sc.envIntensity)              // 499
-  g.globalsF32.push(sc.envMap.rotationY)                                // 500
+  g.globalsF32.push(effectiveEnv.intensity * sc.envIntensity)           // 499
+  g.globalsF32.push(effectiveEnv.rotationY)                             // 500
 
   // 7b. Bounded heterogeneous VolumeBox (globalsF32[501..517]).
   [VolumeBox] vb{sc.volumeBox}

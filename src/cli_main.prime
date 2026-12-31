@@ -231,6 +231,8 @@ main([array<string>] args) {
     if(ljus_str_eq(hdriArg.view(), "studio")) {
       sc.envMap = make_studio_hdri_probe(128, 64, 1.0f32)
       sc.hasSky = false
+      sc.sky.enabled = false
+      sc.envPath = stringFrom("")
     } else {
       [bool mut] hOk{false}
       [vector<u8>] hBytes{cli_read_file_u8(hdriArg, hOk)}
@@ -246,6 +248,8 @@ main([array<string>] args) {
         return(1)
       }
       sc.hasSky = false
+      sc.sky.enabled = false
+      sc.envPath = hdriArg
     }
     scene_prepare_env(sc)
   }
@@ -278,6 +282,7 @@ main([array<string>] args) {
   }
 
   [i64] t0{ps_os_monotonic_ms()}
+  ljus_finalize_scene_env(sc)
   [GpuScene] gpuSc{upload_gpu_scene(sc)}
   [bool] hasAreaCaustics{doCaustics && gpuSc.hasGlassBounds && gpuSc.lightCount > 0}
   [RenderConfig] cfg{RenderConfig{

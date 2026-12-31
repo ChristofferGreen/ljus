@@ -391,6 +391,7 @@ studio_preset_label([StringView] key) {
   if(ljus_str_eq(key, "cornell-box")) { return(stringFrom("Cornell Box")) }
   if(ljus_str_eq(key, "iridescent-silk")) { return(stringFrom("Iridescent Silk")) }
   if(ljus_str_eq(key, "anamorphic-studio")) { return(stringFrom("Anamorphic Studio")) }
+  if(ljus_str_eq(key, "golden-hour")) { return(stringFrom("Golden Hour Sky")) }
   return(stringFrom("Custom Scene"))
 }
 

@@ -3,7 +3,11 @@
 // Pure-scalar [effects(none)] helpers allocate zero structs/vectors/arrays so Metal 3.0
 // [compute] kernels lower natively with cpu_fallbacks=0.
 import /std/collections/*
+import /std/file/*
+import /std/file_path/*
 import /std/math/*
+import /std/text/*
+import /std/text/view/*
 import<"../io/exr.prime">
 import<"gpu_wavefront_math.prime">
 
@@ -166,6 +170,38 @@ env_map_from_exr_bytes([vector<u8>] bytes, [f32] intensity, [f32] rotationY) {
 env_map_from_exr_i32_bytes([vector<i32>] bytes, [f32] intensity, [f32] rotationY) {
   [ExrImage] img{exr_decode_bytes(bytes)}
   return(env_map_from_exr_image(img, intensity, rotationY))
+}
+
+[private return<void> effects(none)]
+env_ignore_file_err([FileError] err) { }
+
+[private return<i32> effects(heap_alloc, file_read) on_error<FileError, env_ignore_file_err>]
+env_read_file_u8_impl([StringView] path, [vector<u8> mut] out, [bool mut] okOut) {
+  [File<Read>] f{/File/openRead(path)?}
+  [bool mut] reading{true}
+  while(reading) {
+    [u8 mut] b{0u8}
+    [Result<FileError>] res{f.readByte(b)}
+    if(!Result.error(res)) {
+      out.push(b)
+    } else {
+      reading = false
+    }
+  }
+  f.close()?
+  okOut = true
+  return(0)
+}
+
+// Pure-PrimeStruct /std/file/* binary .exr HDRI loader (zero /std/os/* or FFI).
+[public return<EnvMapHdri> effects(heap_alloc, file_read)]
+env_map_load_exr_file([StringView] path, [f32] intensity, [f32] rotationY) {
+  if(path.count() <= 0) { return(EnvMapHdri{}) }
+  [vector<u8> mut] bytes{vector<u8>()}
+  [bool mut] ok{false}
+  env_read_file_u8_impl(path, bytes, ok)
+  if(!ok || bytes.count() == 0) { return(EnvMapHdri{}) }
+  return(env_map_from_exr_bytes(bytes, intensity, rotationY))
 }
 
 // Helper for equirectangular angular dot product between direction and light center.

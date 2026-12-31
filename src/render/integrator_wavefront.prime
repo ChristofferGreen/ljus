@@ -1,9 +1,4 @@
-// PRISM SOA Wavefront Path Tracer & Spectral Scene Engine.
-// Supports Hero-Wavelength 4-lane spectral path tracing, NEE + Power-Heuristic MIS,
-// Russian Roulette, physical dispersive glass (nested dielectric stack + Beer-Lambert),
-// OpenPBR layered materials, caustic shadow pass-through, and scissor Render Region.
-//
-// Pure domain module (zero /std/ui/* or FFI imports) so primec --test runs on the VM.
+// Ljus SOA Wavefront Path Tracer & Spectral Scene Engine (pure domain module).
 import /std/collections/*
 import /std/math/*
 import /std/simd/*
@@ -16,6 +11,7 @@ import<"bsdf_dielectric.prime">
 import<"bsdf_layered.prime">
 import<"film_color.prime">
 import<"gpu_env_dof.prime">
+import<"nishita_sky.prime">
 import<"gpu_textures.prime">
 import<"shader_eval.prime">
 import<"gpu_volumes.prime">
@@ -229,6 +225,8 @@ RenderScene() {
   [public Rgb2SpecCoeffs] zenithSpec{Rgb2SpecCoeffs{}}; [public Rgb2SpecCoeffs] horizonSpec{Rgb2SpecCoeffs{}}; [public Rgb2SpecCoeffs] groundSpec{Rgb2SpecCoeffs{}}
   [public f32] invD65NormY{1.0}
   [public EnvMapHdri] envMap{EnvMapHdri{}}
+  [public NishitaSkyConfig] sky{NishitaSkyConfig{}}
+  [public String] envPath{""}
   [public bool] hasCollimatedBeam{false}; [public CollimatedBeam] collimatedBeam{CollimatedBeam{}}
   // Shared shader graph bytecode tape & canonical unified Texture2D atlas.
   [public vector<i32>] shaderOpsI32{vector<i32>()}; [public vector<f32>] shaderConstsF32{vector<f32>()}; [public vector<Texture2D>] textures{vector<Texture2D>()}

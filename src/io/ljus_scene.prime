@@ -13,6 +13,7 @@ import<"../render/spectrum.prime">
 import<"../render/bvh_cwbvh.prime">
 import<"../render/bsdf_layered.prime">
 import<"../render/gpu_env_dof.prime">
+import<"../render/nishita_sky.prime">
 import<"../render/gpu_textures.prime">
 import<"../render/integrator_wavefront.prime">
 
@@ -231,6 +232,19 @@ ljus_serialize_scene([RenderScene] sc) {
   w.key("envGround"); lj_w_vec3(w, sc.envGround)
   w.key("sunDir"); lj_w_vec3(w, sc.sunDir)
   w.key("sunIntensity"); w.f64Value(convert<f64>(sc.sunIntensity))
+  if(sc.envPath.view().count() > 0) {
+    w.key("envPath"); w.stringValue(sc.envPath.view())
+  }
+  w.key("sky"); w.beginObject()
+  w.key("enabled"); w.boolValue(sc.sky.enabled)
+  w.key("sunElevationDeg"); w.f64Value(convert<f64>(sc.sky.sunElevationDeg))
+  w.key("sunAzimuthDeg"); w.f64Value(convert<f64>(sc.sky.sunAzimuthDeg))
+  w.key("turbidity"); w.f64Value(convert<f64>(sc.sky.turbidity))
+  w.key("ozone"); w.f64Value(convert<f64>(sc.sky.ozone))
+  w.key("altitudeMeters"); w.f64Value(convert<f64>(sc.sky.altitudeMeters))
+  w.key("intensity"); w.f64Value(convert<f64>(sc.sky.intensity))
+  w.key("sunDiscScale"); w.f64Value(convert<f64>(sc.sky.sunDiscScale))
+  w.endObject()
   if(sc.envMap.enabled) {
     w.key("envMap"); w.beginObject()
     w.key("enabled"); w.boolValue(true)
@@ -459,6 +473,23 @@ ljus_deserialize_scene([StringView] jsonText) {
     sc.envGround = lj_r_vec3(doc, doc.get(eNode, "envGround"), sc.envGround)
     sc.sunDir = lj_r_vec3(doc, doc.get(eNode, "sunDir"), sc.sunDir)
     sc.sunIntensity = lj_r_f32(doc, doc.get(eNode, "sunIntensity"), sc.sunIntensity)
+    [i32] epNode{doc.get(eNode, "envPath")}
+    if(doc.isString(epNode)) {
+      sc.envPath = lj_str(doc.text(epNode))
+    }
+    [i32] skyNode{doc.get(eNode, "sky")}
+    if(doc.isObject(skyNode)) {
+      sc.sky = NishitaSkyConfig{
+        [enabled] lj_r_bool(doc, doc.get(skyNode, "enabled"), sc.sky.enabled),
+        [sunElevationDeg] lj_r_f32(doc, doc.get(skyNode, "sunElevationDeg"), sc.sky.sunElevationDeg),
+        [sunAzimuthDeg] lj_r_f32(doc, doc.get(skyNode, "sunAzimuthDeg"), sc.sky.sunAzimuthDeg),
+        [turbidity] lj_r_f32(doc, doc.get(skyNode, "turbidity"), sc.sky.turbidity),
+        [ozone] lj_r_f32(doc, doc.get(skyNode, "ozone"), sc.sky.ozone),
+        [altitudeMeters] lj_r_f32(doc, doc.get(skyNode, "altitudeMeters"), sc.sky.altitudeMeters),
+        [intensity] lj_r_f32(doc, doc.get(skyNode, "intensity"), sc.sky.intensity),
+        [sunDiscScale] lj_r_f32(doc, doc.get(skyNode, "sunDiscScale"), sc.sky.sunDiscScale)
+      }
+    }
     [i32] emNode{doc.get(eNode, "envMap")}
     if(doc.isObject(emNode)) {
       [bool] emEnabled{lj_r_bool(doc, doc.get(emNode, "enabled"), false)}
@@ -683,4 +714,24 @@ ljus_deserialize_scene([StringView] jsonText) {
   res.ok = true
   res.scene = sc
   return(res)
+}
+
+// Finalizes a scene's environment map from disk (.exr via envPath) or by baking the
+// analytical Nishita physical sun & sky into sc.envMap for importance sampling on CPU & GPU.
+[public return<void> effects(heap_alloc, file_read)]
+ljus_finalize_scene_env([RenderScene mut] sc) {
+  if(sc.envPath.view().count() > 0) {
+    [EnvMapHdri] loaded{env_map_load_exr_file(sc.envPath.view(), sc.envIntensity, sc.envMap.rotationY)}
+    if(loaded.enabled) {
+      sc.envMap = loaded
+      sc.hasSky = false
+      scene_prepare_env(sc)
+      return()
+    }
+  }
+  if(!sc.envMap.enabled && sc.sky.enabled) {
+    sc.envMap = bake_nishita_sky_env_map(sc.sky, 256, 128)
+    sc.hasSky = false
+  }
+  scene_prepare_env(sc)
 }

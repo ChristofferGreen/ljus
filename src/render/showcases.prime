@@ -18,6 +18,7 @@ import<"./spectrum.prime">
 import<"./bvh_cwbvh.prime">
 import<"./bsdf_layered.prime">
 import<"./gpu_env_dof.prime">
+import<"./nishita_sky.prime">
 import<"./integrator_wavefront.prime">
 import<"./atelier_showcase.prime">
 import<"./prism_caustics.prime">
@@ -97,6 +98,7 @@ ljus_preset_names() {
   names.push("anamorphic-studio")
   names.push("jade-volumetric")
   names.push("caustic-glass")
+  names.push("golden-hour")
   return(names)
 }
 
@@ -294,8 +296,8 @@ sh_push_torus(
       [Vec3] p10{center.add(Vec3{cU1 * (majorR + minorR * cV0), minorR * sV0, sU1 * (majorR + minorR * cV0)})}
       [Vec3] p11{center.add(Vec3{cU1 * (majorR + minorR * cV1), minorR * sV1, sU1 * (majorR + minorR * cV1)})}
       [Vec3] p01{center.add(Vec3{cU0 * (majorR + minorR * cV1), minorR * sV1, sU0 * (majorR + minorR * cV1)})}
-      sh_push_tri_smooth(out, p00, p10, p11, n00, n10, n11, Vec2{u0, v0}, Vec2{u1, v0}, Vec2{u1, v1}, matId)
-      sh_push_tri_smooth(out, p00, p11, p01, n00, n11, n01, Vec2{u0, v0}, Vec2{u1, v1}, Vec2{u0, v1}, matId)
+      sh_push_tri_smooth(out, p00, p11, p10, n00, n11, n10, Vec2{u0, v0}, Vec2{u1, v1}, Vec2{u1, v0}, matId)
+      sh_push_tri_smooth(out, p00, p01, p11, n00, n01, n11, Vec2{u0, v0}, Vec2{u0, v1}, Vec2{u1, v1}, matId)
     }
   }
 }
@@ -453,6 +455,89 @@ build_caustic_glass_scene([f32] aspect) {
   return(sc)
 }
 
+// 10. Golden-Hour Nishita Physical Sun & Sky Showcase
+[public return<RenderScene> effects(heap_alloc)]
+build_golden_hour_scene([f32] aspect) {
+  [RenderScene mut] sc{RenderScene{}}
+  sc.hasSky = false
+  sc.envIntensity = 1.0f32
+  sc.sky = NishitaSkyConfig{
+    [enabled] true,
+    [sunElevationDeg] 14.0f32,
+    [sunAzimuthDeg] 138.0f32,
+    [turbidity] 2.8f32,
+    [ozone] 1.15f32,
+    [altitudeMeters] 150.0f32,
+    [intensity] 1.25f32,
+    [sunDiscScale] 1.8f32
+  }
+  sc.camera = RenderCamera{
+    [eye] Vec3{0.0, 1.38, 4.35}, [target] Vec3{0.0, 0.72, 0.0}, [up] Vec3{0.0, 1.0, 0.0},
+    [fovYDeg] 36.0, [aspect] /std/math/max(0.05, aspect)
+  }
+
+  // 0: Warm matte travertine / limestone floor
+  scene_add_material(sc,
+    OpenPbrMaterial{[baseColor] Vec3{0.58, 0.54, 0.48}, [specularWeight] 0.25, [specularRoughness] 0.68},
+    RenderMaterialMeta{[texType] TEX_CHECKERBOARD(), [texScale] 0.65, [texUseWorldXZ] true,
+      [texColorA] Vec3{0.62, 0.58, 0.52}, [texColorB] Vec3{0.44, 0.41, 0.37}})
+  // 1: Sculptural clear dispersive glass sphere
+  scene_add_material(sc,
+    OpenPbrMaterial{[baseColor] Vec3{1.0, 1.0, 1.0}, [specularWeight] 1.0, [specularRoughness] 0.012,
+      [specularIor] 1.52, [transmissionWeight] 1.0, [transmissionColor] Vec3{0.96, 0.99, 1.0},
+      [transmissionDispersionAbbe] 42.0},
+    RenderMaterialMeta{[isGlass] true, [useGlassPreset] true, [glassPreset] GlassPreset.bk7, [mediumPriority] 20})
+  // 2: Brushed 24k gold torus / sculptural ring
+  scene_add_material(sc,
+    OpenPbrMaterial{[baseColor] Vec3{1.0, 0.77, 0.33}, [baseMetalness] 1.0, [specularRoughness] 0.14},
+    RenderMaterialMeta{})
+  // 3: Architectural dark basalt pedestal
+  scene_add_material(sc,
+    OpenPbrMaterial{[baseColor] Vec3{0.18, 0.185, 0.20}, [specularWeight] 0.38, [specularRoughness] 0.48},
+    RenderMaterialMeta{})
+
+  [vector<RenderTri> mut] tris{vector<RenderTri>()}
+  sh_push_plane_xz(tris, 0.0, 160.0, 0)
+
+  // Low stepped cylindrical-feeling pedestal (hexagonal/square stone plinth built cleanly from quads)
+  [f32] px{0.85}; [f32] pz{0.85}; [f32] ph{0.34}
+  [Vec3] nU{Vec3{0.0, 1.0, 0.0}}; [Vec3] nF{Vec3{0.0, 0.0, 1.0}}; [Vec3] nB{Vec3{0.0, 0.0, -1.0}}
+  [Vec3] nL{Vec3{-1.0, 0.0, 0.0}}; [Vec3] nR{Vec3{1.0, 0.0, 0.0}}
+  [Vec3] c0{Vec3{-px, ph, -pz}}; [Vec3] c1{Vec3{px, ph, -pz}}; [Vec3] c2{Vec3{px, ph, pz}}; [Vec3] c3{Vec3{-px, ph, pz}}
+  [Vec3] d0{Vec3{-px, 0.0, -pz}}; [Vec3] d1{Vec3{px, 0.0, -pz}}; [Vec3] d2{Vec3{px, 0.0, pz}}; [Vec3] d3{Vec3{-px, 0.0, pz}}
+  // Top face
+  sh_push_tri_smooth(tris, c0, c3, c2, nU, nU, nU, Vec2{0.0, 0.0}, Vec2{0.0, 1.0}, Vec2{1.0, 1.0}, 3)
+  sh_push_tri_smooth(tris, c0, c2, c1, nU, nU, nU, Vec2{0.0, 0.0}, Vec2{1.0, 1.0}, Vec2{1.0, 0.0}, 3)
+  // Front (+Z)
+  sh_push_tri_smooth(tris, d3, d2, c2, nF, nF, nF, Vec2{0.0, 0.0}, Vec2{1.0, 0.0}, Vec2{1.0, 1.0}, 3)
+  sh_push_tri_smooth(tris, d3, c2, c3, nF, nF, nF, Vec2{0.0, 0.0}, Vec2{1.0, 1.0}, Vec2{0.0, 1.0}, 3)
+  // Back (-Z)
+  sh_push_tri_smooth(tris, d1, d0, c0, nB, nB, nB, Vec2{0.0, 0.0}, Vec2{1.0, 0.0}, Vec2{1.0, 1.0}, 3)
+  sh_push_tri_smooth(tris, d1, c0, c1, nB, nB, nB, Vec2{0.0, 0.0}, Vec2{1.0, 1.0}, Vec2{0.0, 1.0}, 3)
+  // Left (-X)
+  sh_push_tri_smooth(tris, d0, d3, c3, nL, nL, nL, Vec2{0.0, 0.0}, Vec2{1.0, 0.0}, Vec2{1.0, 1.0}, 3)
+  sh_push_tri_smooth(tris, d0, c3, c0, nL, nL, nL, Vec2{0.0, 0.0}, Vec2{1.0, 1.0}, Vec2{0.0, 1.0}, 3)
+  // Right (+X)
+  sh_push_tri_smooth(tris, d2, d1, c1, nR, nR, nR, Vec2{0.0, 0.0}, Vec2{1.0, 0.0}, Vec2{1.0, 1.0}, 3)
+  sh_push_tri_smooth(tris, d2, c1, c2, nR, nR, nR, Vec2{0.0, 0.0}, Vec2{1.0, 1.0}, Vec2{0.0, 1.0}, 3)
+
+  // Brushed gold torus resting on the plinth
+  sh_push_torus(tris, Vec3{0.0, ph + 0.14, 0.0}, 0.56, 0.14, 48, 22, 2)
+  // Sculptural clear glass sphere nestled in the gold torus
+  sh_push_sphere(tris, Vec3{0.0, ph + 0.56, 0.0}, 0.56, 40, 20, 1)
+  // Companion brushed gold accent sphere to the right
+  sh_push_sphere(tris, Vec3{1.42, 0.34, 0.38}, 0.34, 28, 14, 2)
+
+  [vector<CwbvhBlas> mut] blases{vector<CwbvhBlas>()}
+  [vector<TlasInstance> mut] insts{vector<TlasInstance>()}
+  [CwbvhBlas] blas{cwbvh_blas_build(tris)}
+  insts.push(tlas_instance_new(0, 0, mat4_identity(), blas.bounds))
+  blases.push(blas)
+  sc.tlas = cwbvh_tlas_build(blases, insts)
+  scene_prepare_env(sc)
+  return(sc)
+}
+
 [private return<bool> effects(none)]
 sh_eq([StringView] a, [StringView] b) {
   if(a.count() != b.count()) { return(false) }
@@ -503,6 +588,9 @@ build_ljus_preset_scene([StringView] name, [f32] aspect) {
   }
   if(sh_eq(name, "caustic-glass")) {
     return(build_caustic_glass_scene(asp))
+  }
+  if(sh_eq(name, "golden-hour")) {
+    return(build_golden_hour_scene(asp))
   }
   [RenderScene mut] fallback{build_spectral_atelier_scene()}
   fallback.camera.aspect = asp
