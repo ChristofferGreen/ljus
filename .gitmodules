@@ -1,0 +1,3 @@
+[submodule "external/PrimeStruct"]
+	path = external/PrimeStruct
+	url = https://github.com/ChristofferGreen/PrimeStruct.git

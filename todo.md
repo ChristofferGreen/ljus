@@ -1,8 +1,5 @@
 # Todo
 
-- [ ] **Pin `external/PrimeStruct` Submodule in `ljus` after Pushing `PrimeStruct` `master`**
-  - Push `/Users/chrgre01/src/PrimeStruct` `master` (`13a7a58df`) to `origin/master` and add `external/PrimeStruct` submodule to `ljus` so fresh `git clone --recurse-submodules` works out of the box.
-
 - [ ] **Custom Ljus-Rendered `Ljus.icns` App Icon & GitHub Visual Showcase Gallery**
   - Render a `1024×1024` dispersive prism & spectral rainbow icon using `ljus` itself, package `macos/Ljus.icns` via `iconutil`, and wire `CFBundleIconFile` in `macos/Info.plist` + `tools/bundle.sh`.
   - Generate compact showcase images under `docs/gallery/` (`spectral_atelier.png`, `newton_prism.png`, `bokeh_hdri.png`, `ljus_studio_ui.png`) and embed them in `README.md`.
