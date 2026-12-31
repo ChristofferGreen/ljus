@@ -16,6 +16,7 @@ import<"bsdf_layered.prime">
 import<"integrator_wavefront.prime">
 import<"gpu_env_dof.prime">
 import<"gpu_textures.prime">
+import<"gpu_volumes.prime">
 
 // Layout strides for flattened GPU tables (shared with gpu_wavefront.prime).
 [public return<i32> effects(none)] GPU_NODE_F32_STRIDE() { return(54) }
@@ -46,7 +47,9 @@ GpuScene() {
   [public vector<f32>] triF32{vector<f32>()}
   [public vector<i32>] triI32{vector<i32>()}
   [public vector<f32>] matF32{vector<f32>()}
+  [public vector<f32>] matSssF32{vector<f32>()}
   [public vector<i32>] matI32{vector<i32>()}
+  [public bool] hasVolumesOrSss{false}
   [public vector<f32>] lightF32{vector<f32>()}
   [public vector<i32>] lightI32{vector<i32>()}
   [public vector<f32>] globalsF32{vector<f32>()}
@@ -301,6 +304,11 @@ upload_gpu_scene([RenderScene] sc) {
     g.matF32.push(m.thinFilmThicknessNm)
     g.matF32.push(m.thinFilmIor)
 
+    g.matSssF32.push(m.subsurfaceWeight)
+    g.matSssF32.push(m.subsurfaceColor.x); g.matSssF32.push(m.subsurfaceColor.y); g.matSssF32.push(m.subsurfaceColor.z)
+    g.matSssF32.push(m.subsurfaceRadiusScale)
+    if(m.subsurfaceWeight > 0.05f32) { g.hasVolumesOrSss = true }
+
     g.matI32.push(meta.texType)
     g.matI32.push(if(meta.texUseWorldXZ) { 1 } else { 0 })
     g.matI32.push(if(meta.isGlass) { 1 } else { 0 })
@@ -401,11 +409,24 @@ upload_gpu_scene([RenderScene] sc) {
   g.globalsF32.push(sc.envMap.intensity * sc.envIntensity)              // 499
   g.globalsF32.push(sc.envMap.rotationY)                                // 500
 
+  // 7b. Bounded heterogeneous VolumeBox (globalsF32[501..517]).
+  [VolumeBox] vb{sc.volumeBox}
+  if(vb.enabled) { g.hasVolumesOrSss = true }
+  g.globalsF32.push(if(vb.enabled) { 1.0f32 } else { 0.0f32 })          // 501
+  g.globalsF32.push(vb.minP.x); g.globalsF32.push(vb.minP.y); g.globalsF32.push(vb.minP.z)
+  g.globalsF32.push(vb.maxP.x); g.globalsF32.push(vb.maxP.y); g.globalsF32.push(vb.maxP.z)
+  g.globalsF32.push(vb.densityScale)                                    // 508
+  g.globalsF32.push(vb.anisotropyG)                                     // 509
+  g.globalsF32.push(vb.albedoRgb.x); g.globalsF32.push(vb.albedoRgb.y); g.globalsF32.push(vb.albedoRgb.z)
+  g.globalsF32.push(vb.emissionRgb.x); g.globalsF32.push(vb.emissionRgb.y); g.globalsF32.push(vb.emissionRgb.z)
+  g.globalsF32.push(vb.noiseScale)                                      // 516
+  g.globalsF32.push(vb.noiseThreshold)                                  // 517
+
   // Pad empty vectors so /std/gpu/upload always receives >= 1 element.
   gpu_pad_f32(g.nodeF32); gpu_pad_i32(g.nodeI32); gpu_pad_i32(g.bvhIndexI32)
   gpu_pad_f32(g.instF32); gpu_pad_i32(g.instI32)
   gpu_pad_f32(g.triF32); gpu_pad_i32(g.triI32)
-  gpu_pad_f32(g.matF32); gpu_pad_i32(g.matI32)
+  gpu_pad_f32(g.matF32); gpu_pad_f32(g.matSssF32); gpu_pad_i32(g.matI32)
   gpu_pad_f32(g.lightF32); gpu_pad_i32(g.lightI32)
   gpu_pad_f32(g.globalsF32)
   gpu_pad_i32(g.shaderOpsI32); gpu_pad_f32(g.shaderConstsF32); gpu_pad_i32(g.shaderMatI32)

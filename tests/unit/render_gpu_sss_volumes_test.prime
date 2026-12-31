@@ -1,0 +1,211 @@
+import /std/test/*
+import /std/math/*
+import /std/collections/*
+import<"../../src/math/mat4.prime">
+import<"../../src/render/gpu_volumes.prime">
+import<"../../src/render/gpu_scene.prime">
+import<"../../src/render/gpu_wavefront.prime">
+import<"../../src/render/integrator_wavefront.prime">
+import<"../../src/render/bvh_cwbvh.prime">
+import<"../../src/render/bsdf_layered.prime">
+import<"../../src/render/film_color.prime">
+import<"../../src/io/ljus_scene.prime">
+
+[private return<void> effects(heap_alloc)]
+t_push_quad(
+  [vector<RenderTri> mut] out,
+  [Vec3] a, [Vec3] b, [Vec3] c, [Vec3] d,
+  [Vec3] n, [i32] matId
+) {
+  [i32] id0{out.count()}
+  out.push(RenderTri{[v0] a, [v1] b, [v2] c, [n0] n, [n1] n, [n2] n, [uv0] Vec2{0.0, 0.0}, [uv1] Vec2{1.0, 0.0}, [uv2] Vec2{1.0, 1.0}, [primId] id0, [materialId] matId})
+  [i32] id1{out.count()}
+  out.push(RenderTri{[v0] a, [v1] c, [v2] d, [n0] n, [n1] n, [n2] n, [uv0] Vec2{0.0, 0.0}, [uv1] Vec2{1.0, 1.0}, [uv2] Vec2{0.0, 1.0}, [primId] id1, [materialId] matId})
+}
+
+[private return<void> effects(heap_alloc)]
+t_push_slab([vector<RenderTri> mut] out, [f32] hx, [f32] hy, [f32] z0, [f32] z1, [i32] matId) {
+  [Vec3] p000{Vec3{-hx, -hy, z0}}; [Vec3] p100{Vec3{hx, -hy, z0}}
+  [Vec3] p110{Vec3{hx, hy, z0}};   [Vec3] p010{Vec3{-hx, hy, z0}}
+  [Vec3] p001{Vec3{-hx, -hy, z1}}; [Vec3] p101{Vec3{hx, -hy, z1}}
+  [Vec3] p111{Vec3{hx, hy, z1}};   [Vec3] p011{Vec3{-hx, hy, z1}}
+  t_push_quad(out, p001, p101, p111, p011, Vec3{0.0, 0.0, 1.0}, matId)
+  t_push_quad(out, p100, p000, p010, p110, Vec3{0.0, 0.0, -1.0}, matId)
+  t_push_quad(out, p000, p001, p011, p010, Vec3{-1.0, 0.0, 0.0}, matId)
+  t_push_quad(out, p101, p100, p110, p111, Vec3{1.0, 0.0, 0.0}, matId)
+  t_push_quad(out, p011, p111, p110, p010, Vec3{0.0, 1.0, 0.0}, matId)
+  t_push_quad(out, p000, p100, p101, p001, Vec3{0.0, -1.0, 0.0}, matId)
+}
+
+[private return<f32> effects(heap_alloc)]
+t_avg_green([RenderFilm] film) {
+  [f32 mut] sum{0.0f32}
+  [f32 mut] cnt{0.0f32}
+  for([i32 mut] i{0}; i < film.weightSum.count(); ++i) {
+    if(film.weightSum[i] > 0.0f32) {
+      sum = sum + film.rgbG[i] / film.weightSum[i]
+      cnt = cnt + 1.0f32
+    }
+  }
+  if(cnt <= 0.0f32) { return(0.0f32) }
+  return(sum / cnt)
+}
+
+[test]
+test_hg_phase_sampling_and_chiang_albedo() {
+  [f32 mut] sumIso{0.0f32}
+  [f32 mut] sumFwd{0.0f32}
+  [i32] n{64}
+  for([i32 mut] i{0}; i < n; ++i) {
+    [f32] u{(convert<f32>(i) + 0.5f32) / convert<f32>(n)}
+    sumIso = sumIso + gwf_hg_cos_theta(0.0f32, u)
+    sumFwd = sumFwd + gwf_hg_cos_theta(0.7f32, u)
+  }
+  [f32] meanIso{sumIso / convert<f32>(n)}
+  [f32] meanFwd{sumFwd / convert<f32>(n)}
+  assert(/std/math/abs(meanIso) < 0.05f32)
+  assert(meanFwd > 0.5f32)
+
+  [f32] aLow{gwf_sss_single_albedo(0.1f32)}
+  [f32] aHigh{gwf_sss_single_albedo(0.9f32)}
+  assert(aLow > 0.01f32 && aLow < aHigh)
+  assert(aHigh > 0.90f32 && aHigh <= 0.995f32)
+}
+
+[test]
+test_volume_box_density_falloff() {
+  [f32] dOut{gwf_vol_density(0.0f32, -0.5f32, 0.0f32, -2.0f32, 0.0f32, -2.0f32, 2.0f32, 2.0f32, 2.0f32, 1.4f32, 0.2f32, 1.5f32)}
+  assert(dOut == 0.0f32)
+  [f32] dFace{gwf_vol_density(0.0f32, 0.0f32, 0.0f32, -2.0f32, 0.0f32, -2.0f32, 2.0f32, 2.0f32, 2.0f32, 1.4f32, 0.2f32, 1.5f32)}
+  assert(dFace == 0.0f32)
+
+  [f32 mut] maxD{0.0f32}
+  for([i32 mut] iy{0}; iy < 5; ++iy) {
+    for([i32 mut] ix{0}; ix < 5; ++ix) {
+      [f32] px{-0.8f32 + convert<f32>(ix) * 0.4f32}
+      [f32] py{0.4f32 + convert<f32>(iy) * 0.3f32}
+      [f32] d{gwf_vol_density(px, py, 0.1f32, -2.0f32, 0.0f32, -2.0f32, 2.0f32, 2.0f32, 2.0f32, 1.4f32, 0.2f32, 1.5f32)}
+      if(d > maxD) { maxD = d }
+    }
+  }
+  assert(maxD > 0.05f32)
+}
+
+[test effects(heap_alloc, gpu_dispatch)]
+test_random_walk_sss_transmits_backlight() {
+  // Build two identical scenes: thin jade slab backlit by bright AreaLight.
+  [RenderScene mut] scOpaque{RenderScene{}}
+  [RenderScene mut] scSss{RenderScene{}}
+  scOpaque.hasSky = false; scSss.hasSky = false
+  scOpaque.camera = RenderCamera{[eye] Vec3{0.0, 0.0, 2.2}, [target] Vec3{0.0, 0.0, 0.0}, [up] Vec3{0.0, 1.0, 0.0}, [fovYDeg] 35.0, [aspect] 1.0}
+  scSss.camera = scOpaque.camera
+
+  scene_add_material(scOpaque,
+    OpenPbrMaterial{[baseColor] Vec3{0.15, 0.85, 0.42}, [specularWeight] 0.1, [specularRoughness] 0.4,
+      [subsurfaceWeight] 0.0, [subsurfaceColor] Vec3{0.15, 0.85, 0.42}, [subsurfaceRadiusScale] 0.35},
+    RenderMaterialMeta{})
+  scene_add_material(scSss,
+    OpenPbrMaterial{[baseColor] Vec3{0.15, 0.85, 0.42}, [specularWeight] 0.1, [specularRoughness] 0.4,
+      [subsurfaceWeight] 0.9, [subsurfaceColor] Vec3{0.15, 0.85, 0.42}, [subsurfaceRadiusScale] 0.35},
+    RenderMaterialMeta{})
+
+  [vector<RenderTri> mut] tris{vector<RenderTri>()}
+  t_push_slab(tris, 2.0f32, 2.0f32, -0.06f32, 0.06f32, 0)
+  [CwbvhBlas] blas{cwbvh_blas_build(tris)}
+  [vector<CwbvhBlas> mut] blases{vector<CwbvhBlas>()}
+  [vector<TlasInstance> mut] insts{vector<TlasInstance>()}
+  insts.push(tlas_instance_new(0, 0, mat4_identity(), blas.bounds))
+  blases.push(blas)
+  scOpaque.tlas = cwbvh_tlas_build(blases, insts)
+  scSss.tlas = scOpaque.tlas
+
+  [AreaLight] backLight{make_area_light_quad(Vec3{0.0, 0.0, -0.45}, Vec3{1.5, 0.0, 0.0}, Vec3{0.0, 1.5, 0.0}, Vec3{1.0, 1.0, 1.0}, 45.0f32, -1)}
+  scOpaque.lights.push(backLight)
+  scSss.lights.push(backLight)
+  scene_prepare_env(scOpaque); scene_prepare_env(scSss)
+
+  [RenderConfig] cfg{RenderConfig{[width] 8, [height] 8, [spp] 8, [maxBounces] 10, [baseSeed] 42u64}}
+  [RenderFilm] fOpaque{render_scene_to_film_gpu(scOpaque, cfg)}
+  [RenderFilm] fSss{render_scene_to_film_gpu(scSss, cfg)}
+  [f32] gOpaque{t_avg_green(fOpaque)}
+  [f32] gSss{t_avg_green(fSss)}
+  assert(gSss > gOpaque + 0.05f32)
+}
+
+[test effects(heap_alloc, gpu_dispatch)]
+test_volume_box_scatters_in_dark_room() {
+  [RenderScene mut] scEmpty{RenderScene{}}
+  [RenderScene mut] scVol{RenderScene{}}
+  scEmpty.hasSky = false; scVol.hasSky = false
+  scEmpty.camera = RenderCamera{[eye] Vec3{0.0, 1.0, 2.5}, [target] Vec3{0.0, 1.0, 0.0}, [up] Vec3{0.0, 1.0, 0.0}, [fovYDeg] 45.0, [aspect] 1.0}
+  scVol.camera = scEmpty.camera
+
+  // Pitch-black matte back wall so empty air renders strictly 0.
+  scene_add_material(scEmpty, OpenPbrMaterial{[baseColor] Vec3{0.0, 0.0, 0.0}, [specularWeight] 0.0, [specularRoughness] 1.0}, RenderMaterialMeta{})
+  scene_add_material(scVol, OpenPbrMaterial{[baseColor] Vec3{0.0, 0.0, 0.0}, [specularWeight] 0.0, [specularRoughness] 1.0}, RenderMaterialMeta{})
+
+  [vector<RenderTri> mut] tris{vector<RenderTri>()}
+  t_push_quad(tris, Vec3{-4.0, -1.0, -2.5}, Vec3{4.0, -1.0, -2.5}, Vec3{4.0, 4.0, -2.5}, Vec3{-4.0, 4.0, -2.5}, Vec3{0.0, 0.0, 1.0}, 0)
+  [CwbvhBlas] blas{cwbvh_blas_build(tris)}
+  [vector<CwbvhBlas> mut] blases{vector<CwbvhBlas>()}
+  [vector<TlasInstance> mut] insts{vector<TlasInstance>()}
+  insts.push(tlas_instance_new(0, 0, mat4_identity(), blas.bounds))
+  blases.push(blas)
+  scEmpty.tlas = cwbvh_tlas_build(blases, insts)
+  scVol.tlas = scEmpty.tlas
+
+  [AreaLight] topLight{make_area_light_quad(Vec3{0.0, 2.6, 0.0}, Vec3{1.5, 0.0, 0.0}, Vec3{0.0, 0.0, 1.5}, Vec3{1.0, 0.96, 0.90}, 40.0f32, -1)}
+  scEmpty.lights.push(topLight)
+  scVol.lights.push(topLight)
+
+  scVol.volumeBox = VolumeBox{
+    [enabled] true,
+    [minP] Vec3{-2.2, -0.2, -2.2},
+    [maxP] Vec3{2.2, 2.4, 2.2},
+    [densityScale] 2.0f32,
+    [anisotropyG] 0.25f32,
+    [albedoRgb] Vec3{0.95, 0.95, 0.95},
+    [emissionRgb] Vec3{0.0, 0.0, 0.0},
+    [noiseScale] 1.2f32,
+    [noiseThreshold] 0.15f32
+  }
+  scene_prepare_env(scEmpty); scene_prepare_env(scVol)
+
+  [RenderConfig] cfg{RenderConfig{[width] 8, [height] 8, [spp] 8, [maxBounces] 6, [baseSeed] 77u64}}
+  [RenderFilm] fEmpty{render_scene_to_film_gpu(scEmpty, cfg)}
+  [RenderFilm] fVol{render_scene_to_film_gpu(scVol, cfg)}
+  [f32] gEmpty{t_avg_green(fEmpty)}
+  [f32] gVol{t_avg_green(fVol)}
+  assert(gEmpty < 0.001f32)
+  assert(gVol > 0.02f32)
+}
+
+[test effects(heap_alloc)]
+test_ljus_volume_box_and_sss_roundtrip() {
+  [RenderScene mut] sc{RenderScene{}}
+  scene_add_material(sc,
+    OpenPbrMaterial{[baseColor] Vec3{0.2, 0.8, 0.4}, [subsurfaceWeight] 0.85f32, [subsurfaceColor] Vec3{0.15, 0.82, 0.40}, [subsurfaceRadiusScale] 0.28f32},
+    RenderMaterialMeta{})
+  sc.volumeBox = VolumeBox{
+    [enabled] true,
+    [minP] Vec3{-1.5, 0.1, -1.2},
+    [maxP] Vec3{1.8, 2.4, 1.5},
+    [densityScale] 0.75f32,
+    [anisotropyG] 0.42f32,
+    [albedoRgb] Vec3{0.88, 0.92, 0.97},
+    [emissionRgb] Vec3{0.01, 0.02, 0.03},
+    [noiseScale] 1.65f32,
+    [noiseThreshold] 0.31f32
+  }
+  [String] json{ljus_serialize_scene(sc)}
+  [LjusSceneLoadResult] loaded{ljus_deserialize_scene(json.view())}
+  assert(loaded.ok)
+  assert(loaded.scene.volumeBox.enabled)
+  assert(/std/math/abs(loaded.scene.volumeBox.minP.x - (-1.5f32)) < 0.001f32)
+  assert(/std/math/abs(loaded.scene.volumeBox.maxP.y - 2.4f32) < 0.001f32)
+  assert(/std/math/abs(loaded.scene.volumeBox.densityScale - 0.75f32) < 0.001f32)
+  assert(/std/math/abs(loaded.scene.volumeBox.anisotropyG - 0.42f32) < 0.001f32)
+  assert(/std/math/abs(loaded.scene.volumeBox.noiseScale - 1.65f32) < 0.001f32)
+  assert(/std/math/abs(loaded.scene.volumeBox.noiseThreshold - 0.31f32) < 0.001f32)
+  assert(/std/math/abs(loaded.scene.materials[0].subsurfaceRadiusScale - 0.28f32) < 0.001f32)
+}

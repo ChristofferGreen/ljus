@@ -1,0 +1,383 @@
+// PRISM GPU Random-Walk Subsurface Scattering (SSS) & Bounded Heterogeneous Volumes.
+// Pure domain module (zero /std/ui/* or FFI imports) so primec --test runs on the VM
+// and Metal 3.0 [compute] kernels lower natively with cpu_fallbacks=0.
+import /std/math/*
+import<"../math/mat4.prime">
+import<"gpu_wavefront_math.prime">
+import<"shader_eval.prime">
+
+// Fixed offsets & strides (shared with gpu_scene.prime and gpu_wavefront.prime).
+[public return<i32> effects(none)] GPU_GLOB_VOL_OFFSET() { return(501) }
+[public return<i32> effects(none)] GPU_MAT_SSS_STRIDE() { return(5) }
+
+// Bounded heterogeneous 3D fBM cloud/mist/smoke volume box.
+[public struct]
+VolumeBox() {
+  [public bool] enabled{false}
+  [public Vec3] minP{Vec3{-2.0, 0.0, -2.0}}
+  [public Vec3] maxP{Vec3{2.0, 2.5, 2.0}}
+  [public f32] densityScale{1.2}
+  [public f32] anisotropyG{0.35}
+  [public Vec3] albedoRgb{Vec3{0.92, 0.94, 0.96}}
+  [public Vec3] emissionRgb{Vec3{0.0, 0.0, 0.0}}
+  [public f32] noiseScale{1.4}
+  [public f32] noiseThreshold{0.38}
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Scalar GPU Volume & SSS Optical Helpers (1-cycle SFU math, VM + Metal)
+// ---------------------------------------------------------------------------
+
+[public return<f32> effects(none)]
+gwf_ln([f32] x) {
+  return(gwf_log2(/std/gpu/max(1.0e-6f32, x)) * 0.69314718f32)
+}
+
+// Exact Henyey-Greenstein phase function cosine sampling.
+[public return<f32> effects(none)]
+gwf_hg_cos_theta([f32] gIn, [f32] uIn) {
+  [f32] g{gwf_clamp(gIn, -0.95f32, 0.95f32)}
+  [f32] u{gwf_clamp(uIn, 0.0f32, 0.999999f32)}
+  if(/std/gpu/abs(g) < 1.0e-3f32) {
+    return(1.0f32 - 2.0f32 * u)
+  }
+  [f32] sqr{(1.0f32 - g * g) / (1.0f32 - g + 2.0f32 * g * u)}
+  return(gwf_clamp((1.0f32 + g * g - sqr * sqr) / (2.0f32 * g), -1.0f32, 1.0f32))
+}
+
+// Exact Henyey-Greenstein phase function p(cosTheta, g).
+[public return<f32> effects(none)]
+gwf_hg_phase([f32] cosTheta, [f32] gIn) {
+  [f32] g{gwf_clamp(gIn, -0.95f32, 0.95f32)}
+  [f32] g2{g * g}
+  [f32] denom{/std/gpu/max(1.0e-5f32, 1.0f32 + g2 - 2.0f32 * g * cosTheta)}
+  return((1.0f32 - g2) / (4.0f32 * gwf_pi() * denom * gwf_sqrt(denom)))
+}
+
+// Chiang et al. (2016) / Burley single-scattering albedo mapping from artistic diffuse reflectance R.
+[public return<f32> effects(none)]
+gwf_sss_single_albedo([f32] cIn) {
+  [f32] r{gwf_clamp(cIn, 0.0f32, 1.0f32)}
+  [f32] r2{r * r}
+  [f32] r3{r2 * r}
+  [f32] a{1.0f32 - gwf_exp(-5.09406f32 * r + 2.61188f32 * r2 - 4.31805f32 * r3)}
+  return(gwf_clamp(a, 0.01f32, 0.995f32))
+}
+
+// Smooth edge falloff inside [minP, maxP] * clamped 3-octave 3D fBM density.
+[public return<f32> effects(none)]
+gwf_vol_density(
+  [f32] px, [f32] py, [f32] pz,
+  [f32] minX, [f32] minY, [f32] minZ,
+  [f32] maxX, [f32] maxY, [f32] maxZ,
+  [f32] nScale, [f32] nThresh, [f32] dScale
+) {
+  if(dScale <= 0.0f32) { return(0.0f32) }
+  [f32] spanX{/std/gpu/max(1.0e-4f32, maxX - minX)}
+  [f32] spanY{/std/gpu/max(1.0e-4f32, maxY - minY)}
+  [f32] spanZ{/std/gpu/max(1.0e-4f32, maxZ - minZ)}
+  [f32] ux{(px - minX) / spanX}
+  [f32] uy{(py - minY) / spanY}
+  [f32] uz{(pz - minZ) / spanZ}
+  if(ux <= 0.0f32 || ux >= 1.0f32 || uy <= 0.0f32 || uy >= 1.0f32 || uz <= 0.0f32 || uz >= 1.0f32) {
+    return(0.0f32)
+  }
+  [f32] fx{sh_smoothstep(0.0f32, 0.16f32, /std/gpu/min(ux, 1.0f32 - ux))}
+  [f32] fy{sh_smoothstep(0.0f32, 0.16f32, /std/gpu/min(uy, 1.0f32 - uy))}
+  [f32] fz{sh_smoothstep(0.0f32, 0.16f32, /std/gpu/min(uz, 1.0f32 - uz))}
+  [f32] edge{fx * fy * fz}
+  [f32] n{sh_fbm3(px, py, pz, nScale, 3, 0.55f32, 2.05f32, 13)}
+  [f32] d{/std/gpu/max(0.0f32, n - nThresh) * dScale * edge}
+  return(/std/gpu/min(d, dScale))
+}
+
+[private return<f32> effects(none)]
+gwf_vol_slab_t([f32] ox, [f32] oy, [f32] oz, [f32] dx, [f32] dy, [f32] dz,
+               [f32] minX, [f32] minY, [f32] minZ, [f32] maxX, [f32] maxY, [f32] maxZ,
+               [i32] wantMax) {
+  [f32] ix{gwf_safe_inv(dx)}; [f32] iy{gwf_safe_inv(dy)}; [f32] iz{gwf_safe_inv(dz)}
+  [f32] t1{(minX - ox) * ix}; [f32] t2{(maxX - ox) * ix}
+  [f32] t3{(minY - oy) * iy}; [f32] t4{(maxY - oy) * iy}
+  [f32] t5{(minZ - oz) * iz}; [f32] t6{(maxZ - oz) * iz}
+  [f32] tMin{/std/gpu/max(/std/gpu/max(/std/gpu/min(t1, t2), /std/gpu/min(t3, t4)), /std/gpu/min(t5, t6))}
+  [f32] tMax{/std/gpu/min(/std/gpu/min(/std/gpu/max(t1, t2), /std/gpu/max(t3, t4)), /std/gpu/max(t5, t6))}
+  if(wantMax != 0) { return(tMax) }
+  return(tMin)
+}
+
+// ---------------------------------------------------------------------------
+// Dedicated [compute] Kernel: Random-Walk SSS & Heterogeneous VolumeBox
+// ---------------------------------------------------------------------------
+[compute workgroup_size(64, 1, 1)]
+/gpu_wf_step_volume(
+  [Buffer<f32>] lightF32, [Buffer<f32>] globalsF32,
+  [Buffer<f32>] pathF32, [Buffer<i32>] pathI32, [Buffer<f32>] hitF32,
+  [Buffer<f32>] shadowF32,
+  [i32] numPaths, [i32] lightCount
+) {
+  [i32] gid{/std/gpu/global_id_x()}
+  if(gid >= numPaths) { return() }
+  if(/std/gpu/buffer_load(pathI32, 4 * numPaths + gid) == 0) { return() }
+
+  [f32] rox{/std/gpu/buffer_load(pathF32, 0 * numPaths + gid)}
+  [f32] roy{/std/gpu/buffer_load(pathF32, 1 * numPaths + gid)}
+  [f32] roz{/std/gpu/buffer_load(pathF32, 2 * numPaths + gid)}
+  [f32] rdx{/std/gpu/buffer_load(pathF32, 3 * numPaths + gid)}
+  [f32] rdy{/std/gpu/buffer_load(pathF32, 4 * numPaths + gid)}
+  [f32] rdz{/std/gpu/buffer_load(pathF32, 5 * numPaths + gid)}
+  [f32] hitT{/std/gpu/buffer_load(pathF32, 31 * numPaths + gid)}
+  [i32] hitPrim{/std/gpu/buffer_load(pathI32, 7 * numPaths + gid)}
+  [i32 mut] rng{/std/gpu/buffer_load(pathI32, 2 * numPaths + gid)}
+  [i32 mut] flags{/std/gpu/buffer_load(pathI32, 5 * numPaths + gid)}
+
+  // Case A: Random-Walk Subsurface Scattering inside translucent solid (flag 64).
+  if(gwf_flag_has(flags, 64) != 0) {
+    if(hitPrim < 0) {
+      /std/gpu/buffer_store(pathI32, 5 * numPaths + gid, gwf_flag_set(flags, 64, 0))
+      return()
+    }
+    [f32] aR{/std/gpu/buffer_load(pathF32, 34 * numPaths + gid)}
+    [f32] aG{/std/gpu/buffer_load(pathF32, 35 * numPaths + gid)}
+    [f32] aB{/std/gpu/buffer_load(pathF32, 36 * numPaths + gid)}
+    [f32] sigmaT{/std/gpu/max(1.0e-3f32, /std/gpu/buffer_load(pathF32, 46 * numPaths + gid))}
+    rng = gwf_rng_next(rng)
+    [f32] tScat{-gwf_ln(/std/gpu/max(1.0e-6f32, 1.0f32 - gwf_rng_f32(rng))) / sigmaT}
+    /std/gpu/buffer_store(hitF32, 10 * numPaths + gid, 0.0f32)
+    [i32] nextB{/std/gpu/buffer_load(pathI32, 3 * numPaths + gid) + 1}
+    [i32 mut] alive{1}
+
+    if(tScat < hitT) {
+      // Interior scattering event via Henyey-Greenstein (g = 0.25).
+      [f32] pSx{rox + rdx * tScat}
+      [f32] pSy{roy + rdy * tScat}
+      [f32] pSz{roz + rdz * tScat}
+      rng = gwf_rng_next(rng); [f32] uCos{gwf_rng_f32(rng)}
+      rng = gwf_rng_next(rng); [f32] uPhi{gwf_rng_f32(rng)}
+      [f32] cosT{gwf_hg_cos_theta(0.25f32, uCos)}
+      [f32] sinT{gwf_sqrt(/std/gpu/max(0.0f32, 1.0f32 - cosT * cosT))}
+      [f32] phi{gwf_two_pi() * uPhi}
+      [f32] sgn{if(rdz < 0.0f32) { -1.0f32 } else { 1.0f32 }}
+      [f32] oa{-1.0f32 / (sgn + rdz)}; [f32] ob{rdx * rdy * oa}
+      [f32] tx{1.0f32 + sgn * rdx * rdx * oa}; [f32] ty{sgn * ob}; [f32] tz{-sgn * rdx}
+      [f32] bx{ob}; [f32] by{sgn + rdy * rdy * oa}; [f32] bz{-rdy}
+      [f32] lx{sinT * /std/gpu/cos(phi)}; [f32] ly{sinT * /std/gpu/sin(phi)}
+      [f32] ndx{tx * lx + bx * ly + rdx * cosT}
+      [f32] ndy{ty * lx + by * ly + rdy * cosT}
+      [f32] ndz{tz * lx + bz * ly + rdz * cosT}
+      [f32] invL{1.0f32 / /std/gpu/max(1.0e-12f32, gwf_sqrt(ndx * ndx + ndy * ndy + ndz * ndz))}
+      /std/gpu/buffer_store(pathF32, 0 * numPaths + gid, pSx)
+      /std/gpu/buffer_store(pathF32, 1 * numPaths + gid, pSy)
+      /std/gpu/buffer_store(pathF32, 2 * numPaths + gid, pSz)
+      /std/gpu/buffer_store(pathF32, 3 * numPaths + gid, ndx * invL)
+      /std/gpu/buffer_store(pathF32, 4 * numPaths + gid, ndy * invL)
+      /std/gpu/buffer_store(pathF32, 5 * numPaths + gid, ndz * invL)
+      for([i32 mut] lane{0}; lane < 4; ++lane) {
+        [f32] lam{/std/gpu/buffer_load(pathF32, (18 + lane) * numPaths + gid)}
+        [f32] bL{/std/gpu/buffer_load(pathF32, (6 + lane) * numPaths + gid)}
+        /std/gpu/buffer_store(pathF32, (6 + lane) * numPaths + gid, bL * gwf_hdr_rgb_at_nm(aR, aG, aB, lam, 1.0f32))
+      }
+      if(nextB >= 4) {
+        [f32 mut] mB{0.0f32}
+        for([i32 mut] lane{0}; lane < 4; ++lane) { mB = /std/gpu/max(mB, /std/gpu/buffer_load(pathF32, (6 + lane) * numPaths + gid)) }
+        [f32] surv{gwf_clamp(mB, 0.05f32, 0.95f32)}; rng = gwf_rng_next(rng)
+        if(gwf_rng_f32(rng) >= surv) { alive = 0 } else {
+          [f32] invS{1.0f32 / surv}
+          for([i32 mut] lane{0}; lane < 4; ++lane) {
+            /std/gpu/buffer_store(pathF32, (6 + lane) * numPaths + gid, gwf_clamp_spec(/std/gpu/buffer_load(pathF32, (6 + lane) * numPaths + gid) * invS, 50.0f32))
+          }
+        }
+      }
+      flags = gwf_flag_set(flags, 1, 0)
+      /std/gpu/buffer_store(pathF32, 30 * numPaths + gid, gwf_hg_phase(cosT, 0.25f32))
+    } else {
+      // Exit boundary of the SSS object: clear flag 64 and scatter outward!
+      [f32] hitPx{/std/gpu/buffer_load(hitF32, 0 * numPaths + gid)}
+      [f32] hitPy{/std/gpu/buffer_load(hitF32, 1 * numPaths + gid)}
+      [f32] hitPz{/std/gpu/buffer_load(hitF32, 2 * numPaths + gid)}
+      [f32] outNx{-/std/gpu/buffer_load(hitF32, 3 * numPaths + gid)}
+      [f32] outNy{-/std/gpu/buffer_load(hitF32, 4 * numPaths + gid)}
+      [f32] outNz{-/std/gpu/buffer_load(hitF32, 5 * numPaths + gid)}
+      rng = gwf_rng_next(rng); [f32] u1{gwf_rng_f32(rng)}
+      rng = gwf_rng_next(rng); [f32] u2{gwf_rng_f32(rng)}
+      [f32] rr{gwf_sqrt(u1)}; [f32] phi{gwf_two_pi() * u2}
+      [f32] lx{rr * /std/gpu/cos(phi)}; [f32] ly{rr * /std/gpu/sin(phi)}
+      [f32] lz{gwf_sqrt(/std/gpu/max(0.0f32, 1.0f32 - lx * lx - ly * ly))}
+      [f32] sgn{if(outNz < 0.0f32) { -1.0f32 } else { 1.0f32 }}
+      [f32] oa{-1.0f32 / (sgn + outNz)}; [f32] ob{outNx * outNy * oa}
+      [f32] tx{1.0f32 + sgn * outNx * outNx * oa}; [f32] ty{sgn * ob}; [f32] tz{-sgn * outNx}
+      [f32] bx{ob}; [f32] by{sgn + outNy * outNy * oa}; [f32] bz{-outNy}
+      [f32] ndx{tx * lx + bx * ly + outNx * lz}
+      [f32] ndy{ty * lx + by * ly + outNy * lz}
+      [f32] ndz{tz * lx + bz * ly + outNz * lz}
+      [f32] invL{1.0f32 / /std/gpu/max(1.0e-12f32, gwf_sqrt(ndx * ndx + ndy * ndy + ndz * ndz))}
+      /std/gpu/buffer_store(pathF32, 0 * numPaths + gid, hitPx + outNx * (gwf_eps() * 2.5f32))
+      /std/gpu/buffer_store(pathF32, 1 * numPaths + gid, hitPy + outNy * (gwf_eps() * 2.5f32))
+      /std/gpu/buffer_store(pathF32, 2 * numPaths + gid, hitPz + outNz * (gwf_eps() * 2.5f32))
+      /std/gpu/buffer_store(pathF32, 3 * numPaths + gid, ndx * invL)
+      /std/gpu/buffer_store(pathF32, 4 * numPaths + gid, ndy * invL)
+      /std/gpu/buffer_store(pathF32, 5 * numPaths + gid, ndz * invL)
+      flags = gwf_flag_set(gwf_flag_set(flags, 64, 0), 1, 0)
+      /std/gpu/buffer_store(pathF32, 30 * numPaths + gid, lz * gwf_inv_pi())
+    }
+    /std/gpu/buffer_store(pathI32, 2 * numPaths + gid, rng)
+    /std/gpu/buffer_store(pathI32, 3 * numPaths + gid, nextB)
+    /std/gpu/buffer_store(pathI32, 4 * numPaths + gid, alive)
+    /std/gpu/buffer_store(pathI32, 5 * numPaths + gid, flags)
+    return()
+  }
+
+  // Case B: Bounded heterogeneous VolumeBox Woodcock delta tracking in air.
+  if(/std/gpu/buffer_load(globalsF32, 501) <= 0.5f32) { return() }
+  [f32] minX{/std/gpu/buffer_load(globalsF32, 502)}
+  [f32] minY{/std/gpu/buffer_load(globalsF32, 503)}
+  [f32] minZ{/std/gpu/buffer_load(globalsF32, 504)}
+  [f32] maxX{/std/gpu/buffer_load(globalsF32, 505)}
+  [f32] maxY{/std/gpu/buffer_load(globalsF32, 506)}
+  [f32] maxZ{/std/gpu/buffer_load(globalsF32, 507)}
+  [f32] dScale{/std/gpu/buffer_load(globalsF32, 508)}
+  if(dScale <= 1.0e-5f32) { return() }
+
+  [f32] tMaxHit{if(hitPrim >= 0) { hitT } else { 1.0e6f32 }}
+  [f32] tEnter{/std/gpu/max(1.0e-3f32, gwf_vol_slab_t(rox, roy, roz, rdx, rdy, rdz, minX, minY, minZ, maxX, maxY, maxZ, 0))}
+  [f32] tExit{/std/gpu/min(tMaxHit, gwf_vol_slab_t(rox, roy, roz, rdx, rdy, rdz, minX, minY, minZ, maxX, maxY, maxZ, 1))}
+  if(tExit <= tEnter) { return() }
+
+  [f32] anisoG{/std/gpu/buffer_load(globalsF32, 509)}
+  [f32] albR{/std/gpu/buffer_load(globalsF32, 510)}
+  [f32] albG{/std/gpu/buffer_load(globalsF32, 511)}
+  [f32] albB{/std/gpu/buffer_load(globalsF32, 512)}
+  [f32] emR{/std/gpu/buffer_load(globalsF32, 513)}
+  [f32] emG{/std/gpu/buffer_load(globalsF32, 514)}
+  [f32] emB{/std/gpu/buffer_load(globalsF32, 515)}
+  [f32] nScale{/std/gpu/buffer_load(globalsF32, 516)}
+  [f32] nThresh{/std/gpu/buffer_load(globalsF32, 517)}
+
+  [f32 mut] tCur{tEnter}
+  [bool mut] scattered{false}
+  [i32 mut] step{0}
+  while(step < 20 && !scattered) {
+    rng = gwf_rng_next(rng)
+    tCur = tCur - gwf_ln(/std/gpu/max(1.0e-6f32, 1.0f32 - gwf_rng_f32(rng))) / dScale
+    if(tCur >= tExit) { step = 20 } else {
+      [f32] px{rox + rdx * tCur}
+      [f32] py{roy + rdy * tCur}
+      [f32] pz{roz + rdz * tCur}
+      [f32] sigma{gwf_vol_density(px, py, pz, minX, minY, minZ, maxX, maxY, maxZ, nScale, nThresh, dScale)}
+      rng = gwf_rng_next(rng)
+      if(gwf_rng_f32(rng) * dScale < sigma) {
+        scattered = true
+      } else {
+        step = step + 1
+      }
+    }
+  }
+  if(!scattered) {
+    /std/gpu/buffer_store(pathI32, 2 * numPaths + gid, rng)
+    return()
+  }
+
+  // Real volumetric scattering event inside VolumeBox!
+  [f32] spx{rox + rdx * tCur}
+  [f32] spy{roy + rdy * tCur}
+  [f32] spz{roz + rdz * tCur}
+  /std/gpu/buffer_store(hitF32, 10 * numPaths + gid, 0.0f32)
+
+  // Add volumetric emission if non-zero.
+  if(emR > 0.0f32 || emG > 0.0f32 || emB > 0.0f32) {
+    for([i32 mut] lane{0}; lane < 4; ++lane) {
+      [f32] lam{/std/gpu/buffer_load(pathF32, (18 + lane) * numPaths + gid)}
+      [f32] p{(lam - 360.0f32) * 0.2f32}; [i32] i0{/std/math/clamp(convert<i32>(p), 0, 93)}; [f32] tf{p - convert<f32>(i0)}
+      [f32] d65{if(lam >= 360.0f32 && lam <= 830.0f32) { /std/gpu/buffer_load(globalsF32, 30 + i0) * (1.0f32 - tf) + /std/gpu/buffer_load(globalsF32, 31 + i0) * tf } else { 0.0f32 }}
+      [f32] bL{/std/gpu/buffer_load(pathF32, (6 + lane) * numPaths + gid)}
+      [f32] addL{bL * gwf_hdr_rgb_at_nm(emR, emG, emB, lam, d65)}
+      /std/gpu/buffer_store(pathF32, (10 + lane) * numPaths + gid, gwf_clamp_spec(/std/gpu/buffer_load(pathF32, (10 + lane) * numPaths + gid) + addL, 5000.0f32))
+    }
+  }
+
+  // 1-tap direct AreaLight NEE in-scattering using Henyey-Greenstein phase.
+  if(lightCount > 0) {
+    rng = gwf_rng_next(rng); [f32] uLt{gwf_rng_f32(rng)}
+    rng = gwf_rng_next(rng); [f32] lu{gwf_rng_f32(rng)}
+    rng = gwf_rng_next(rng); [f32] lv{gwf_rng_f32(rng)}
+    [i32] lIdx{/std/math/min(lightCount - 1, convert<i32>(uLt * convert<f32>(lightCount)))}
+    [i32] lb{lIdx * 20}
+    [f32] toLx{/std/gpu/buffer_load(lightF32, lb) + /std/gpu/buffer_load(lightF32, lb + 3) * lu + /std/gpu/buffer_load(lightF32, lb + 6) * lv - spx}
+    [f32] toLy{/std/gpu/buffer_load(lightF32, lb + 1) + /std/gpu/buffer_load(lightF32, lb + 4) * lu + /std/gpu/buffer_load(lightF32, lb + 7) * lv - spy}
+    [f32] toLz{/std/gpu/buffer_load(lightF32, lb + 2) + /std/gpu/buffer_load(lightF32, lb + 5) * lu + /std/gpu/buffer_load(lightF32, lb + 8) * lv - spz}
+    [f32] d2{toLx * toLx + toLy * toLy + toLz * toLz}
+    [f32] dist{gwf_sqrt(/std/gpu/max(1.0e-8f32, d2))}
+    [f32] wiX{toLx / dist}; [f32] wiY{toLy / dist}; [f32] wiZ{toLz / dist}
+    [f32] cosL{/std/gpu/abs(-(wiX * /std/gpu/buffer_load(lightF32, lb + 9) + wiY * /std/gpu/buffer_load(lightF32, lb + 10) + wiZ * /std/gpu/buffer_load(lightF32, lb + 11)))}
+    [f32] lArea{/std/gpu/buffer_load(lightF32, lb + 12)}
+    if(cosL > 1.0e-5f32 && lArea > 1.0e-8f32) {
+      [f32] lPdf{(d2 / (cosL * lArea)) / convert<f32>(lightCount)}
+      [f32] phase{gwf_hg_phase(rdx * wiX + rdy * wiY + rdz * wiZ, anisoG)}
+      [f32] wt{phase / /std/gpu/max(1.0e-6f32, lPdf)}
+      [f32] lec0{/std/gpu/buffer_load(lightF32, lb + 13)}
+      [f32] lec1{/std/gpu/buffer_load(lightF32, lb + 14)}
+      [f32] lec2{/std/gpu/buffer_load(lightF32, lb + 15)}
+      [f32] lSc{/std/gpu/buffer_load(lightF32, lb + 16)}
+      /std/gpu/buffer_store(shadowF32, 0 * numPaths + gid, spx)
+      /std/gpu/buffer_store(shadowF32, 1 * numPaths + gid, spy)
+      /std/gpu/buffer_store(shadowF32, 2 * numPaths + gid, spz)
+      /std/gpu/buffer_store(shadowF32, 3 * numPaths + gid, wiX)
+      /std/gpu/buffer_store(shadowF32, 4 * numPaths + gid, wiY)
+      /std/gpu/buffer_store(shadowF32, 5 * numPaths + gid, wiZ)
+      /std/gpu/buffer_store(shadowF32, 6 * numPaths + gid, dist - gwf_eps() * 2.0f32)
+      for([i32 mut] lane{0}; lane < 4; ++lane) {
+        [f32] lam{/std/gpu/buffer_load(pathF32, (18 + lane) * numPaths + gid)}
+        [f32] p{(lam - 360.0f32) * 0.2f32}; [i32] i0{/std/math/clamp(convert<i32>(p), 0, 93)}; [f32] tf{p - convert<f32>(i0)}
+        [f32] d65{if(lam >= 360.0f32 && lam <= 830.0f32) { /std/gpu/buffer_load(globalsF32, 30 + i0) * (1.0f32 - tf) + /std/gpu/buffer_load(globalsF32, 31 + i0) * tf } else { 0.0f32 }}
+        [f32] bL{/std/gpu/buffer_load(pathF32, (6 + lane) * numPaths + gid)}
+        [f32] albL{gwf_hdr_rgb_at_nm(albR, albG, albB, lam, 1.0f32)}
+        /std/gpu/buffer_store(shadowF32, (7 + lane) * numPaths + gid, bL * albL * wt * gwf_jh(lec0, lec1, lec2, lam) * d65 * lSc)
+      }
+      /std/gpu/buffer_store(shadowF32, 11 * numPaths + gid, if(gwf_flag_has(flags, 2) != 0) { 1.0f32 } else { 0.0f32 })
+    }
+  }
+
+  // Sample new direction via Henyey-Greenstein phase function.
+  rng = gwf_rng_next(rng); [f32] uCos{gwf_rng_f32(rng)}
+  rng = gwf_rng_next(rng); [f32] uPhi{gwf_rng_f32(rng)}
+  [f32] cosT{gwf_hg_cos_theta(anisoG, uCos)}
+  [f32] sinT{gwf_sqrt(/std/gpu/max(0.0f32, 1.0f32 - cosT * cosT))}
+  [f32] phi{gwf_two_pi() * uPhi}
+  [f32] sgn{if(rdz < 0.0f32) { -1.0f32 } else { 1.0f32 }}
+  [f32] oa{-1.0f32 / (sgn + rdz)}; [f32] ob{rdx * rdy * oa}
+  [f32] tx{1.0f32 + sgn * rdx * rdx * oa}; [f32] ty{sgn * ob}; [f32] tz{-sgn * rdx}
+  [f32] bx{ob}; [f32] by{sgn + rdy * rdy * oa}; [f32] bz{-rdy}
+  [f32] lx{sinT * /std/gpu/cos(phi)}; [f32] ly{sinT * /std/gpu/sin(phi)}
+  [f32] ndx{tx * lx + bx * ly + rdx * cosT}
+  [f32] ndy{ty * lx + by * ly + rdy * cosT}
+  [f32] ndz{tz * lx + bz * ly + rdz * cosT}
+  [f32] invL{1.0f32 / /std/gpu/max(1.0e-12f32, gwf_sqrt(ndx * ndx + ndy * ndy + ndz * ndz))}
+  /std/gpu/buffer_store(pathF32, 0 * numPaths + gid, spx)
+  /std/gpu/buffer_store(pathF32, 1 * numPaths + gid, spy)
+  /std/gpu/buffer_store(pathF32, 2 * numPaths + gid, spz)
+  /std/gpu/buffer_store(pathF32, 3 * numPaths + gid, ndx * invL)
+  /std/gpu/buffer_store(pathF32, 4 * numPaths + gid, ndy * invL)
+  /std/gpu/buffer_store(pathF32, 5 * numPaths + gid, ndz * invL)
+  for([i32 mut] lane{0}; lane < 4; ++lane) {
+    [f32] lam{/std/gpu/buffer_load(pathF32, (18 + lane) * numPaths + gid)}
+    [f32] bL{/std/gpu/buffer_load(pathF32, (6 + lane) * numPaths + gid)}
+    /std/gpu/buffer_store(pathF32, (6 + lane) * numPaths + gid, bL * gwf_hdr_rgb_at_nm(albR, albG, albB, lam, 1.0f32))
+  }
+  [i32] nextB{/std/gpu/buffer_load(pathI32, 3 * numPaths + gid) + 1}
+  [i32 mut] alive{1}
+  if(nextB >= 4) {
+    [f32 mut] mB{0.0f32}
+    for([i32 mut] lane{0}; lane < 4; ++lane) { mB = /std/gpu/max(mB, /std/gpu/buffer_load(pathF32, (6 + lane) * numPaths + gid)) }
+    [f32] surv{gwf_clamp(mB, 0.05f32, 0.95f32)}; rng = gwf_rng_next(rng)
+    if(gwf_rng_f32(rng) >= surv) { alive = 0 } else {
+      [f32] invS{1.0f32 / surv}
+      for([i32 mut] lane{0}; lane < 4; ++lane) {
+        /std/gpu/buffer_store(pathF32, (6 + lane) * numPaths + gid, gwf_clamp_spec(/std/gpu/buffer_load(pathF32, (6 + lane) * numPaths + gid) * invS, 50.0f32))
+      }
+    }
+  }
+  /std/gpu/buffer_store(pathF32, 30 * numPaths + gid, gwf_hg_phase(cosT, anisoG))
+  /std/gpu/buffer_store(pathI32, 2 * numPaths + gid, rng)
+  /std/gpu/buffer_store(pathI32, 3 * numPaths + gid, nextB)
+  /std/gpu/buffer_store(pathI32, 4 * numPaths + gid, alive)
+  /std/gpu/buffer_store(pathI32, 5 * numPaths + gid, gwf_flag_set(flags, 1, 0))
+}

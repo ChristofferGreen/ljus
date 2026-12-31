@@ -119,6 +119,7 @@ lj_w_material([/std/json/Writer mut] w, [OpenPbrMaterial] mat, [RenderMaterialMe
   w.key("transmissionDispersionAbbe"); w.f64Value(convert<f64>(mat.transmissionDispersionAbbe))
   w.key("subsurfaceWeight"); w.f64Value(convert<f64>(mat.subsurfaceWeight))
   w.key("subsurfaceColor"); lj_w_vec3(w, mat.subsurfaceColor)
+  w.key("subsurfaceRadiusScale"); w.f64Value(convert<f64>(mat.subsurfaceRadiusScale))
   w.key("coatWeight"); w.f64Value(convert<f64>(mat.coatWeight))
   w.key("coatColor"); lj_w_vec3(w, mat.coatColor)
   w.key("coatRoughness"); w.f64Value(convert<f64>(mat.coatRoughness))
@@ -167,6 +168,7 @@ lj_r_material([/std/json/Document] doc, [i32] node, [RenderScene mut] sc) {
   mat.transmissionDispersionAbbe = lj_r_f32(doc, doc.get(node, "transmissionDispersionAbbe"), mat.transmissionDispersionAbbe)
   mat.subsurfaceWeight = lj_r_f32(doc, doc.get(node, "subsurfaceWeight"), mat.subsurfaceWeight)
   mat.subsurfaceColor = lj_r_vec3(doc, doc.get(node, "subsurfaceColor"), mat.subsurfaceColor)
+  mat.subsurfaceRadiusScale = lj_r_f32(doc, doc.get(node, "subsurfaceRadiusScale"), mat.subsurfaceRadiusScale)
   mat.coatWeight = lj_r_f32(doc, doc.get(node, "coatWeight"), mat.coatWeight)
   mat.coatColor = lj_r_vec3(doc, doc.get(node, "coatColor"), mat.coatColor)
   mat.coatRoughness = lj_r_f32(doc, doc.get(node, "coatRoughness"), mat.coatRoughness)
@@ -260,6 +262,19 @@ ljus_serialize_scene([RenderScene] sc) {
   w.key("halfHeightV"); w.f64Value(convert<f64>(sc.collimatedBeam.halfHeightV))
   w.key("power"); w.f64Value(convert<f64>(sc.collimatedBeam.power))
   w.key("beamScatterSigma"); w.f64Value(convert<f64>(sc.collimatedBeam.beamScatterSigma))
+  w.endObject()
+
+  // Bounded heterogeneous VolumeBox
+  w.key("volumeBox"); w.beginObject()
+  w.key("enabled"); w.boolValue(sc.volumeBox.enabled)
+  w.key("minP"); lj_w_vec3(w, sc.volumeBox.minP)
+  w.key("maxP"); lj_w_vec3(w, sc.volumeBox.maxP)
+  w.key("densityScale"); w.f64Value(convert<f64>(sc.volumeBox.densityScale))
+  w.key("anisotropyG"); w.f64Value(convert<f64>(sc.volumeBox.anisotropyG))
+  w.key("albedoRgb"); lj_w_vec3(w, sc.volumeBox.albedoRgb)
+  w.key("emissionRgb"); lj_w_vec3(w, sc.volumeBox.emissionRgb)
+  w.key("noiseScale"); w.f64Value(convert<f64>(sc.volumeBox.noiseScale))
+  w.key("noiseThreshold"); w.f64Value(convert<f64>(sc.volumeBox.noiseThreshold))
   w.endObject()
 
   // Textures (GPU 2D UV atlas)
@@ -482,6 +497,20 @@ ljus_deserialize_scene([StringView] jsonText) {
     sc.collimatedBeam.halfHeightV = lj_r_f32(doc, doc.get(bNode, "halfHeightV"), sc.collimatedBeam.halfHeightV)
     sc.collimatedBeam.power = lj_r_f32(doc, doc.get(bNode, "power"), sc.collimatedBeam.power)
     sc.collimatedBeam.beamScatterSigma = lj_r_f32(doc, doc.get(bNode, "beamScatterSigma"), sc.collimatedBeam.beamScatterSigma)
+  }
+
+  // Bounded heterogeneous VolumeBox
+  [i32] vNode{doc.get(root, "volumeBox")}
+  if(doc.isObject(vNode)) {
+    sc.volumeBox.enabled = lj_r_bool(doc, doc.get(vNode, "enabled"), false)
+    sc.volumeBox.minP = lj_r_vec3(doc, doc.get(vNode, "minP"), sc.volumeBox.minP)
+    sc.volumeBox.maxP = lj_r_vec3(doc, doc.get(vNode, "maxP"), sc.volumeBox.maxP)
+    sc.volumeBox.densityScale = lj_r_f32(doc, doc.get(vNode, "densityScale"), sc.volumeBox.densityScale)
+    sc.volumeBox.anisotropyG = lj_r_f32(doc, doc.get(vNode, "anisotropyG"), sc.volumeBox.anisotropyG)
+    sc.volumeBox.albedoRgb = lj_r_vec3(doc, doc.get(vNode, "albedoRgb"), sc.volumeBox.albedoRgb)
+    sc.volumeBox.emissionRgb = lj_r_vec3(doc, doc.get(vNode, "emissionRgb"), sc.volumeBox.emissionRgb)
+    sc.volumeBox.noiseScale = lj_r_f32(doc, doc.get(vNode, "noiseScale"), sc.volumeBox.noiseScale)
+    sc.volumeBox.noiseThreshold = lj_r_f32(doc, doc.get(vNode, "noiseThreshold"), sc.volumeBox.noiseThreshold)
   }
 
   // Textures (GPU 2D UV atlas)

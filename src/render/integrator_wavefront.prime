@@ -18,11 +18,11 @@ import<"film_color.prime">
 import<"gpu_env_dof.prime">
 import<"gpu_textures.prime">
 import<"shader_eval.prime">
+import<"gpu_volumes.prime">
 
 // Procedural texture tags for RenderMaterialMeta.
 [public return<i32> effects(none)] TEX_NONE() { return(0) }
 [public return<i32> effects(none)] TEX_CHECKERBOARD() { return(1) }
-
 [private return<f32> effects(none)] wf_pi() { return(3.14159265359) }
 [private return<f32> effects(none)] wf_inv_pi() { return(0.31830988618) }
 [private return<f32> effects(none)] wf_two_pi() { return(6.28318530718) }
@@ -231,6 +231,7 @@ RenderScene() {
   [public bool] hasCollimatedBeam{false}; [public CollimatedBeam] collimatedBeam{CollimatedBeam{}}
   // Shared shader graph bytecode tape & canonical unified Texture2D atlas.
   [public vector<i32>] shaderOpsI32{vector<i32>()}; [public vector<f32>] shaderConstsF32{vector<f32>()}; [public vector<Texture2D>] textures{vector<Texture2D>()}
+  [public VolumeBox] volumeBox{VolumeBox{}}
 }
 
 [public return<i32> effects(heap_alloc)]

@@ -95,6 +95,7 @@ ljus_preset_names() {
   names.push("cornell-box")
   names.push("iridescent-silk")
   names.push("anamorphic-studio")
+  names.push("jade-volumetric")
   return(names)
 }
 
@@ -271,6 +272,109 @@ build_anamorphic_studio_scene([f32] aspect) {
   return(sc)
 }
 
+[private return<void> effects(heap_alloc)]
+sh_push_torus(
+  [vector<RenderTri> mut] out,
+  [Vec3] center, [f32] majorR, [f32] minorR, [i32] segsU, [i32] segsV, [i32] matId
+) {
+  for([i32 mut] i{0}; i < segsU; ++i) {
+    [f32] u0{convert<f32>(i) / convert<f32>(segsU)}; [f32] u1{convert<f32>(i + 1) / convert<f32>(segsU)}
+    [f32] ph0{u0 * sh_two_pi()}; [f32] ph1{u1 * sh_two_pi()}
+    [f32] cU0{/std/math/cos(ph0)}; [f32] sU0{/std/math/sin(ph0)}
+    [f32] cU1{/std/math/cos(ph1)}; [f32] sU1{/std/math/sin(ph1)}
+    for([i32 mut] j{0}; j < segsV; ++j) {
+      [f32] v0{convert<f32>(j) / convert<f32>(segsV)}; [f32] v1{convert<f32>(j + 1) / convert<f32>(segsV)}
+      [f32] th0{v0 * sh_two_pi()}; [f32] th1{v1 * sh_two_pi()}
+      [f32] cV0{/std/math/cos(th0)}; [f32] sV0{/std/math/sin(th0)}
+      [f32] cV1{/std/math/cos(th1)}; [f32] sV1{/std/math/sin(th1)}
+      [Vec3] n00{Vec3{cU0 * cV0, sV0, sU0 * cV0}}; [Vec3] n10{Vec3{cU1 * cV0, sV0, sU1 * cV0}}
+      [Vec3] n11{Vec3{cU1 * cV1, sV1, sU1 * cV1}}; [Vec3] n01{Vec3{cU0 * cV1, sV1, sU0 * cV1}}
+      [Vec3] p00{center.add(Vec3{cU0 * (majorR + minorR * cV0), minorR * sV0, sU0 * (majorR + minorR * cV0)})}
+      [Vec3] p10{center.add(Vec3{cU1 * (majorR + minorR * cV0), minorR * sV0, sU1 * (majorR + minorR * cV0)})}
+      [Vec3] p11{center.add(Vec3{cU1 * (majorR + minorR * cV1), minorR * sV1, sU1 * (majorR + minorR * cV1)})}
+      [Vec3] p01{center.add(Vec3{cU0 * (majorR + minorR * cV1), minorR * sV1, sU0 * (majorR + minorR * cV1)})}
+      sh_push_tri_smooth(out, p00, p10, p11, n00, n10, n11, Vec2{u0, v0}, Vec2{u1, v0}, Vec2{u1, v1}, matId)
+      sh_push_tri_smooth(out, p00, p11, p01, n00, n11, n01, Vec2{u0, v0}, Vec2{u1, v1}, Vec2{u0, v1}, matId)
+    }
+  }
+}
+
+// 8. Imperial Jade Random-Walk SSS & Heterogeneous Volumetric Mist Showcase
+[public return<RenderScene> effects(heap_alloc)]
+build_jade_volumetric_scene([f32] aspect) {
+  [RenderScene mut] sc{RenderScene{}}
+  sc.hasSky = true
+  sc.envIntensity = 0.10
+  sc.envZenith = Vec3{0.03, 0.05, 0.10}
+  sc.envHorizon = Vec3{0.06, 0.08, 0.13}
+  sc.envGround = Vec3{0.01, 0.01, 0.02}
+  sc.camera = RenderCamera{
+    [eye] Vec3{0.0, 1.28, 3.85}, [target] Vec3{0.0, 0.48, 0.0}, [up] Vec3{0.0, 1.0, 0.0},
+    [fovYDeg] 36.0, [aspect] /std/math/max(0.05, aspect)
+  }
+
+  // 0: Dark slate studio floor
+  scene_add_material(sc,
+    OpenPbrMaterial{[baseColor] Vec3{0.09, 0.10, 0.12}, [specularWeight] 0.65, [specularRoughness] 0.24},
+    RenderMaterialMeta{[texType] TEX_CHECKERBOARD(), [texScale] 1.2, [texUseWorldXZ] true,
+      [texColorA] Vec3{0.11, 0.12, 0.14}, [texColorB] Vec3{0.04, 0.045, 0.055}})
+  // 1: Imperial Jade Random-Walk SSS
+  scene_add_material(sc,
+    OpenPbrMaterial{[baseColor] Vec3{0.06, 0.72, 0.28}, [specularWeight] 0.9, [specularRoughness] 0.10,
+      [specularIor] 1.61, [subsurfaceWeight] 0.92, [subsurfaceColor] Vec3{0.06, 0.88, 0.32},
+      [subsurfaceRadiusScale] 0.28},
+    RenderMaterialMeta{})
+  // 2: Warm Amber Wax Random-Walk SSS
+  scene_add_material(sc,
+    OpenPbrMaterial{[baseColor] Vec3{0.96, 0.44, 0.06}, [specularWeight] 0.85, [specularRoughness] 0.14,
+      [specularIor] 1.48, [subsurfaceWeight] 0.88, [subsurfaceColor] Vec3{0.98, 0.48, 0.08},
+      [subsurfaceRadiusScale] 0.22},
+    RenderMaterialMeta{})
+  // 3: Dark studio matte backdrop wall
+  scene_add_material(sc,
+    OpenPbrMaterial{[baseColor] Vec3{0.025, 0.03, 0.042}, [specularWeight] 0.08, [specularRoughness] 0.85},
+    RenderMaterialMeta{})
+
+  [vector<RenderTri> mut] tris{vector<RenderTri>()}
+  sh_push_plane_xz(tris, 0.0, 12.0, 0)
+  // Backdrop wall behind objects so volumetric mist & backlit rim glow pop against darkness.
+  [Vec3] bn{Vec3{0.0, 0.0, 1.0}}
+  [Vec3] b0{Vec3{-9.0, 0.0, -4.5}}; [Vec3] b1{Vec3{9.0, 0.0, -4.5}}
+  [Vec3] b2{Vec3{9.0, 7.0, -4.5}}; [Vec3] b3{Vec3{-9.0, 7.0, -4.5}}
+  sh_push_tri_smooth(tris, b0, b1, b2, bn, bn, bn, Vec2{0.0, 0.0}, Vec2{1.0, 0.0}, Vec2{1.0, 1.0}, 3)
+  sh_push_tri_smooth(tris, b0, b2, b3, bn, bn, bn, Vec2{0.0, 0.0}, Vec2{1.0, 1.0}, Vec2{0.0, 1.0}, 3)
+
+  sh_push_torus(tris, Vec3{-0.52, 0.24, 0.15}, 0.56, 0.24, 36, 18, 1)
+  sh_push_sphere(tris, Vec3{-0.52, 0.28, 0.15}, 0.28, 28, 14, 1)
+  sh_push_sphere(tris, Vec3{0.82, 0.48, -0.15}, 0.48, 32, 16, 2)
+
+  [vector<CwbvhBlas> mut] blases{vector<CwbvhBlas>()}
+  [vector<TlasInstance> mut] insts{vector<TlasInstance>()}
+  [CwbvhBlas] blas{cwbvh_blas_build(tris)}
+  insts.push(tlas_instance_new(0, 0, mat4_identity(), blas.bounds))
+  blases.push(blas)
+  sc.tlas = cwbvh_tlas_build(blases, insts)
+
+  // Crisp warm rim/backlight + gentle front-side key so SSS jewels stay rich and saturated.
+  sc.lights.push(make_area_light_quad(Vec3{0.0, 1.65, -2.55}, Vec3{1.55, 0.0, 0.0}, Vec3{0.0, -0.65, 0.0}, Vec3{1.0, 0.88, 0.66}, 28.0, -1))
+  sc.lights.push(make_area_light_quad(Vec3{-2.4, 2.35, 2.55}, Vec3{0.90, 0.0, 0.0}, Vec3{0.0, 0.0, -0.90}, Vec3{0.78, 0.90, 1.0}, 8.5, -1))
+
+  // Bounded heterogeneous volumetric mist positioned behind/around the rim light.
+  sc.volumeBox = VolumeBox{
+    [enabled] true,
+    [minP] Vec3{-2.8, 0.02, -3.2},
+    [maxP] Vec3{2.8, 2.45, -0.35},
+    [densityScale] 0.42,
+    [anisotropyG] 0.58,
+    [albedoRgb] Vec3{0.94, 0.95, 0.98},
+    [emissionRgb] Vec3{0.0, 0.0, 0.0},
+    [noiseScale] 1.75,
+    [noiseThreshold] 0.46
+  }
+  scene_prepare_env(sc)
+  return(sc)
+}
+
 [private return<bool> effects(none)]
 sh_eq([StringView] a, [StringView] b) {
   if(a.count() != b.count()) { return(false) }
@@ -315,6 +419,9 @@ build_ljus_preset_scene([StringView] name, [f32] aspect) {
   }
   if(sh_eq(name, "anamorphic-studio")) {
     return(build_anamorphic_studio_scene(asp))
+  }
+  if(sh_eq(name, "jade-volumetric")) {
+    return(build_jade_volumetric_scene(asp))
   }
   [RenderScene mut] fallback{build_spectral_atelier_scene()}
   fallback.camera.aspect = asp

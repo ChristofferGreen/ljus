@@ -275,6 +275,9 @@ import<"gpu_env_dof.prime">
       hitInst = /std/gpu/buffer_load(hwTriMapI32, hwPrim * 2 + 1)
     }
   }
+  /std/gpu/buffer_store(pathF32, 31 * numPaths + gid, hitT)
+  /std/gpu/buffer_store(pathI32, 6 * numPaths + gid, hitInst)
+  /std/gpu/buffer_store(pathI32, 7 * numPaths + gid, hitPrim)
 
   [i32 mut] flags{/std/gpu/buffer_load(pathI32, 5 * numPaths + gid)}
   [i32] lastSpec{gwf_flag_has(flags, 1)}; [i32] seenSpec{gwf_flag_has(flags, 2)}; [i32 mut] hasFirst{gwf_flag_has(flags, 4)}
@@ -284,6 +287,9 @@ import<"gpu_env_dof.prime">
   }
 
   if(hitPrim < 0 || hitInst < 0) {
+    if(gwf_flag_has(/std/gpu/buffer_load(pathI32, 5 * numPaths + gid), 64) != 0) {
+      /std/gpu/buffer_store(pathI32, 5 * numPaths + gid, gwf_flag_set(/std/gpu/buffer_load(pathI32, 5 * numPaths + gid), 64, 0))
+    }
     [bool] hasEnv{/std/gpu/buffer_load(globalsF32, 496) > 0.5f32}
     if(hasEnv) {
       [i32] envW{/std/math/max(1, convert<i32>(/std/gpu/buffer_load(globalsF32, 497)))}

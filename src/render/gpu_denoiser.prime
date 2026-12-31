@@ -627,10 +627,10 @@ render_scene_gpu_gmon_filtered(
   [i32] suppressC{if(forwardCausticsActive) { 1 } else { 0 }}
 
   [vector<f32>] ifV{gpuSc.instF32}; [vector<f32>] tfV{gpuSc.triF32}; [vector<i32>] tiV{gpuSc.triI32}
-  [vector<f32>] mfV{gpuSc.matF32}; [vector<i32>] miV{gpuSc.matI32}; [vector<f32>] lfV{gpuSc.lightF32}; [vector<i32>] liV{gpuSc.lightI32}
+  [vector<f32>] mfV{gpuSc.matF32}; [vector<f32>] msV{gpuSc.matSssF32}; [vector<i32>] miV{gpuSc.matI32}; [vector<f32>] lfV{gpuSc.lightF32}; [vector<i32>] liV{gpuSc.lightI32}
   [vector<f32>] gfV{gpuSc.globalsF32}; [vector<f32>] efV{gpuSc.envF32}; [vector<f32>] hvV{gpuSc.hwTriVertsF32}; [vector<i32>] hmV{gpuSc.hwTriMapI32}
   [Buffer<f32>] instF32{/std/gpu/upload(ifV)}; [Buffer<f32>] triF32{/std/gpu/upload(tfV)}; [Buffer<i32>] triI32{/std/gpu/upload(tiV)}
-  [Buffer<f32>] matF32{/std/gpu/upload(mfV)}; [Buffer<i32>] matI32{/std/gpu/upload(miV)}; [Buffer<f32>] lightF32{/std/gpu/upload(lfV)}; [vector<f32>] dummyEnv{efV}
+  [Buffer<f32>] matF32{/std/gpu/upload(mfV)}; [Buffer<f32>] matSssF32{/std/gpu/upload(msV)}; [Buffer<i32>] matI32{/std/gpu/upload(miV)}; [Buffer<f32>] lightF32{/std/gpu/upload(lfV)}; [vector<f32>] dummyEnv{efV}
   [Buffer<i32>] lightI32{/std/gpu/upload(liV)}; [Buffer<f32>] envF32{/std/gpu/upload(dummyEnv)}
   [Buffer<f32>] globalsF32{/std/gpu/upload(gfV)}; [Buffer<f32>] hwTriVertsF32{/std/gpu/upload(hvV)}; [Buffer<i32>] hwTriMapI32{/std/gpu/upload(hmV)}
   [vector<f32>] txFV{gpuSc.texF32}; [vector<i32>] txMV{gpuSc.texMetaI32}
@@ -659,8 +659,9 @@ render_scene_gpu_gmon_filtered(
       /std/gpu/dispatch(/gpu_wf_raygen, numPaths, 1, 1, globalsF32, pathF32, pathI32, numPaths, x0, y0, regW, regH, tilesX, cfg.width, cfg.height, sampleIdx, seedI32)
       for([i32 mut] d{0}; d < maxB; ++d) {
         /std/gpu/dispatch(/gpu_wf_trace_and_prep_hw, numPaths, 1, 1, hwTriVertsF32, hwTriMapI32, triF32, triI32, instF32, matF32, matI32, lightF32, lightI32, globalsF32, envF32, pathF32, pathI32, hitF32, texF32, texMetaI32, bvhStackIdx, bvhStackT, numPaths, gpuSc.hwTriCount, gpuSc.matCount, gpuSc.lightCount, gpuSc.texCount, suppressC)
+        if(gpuSc.hasVolumesOrSss) { /std/gpu/dispatch(/gpu_wf_step_volume, numPaths, 1, 1, lightF32, globalsF32, pathF32, pathI32, hitF32, shadowF32, numPaths, gpuSc.lightCount) }
         /std/gpu/dispatch(/gpu_wf_shade_glass, numPaths, 1, 1, matF32, matI32, pathF32, pathI32, hitF32, numPaths, sampleIdx, seedI32)
-        /std/gpu/dispatch(/gpu_wf_shade_opaque, numPaths, 1, 1, matF32, lightF32, globalsF32, envF32, pathF32, pathI32, hitF32, shadowF32, dummyHitShF32, 0, numPaths, gpuSc.lightCount, sampleIdx, seedI32)
+        /std/gpu/dispatch(/gpu_wf_shade_opaque, numPaths, 1, 1, matF32, matSssF32, lightF32, globalsF32, envF32, pathF32, pathI32, hitF32, shadowF32, dummyHitShF32, 0, numPaths, gpuSc.lightCount, sampleIdx, seedI32)
         /std/gpu/dispatch(/gpu_wf_shadow_hw, numPaths, 1, 1, hwTriVertsF32, hwTriMapI32, triI32, matF32, matI32, pathF32, shadowF32, bvhStackIdx, bvhStackT, numPaths, gpuSc.hwTriCount, gpuSc.matCount)
       }
       if(bucket == 0) { /std/gpu/dispatch(/gpu_wf_accumulate_film, numPaths, 1, 1, globalsF32, pathF32, pathI32, acc0, numPaths, cfg.width, numPixels) }
