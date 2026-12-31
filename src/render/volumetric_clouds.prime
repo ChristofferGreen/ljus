@@ -1,0 +1,880 @@
+// Ljus Multi-Layered Volumetric Cloud Engine & Volumetric Environment SSA Bytecode VM.
+// Pure domain module (zero /std/ui/* or FFI imports) so primec --test runs on the VM.
+// Pure-scalar [effects(none)] helpers allocate zero structs/vectors/arrays so Metal 3.0
+// [compute] kernels share the exact same radiative-transfer & noise math with cpu_fallbacks=0.
+import /std/collections/*
+import /std/math/*
+import /std/text/*
+import /std/text/view/*
+import<"../math/mat4.prime">
+import<"gpu_wavefront_math.prime">
+import<"gpu_env_dof.prime">
+import<"nishita_sky.prime">
+
+// Layout strides & limits (shared with gpu_vol_env.prime and gpu_scene.prime).
+[public return<i32> effects(none)] VOL_OP_STRIDE() { return(8) }
+[public return<i32> effects(none)] VOL_REG_COUNT() { return(16) }
+[public return<i32> effects(none)] VOL_LAYER_MAX() { return(4) }
+[public return<i32> effects(none)] VOL_LAYER_F32_STRIDE() { return(12) }
+[public return<i32> effects(none)] VOL_LAYER_I32_STRIDE() { return(4) }
+[public return<i32> effects(none)] VOL_GLOBALS_F32_COUNT() { return(16) }
+
+// Volumetric SSA Bytecode Opcodes (stride 8: [op, dst, srcA, srcB, srcC, subOp, constOff, constCount]).
+[public return<i32> effects(none)] VOL_OP_CONST() { return(0) }
+[public return<i32> effects(none)] VOL_OP_SAMPLE_POS_H01() { return(1) }
+[public return<i32> effects(none)] VOL_OP_WEATHER_2D() { return(2) }
+[public return<i32> effects(none)] VOL_OP_PERLIN_WORLEY_3D() { return(3) }
+[public return<i32> effects(none)] VOL_OP_CIRRUS_CURL_3D() { return(4) }
+[public return<i32> effects(none)] VOL_OP_NOISE_FBM_3D() { return(5) }
+[public return<i32> effects(none)] VOL_OP_WORLEY_3D() { return(6) }
+[public return<i32> effects(none)] VOL_OP_MATH() { return(7) }
+[public return<i32> effects(none)] VOL_OP_MAP_RANGE() { return(8) }
+[public return<i32> effects(none)] VOL_OP_MIX() { return(9) }
+[public return<i32> effects(none)] VOL_OP_OUTPUT() { return(10) }
+
+// ---------------------------------------------------------------------------
+// Data Model Structs
+// ---------------------------------------------------------------------------
+
+[public struct]
+CloudLayerSpec() {
+  [public bool] enabled{true}
+  [public f32] baseKm{1.5f32}
+  [public f32] topKm{4.5f32}
+  [public f32] extinction{0.065f32}
+  [public f32] dropletUm{14.0f32}
+  [public f32] multiScatter{0.85f32}
+  [public f32] powder{0.75f32}
+  [public i32] marchSteps{28}
+  [public Vec3] tint{Vec3{1.0f32, 0.99f32, 0.97f32}}
+  [public i32] opOffset{0}
+  [public i32] opCount{0}
+  [public i32] constOffset{0}
+}
+
+[public struct]
+VolumetricFogSpec() {
+  [public bool] enabled{true}
+  [public f32] density{0.018f32}
+  [public f32] heightFalloffKm{1.4f32}
+  [public f32] anisotropyG{0.78f32}
+  [public f32] godRayStrength{1.0f32}
+  [public Vec3] tint{Vec3{1.0f32, 0.88f32, 0.72f32}}
+}
+
+[public struct]
+VolumetricEnvProgram() {
+  [public bool] enabled{false}
+  [public vector<CloudLayerSpec>] layers{vector<CloudLayerSpec>()}
+  [public VolumetricFogSpec] fog{VolumetricFogSpec{}}
+  [public vector<i32>] opsI32{vector<i32>()}
+  [public vector<f32>] constsF32{vector<f32>()}
+  [public f32] ambientBoost{1.0f32}
+  [public f32] aerialPerspective{0.65f32}
+  [public String] presetName{stringFrom("")}
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Scalar [effects(none)] Utilities & Noise (shared by CPU & Metal GPU)
+// ---------------------------------------------------------------------------
+
+[public return<f32> effects(none)] vc_earth_radius_km() { return(6360.0f32) }
+[public return<f32> effects(none)] vc_inv_4pi() { return(0.07957747155f32) }
+
+[public return<f32> effects(none)]
+vc_smoothstep([f32] e0, [f32] e1, [f32] x) {
+  [f32] d{e1 - e0}
+  if(/std/gpu/abs(d) < 1.0e-7f32) {
+    if(x >= e0) { return(1.0f32) }
+    return(0.0f32)
+  }
+  [f32] t{gwf_clamp((x - e0) / d, 0.0f32, 1.0f32)}
+  return(t * t * (3.0f32 - 2.0f32 * t))
+}
+
+[public return<f32> effects(none)]
+vc_remap([f32] v, [f32] inMin, [f32] inMax, [f32] outMin, [f32] outMax) {
+  [f32] d{inMax - inMin}
+  if(/std/gpu/abs(d) < 1.0e-7f32) { return(outMin) }
+  [f32] t{gwf_clamp((v - inMin) / d, 0.0f32, 1.0f32)}
+  return(outMin + t * (outMax - outMin))
+}
+
+[public return<f32> effects(none)]
+vc_remap_unclamped([f32] v, [f32] inMin, [f32] inMax, [f32] outMin, [f32] outMax) {
+  [f32] d{inMax - inMin}
+  if(/std/gpu/abs(d) < 1.0e-7f32) { return(outMin) }
+  return(outMin + (v - inMin) / d * (outMax - outMin))
+}
+
+[public return<f32> effects(none)]
+vc_hash2([i32] ix, [i32] iz, [i32] salt) {
+  [f32] d{convert<f32>(ix) * 127.1f32 + convert<f32>(iz) * 311.7f32 + convert<f32>(salt) * 74.7f32}
+  [f32] s{/std/gpu/sin(d) * 43758.5453f32}
+  return(s - /std/gpu/floor(s))
+}
+
+[public return<f32> effects(none)]
+vc_hash3([i32] ix, [i32] iy, [i32] iz, [i32] salt) {
+  [f32] d{convert<f32>(ix) * 127.1f32 + convert<f32>(iy) * 311.7f32 + convert<f32>(iz) * 74.7f32 + convert<f32>(salt) * 19.37f32}
+  [f32] s{/std/gpu/sin(d) * 43758.5453f32}
+  return(s - /std/gpu/floor(s))
+}
+
+[public return<f32> effects(none)]
+vc_value_noise2([f32] x, [f32] z, [i32] salt) {
+  [f32] fx{/std/gpu/floor(x)}; [f32] fz{/std/gpu/floor(z)}
+  [i32] ix{convert<i32>(fx)}; [i32] iz{convert<i32>(fz)}
+  [f32] lx{x - fx}; [f32] lz{z - fz}
+  [f32] ux{lx * lx * (3.0f32 - 2.0f32 * lx)}
+  [f32] uz{lz * lz * (3.0f32 - 2.0f32 * lz)}
+  [f32] c00{vc_hash2(ix, iz, salt)}; [f32] c10{vc_hash2(ix + 1, iz, salt)}
+  [f32] c01{vc_hash2(ix, iz + 1, salt)}; [f32] c11{vc_hash2(ix + 1, iz + 1, salt)}
+  [f32] x0{c00 + (c10 - c00) * ux}
+  [f32] x1{c01 + (c11 - c01) * ux}
+  return(x0 + (x1 - x0) * uz)
+}
+
+[public return<f32> effects(none)]
+vc_value_noise3([f32] x, [f32] y, [f32] z, [i32] salt) {
+  [f32] fx{/std/gpu/floor(x)}; [f32] fy{/std/gpu/floor(y)}; [f32] fz{/std/gpu/floor(z)}
+  [i32] ix{convert<i32>(fx)}; [i32] iy{convert<i32>(fy)}; [i32] iz{convert<i32>(fz)}
+  [f32] lx{x - fx}; [f32] ly{y - fy}; [f32] lz{z - fz}
+  [f32] ux{lx * lx * (3.0f32 - 2.0f32 * lx)}
+  [f32] uy{ly * ly * (3.0f32 - 2.0f32 * ly)}
+  [f32] uz{lz * lz * (3.0f32 - 2.0f32 * lz)}
+  [f32] c000{vc_hash3(ix, iy, iz, salt)}; [f32] c100{vc_hash3(ix + 1, iy, iz, salt)}
+  [f32] c010{vc_hash3(ix, iy + 1, iz, salt)}; [f32] c110{vc_hash3(ix + 1, iy + 1, iz, salt)}
+  [f32] c001{vc_hash3(ix, iy, iz + 1, salt)}; [f32] c101{vc_hash3(ix + 1, iy, iz + 1, salt)}
+  [f32] c011{vc_hash3(ix, iy + 1, iz + 1, salt)}; [f32] c111{vc_hash3(ix + 1, iy + 1, iz + 1, salt)}
+  [f32] x00{c000 + (c100 - c000) * ux}; [f32] x10{c010 + (c110 - c010) * ux}
+  [f32] x01{c001 + (c101 - c001) * ux}; [f32] x11{c011 + (c111 - c011) * ux}
+  [f32] y0{x00 + (x10 - x00) * uy}; [f32] y1{x01 + (x11 - x01) * uy}
+  return(y0 + (y1 - y0) * uz)
+}
+
+[public return<f32> effects(none)]
+vc_fbm2([f32] xIn, [f32] zIn, [i32] octIn, [i32] salt) {
+  [i32] oct{/std/math/clamp(octIn, 1, 5)}
+  [f32 mut] px{xIn}; [f32 mut] pz{zIn}
+  [f32 mut] amp{0.5f32}; [f32 mut] sum{0.0f32}; [f32 mut] norm{0.0f32}
+  for([i32 mut] o{0}; o < oct; ++o) {
+    sum = sum + amp * vc_value_noise2(px, pz, salt + o * 23)
+    norm = norm + amp
+    px = px * 2.04f32; pz = pz * 2.04f32
+    amp = amp * 0.5f32
+  }
+  return(sum / /std/gpu/max(1.0e-6f32, norm))
+}
+
+[public return<f32> effects(none)]
+vc_fbm3([f32] xIn, [f32] yIn, [f32] zIn, [i32] octIn, [i32] salt) {
+  [i32] oct{/std/math/clamp(octIn, 1, 5)}
+  [f32 mut] px{xIn}; [f32 mut] py{yIn}; [f32 mut] pz{zIn}
+  [f32 mut] amp{0.5f32}; [f32 mut] sum{0.0f32}; [f32 mut] norm{0.0f32}
+  for([i32 mut] o{0}; o < oct; ++o) {
+    sum = sum + amp * vc_value_noise3(px, py, pz, salt + o * 19)
+    norm = norm + amp
+    px = px * 2.03f32; py = py * 2.03f32; pz = pz * 2.03f32
+    amp = amp * 0.5f32
+  }
+  return(sum / /std/gpu/max(1.0e-6f32, norm))
+}
+
+// Inverted 2D Worley (1 - F1) for billowing macro weather patches.
+[public return<f32> effects(none)]
+vc_worley2_inv([f32] x, [f32] z, [i32] salt) {
+  [f32] fx{/std/gpu/floor(x)}; [f32] fz{/std/gpu/floor(z)}
+  [i32] ix{convert<i32>(fx)}; [i32] iz{convert<i32>(fz)}
+  [f32 mut] minD2{4.0f32}
+  for([i32 mut] dz{-1}; dz <= 1; ++dz) {
+    for([i32 mut] dx{-1}; dx <= 1; ++dx) {
+      [i32] cx{ix + dx}; [i32] cz{iz + dz}
+      [f32] jx{convert<f32>(cx) + 0.12f32 + 0.76f32 * vc_hash2(cx, cz, salt)}
+      [f32] jz{convert<f32>(cz) + 0.12f32 + 0.76f32 * vc_hash2(cx, cz, salt + 31)}
+      [f32] rx{jx - x}; [f32] rz{jz - z}
+      [f32] d2{rx * rx + rz * rz}
+      if(d2 < minD2) { minD2 = d2 }
+    }
+  }
+  return(gwf_clamp(1.0f32 - gwf_sqrt(minD2), 0.0f32, 1.0f32))
+}
+
+// Fast 2x2x2 inverted 3D Worley (1 - F1) for cauliflower cloud domes and billowy erosion.
+[public return<f32> effects(none)]
+vc_worley3_inv([f32] x, [f32] y, [f32] z, [i32] salt) {
+  [f32] fx{/std/gpu/floor(x - 0.5f32)}; [f32] fy{/std/gpu/floor(y - 0.5f32)}; [f32] fz{/std/gpu/floor(z - 0.5f32)}
+  [i32] ix{convert<i32>(fx)}; [i32] iy{convert<i32>(fy)}; [i32] iz{convert<i32>(fz)}
+  [f32 mut] minD2{4.0f32}
+  for([i32 mut] dz{0}; dz <= 1; ++dz) {
+    for([i32 mut] dy{0}; dy <= 1; ++dy) {
+      for([i32 mut] dx{0}; dx <= 1; ++dx) {
+        [i32] cx{ix + dx}; [i32] cy{iy + dy}; [i32] cz{iz + dz}
+        [f32] jx{convert<f32>(cx) + 0.15f32 + 0.70f32 * vc_hash3(cx, cy, cz, salt)}
+        [f32] jy{convert<f32>(cy) + 0.15f32 + 0.70f32 * vc_hash3(cx, cy, cz, salt + 13)}
+        [f32] jz{convert<f32>(cz) + 0.15f32 + 0.70f32 * vc_hash3(cx, cy, cz, salt + 29)}
+        [f32] rx{jx - x}; [f32] ry{jy - y}; [f32] rz{jz - z}
+        [f32] d2{rx * rx + ry * ry + rz * rz}
+        if(d2 < minD2) { minD2 = d2 }
+      }
+    }
+  }
+  return(gwf_clamp(1.0f32 - gwf_sqrt(minD2), 0.0f32, 1.0f32))
+}
+
+// ---------------------------------------------------------------------------
+// Cloud Profile & Volumetric Noise Kernels (Schneider/Ford + Cirrus)
+// ---------------------------------------------------------------------------
+
+// Smooth vertical density profile g_vert(h01, cloudType).
+// cloudType 0 = flat stratus, 0.5 = stratocumulus/cumulus, 1.0 = towering cumulus/anvil.
+[public return<f32> effects(none)]
+vc_height_gradient([f32] h01, [f32] cloudType) {
+  [f32] h{gwf_clamp(h01, 0.0f32, 1.0f32)}
+  [f32] ct{gwf_clamp(cloudType, 0.0f32, 1.0f32)}
+  [f32] stratus{vc_smoothstep(0.0f32, 0.10f32, h) * (1.0f32 - vc_smoothstep(0.24f32, 0.42f32, h))}
+  [f32] cumulus{vc_smoothstep(0.0f32, 0.14f32, h) * (1.0f32 - vc_smoothstep(0.62f32, 0.98f32, h))}
+  [f32] tower{vc_smoothstep(0.0f32, 0.10f32, h) * (1.0f32 - vc_smoothstep(0.84f32, 1.0f32, h))}
+  if(ct < 0.5f32) {
+    [f32] t{ct * 2.0f32}
+    return(stratus * (1.0f32 - t) + cumulus * t)
+  }
+  [f32] t{(ct - 0.5f32) * 2.0f32}
+  return(cumulus * (1.0f32 - t) + tower * t)
+}
+
+// 2D macro weather coverage field: combines inverted Worley cells + Perlin fBM.
+[public return<f32> effects(none)]
+vc_weather_coverage([f32] pxKm, [f32] pzKm, [f32] coverage, [f32] scaleKm, [f32] windX, [f32] windZ, [f32] seedF) {
+  [f32] invS{1.0f32 / /std/gpu/max(0.5f32, scaleKm)}
+  [f32] sx{(pxKm + windX) * invS}
+  [f32] sz{(pzKm + windZ) * invS}
+  [i32] salt{convert<i32>(seedF)}
+  [f32] w0{vc_worley2_inv(sx, sz, salt + 7)}
+  [f32] p0{vc_fbm2(sx * 1.45f32 + 11.3f32, sz * 1.45f32 - 7.1f32, 3, salt + 53)}
+  [f32] raw{0.58f32 * p0 + 0.42f32 * w0}
+  // Map coverage [0..1] to threshold so 0.0 -> clear sky, 0.5 -> dramatic broken clouds, 1.0 -> overcast.
+  [f32] thresh{0.82f32 - gwf_clamp(coverage, 0.0f32, 1.0f32) * 0.68f32}
+  return(vc_smoothstep(thresh, thresh + 0.30f32, raw))
+}
+
+// 3D Perlin-Worley cumulus shape with Worley erosion, wind shear, and optional anvil flare.
+[public return<f32> effects(none)]
+vc_perlin_worley_density(
+  [f32] pxKm, [f32] pyKm, [f32] pzKm, [f32] h01,
+  [f32] cov, [f32] cType, [f32] baseScale, [f32] billow,
+  [f32] erosionStrength, [f32] erosionScale, [f32] windShear, [f32] anvil
+) {
+  if(cov <= 0.002f32 || h01 <= 0.0f32 || h01 >= 1.0f32) { return(0.0f32) }
+  [f32] gVert{vc_height_gradient(h01, cType)}
+  if(gVert <= 0.002f32) { return(0.0f32) }
+  [f32] shear{h01 * windShear}
+  [f32] anvilExpand{1.0f32 - anvil * vc_smoothstep(0.68f32, 0.96f32, h01) * 0.38f32}
+  [f32] bs{/std/gpu/max(0.05f32, baseScale) * anvilExpand}
+  [f32] qx{(pxKm + shear) * bs}
+  [f32] qy{pyKm * bs * 0.85f32}
+  [f32] qz{(pzKm + shear * 0.45f32) * bs}
+
+  [f32] perlin{vc_fbm3(qx, qy, qz, 3, 101)}
+  [f32] worley{vc_worley3_inv(qx * 1.15f32 + 3.7f32, qy * 1.15f32, qz * 1.15f32 - 2.3f32, 211)}
+  [f32] billowMix{gwf_clamp(billow * (0.35f32 + 0.65f32 * h01), 0.0f32, 1.0f32)}
+  [f32] baseShape{perlin * (1.0f32 - billowMix) + worley * billowMix}
+
+  // Schneider/Ford dimensional profile: d_p = cov * g_vert reshaped by baseShape.
+  [f32] dimProf{gwf_clamp(cov * gVert * 1.38f32, 0.0f32, 1.0f32)}
+  [f32] shaped{vc_remap(dimProf + baseShape * 0.72f32 - 0.58f32, 0.0f32, 0.85f32, 0.0f32, 1.0f32)}
+  if(shaped <= 0.002f32) { return(0.0f32) }
+
+  // High-frequency Worley erosion carves billowing cauliflower edges.
+  [f32] es{/std/gpu/max(0.1f32, erosionScale)}
+  [f32] eW{vc_worley3_inv(qx * es + 17.2f32, qy * es - 9.4f32, qz * es + 5.6f32, 307)}
+  [f32] eFbm{vc_fbm3(qx * es * 0.8f32, qy * es * 0.8f32, qz * es * 0.8f32, 2, 409)}
+  [f32] erosion{(0.62f32 * (1.0f32 - eW) + 0.38f32 * (1.0f32 - eFbm)) * erosionStrength * (1.0f32 - dimProf * 0.45f32)}
+  return(vc_remap(shaped - erosion * 0.48f32, 0.0f32, 0.72f32, 0.0f32, 1.0f32))
+}
+
+// Fast optical-depth / shadow-cone cloud density (skip expensive Worley erosion).
+[public return<f32> effects(none)]
+vc_perlin_worley_fast([f32] pxKm, [f32] pyKm, [f32] pzKm, [f32] h01, [f32] cov, [f32] cType, [f32] baseScale, [f32] windShear) {
+  if(cov <= 0.002f32 || h01 <= 0.0f32 || h01 >= 1.0f32) { return(0.0f32) }
+  [f32] gVert{vc_height_gradient(h01, cType)}
+  if(gVert <= 0.002f32) { return(0.0f32) }
+  [f32] shear{h01 * windShear}
+  [f32] bs{/std/gpu/max(0.05f32, baseScale)}
+  [f32] p{vc_fbm3((pxKm + shear) * bs, pyKm * bs * 0.85f32, (pzKm + shear * 0.45f32) * bs, 2, 101)}
+  [f32] dimProf{gwf_clamp(cov * gVert * 1.38f32, 0.0f32, 1.0f32)}
+  return(vc_remap(dimProf + p * 0.65f32 - 0.54f32, 0.0f32, 0.82f32, 0.0f32, 1.0f32))
+}
+
+// High-altitude anisotropic wind-sheared cirrus ice-crystal wisps with curl domain warp.
+[public return<f32> effects(none)]
+vc_cirrus_curl_density(
+  [f32] pxKm, [f32] pyKm, [f32] pzKm, [f32] h01,
+  [f32] coverage, [f32] scaleKm, [f32] shearX, [f32] shearZ, [f32] curlStrength, [f32] seedF
+) {
+  if(coverage <= 0.002f32 || h01 <= 0.0f32 || h01 >= 1.0f32) { return(0.0f32) }
+  [f32] vProf{vc_smoothstep(0.0f32, 0.35f32, h01) * (1.0f32 - vc_smoothstep(0.65f32, 1.0f32, h01))}
+  if(vProf <= 0.002f32) { return(0.0f32) }
+  [f32] invS{1.0f32 / /std/gpu/max(1.0f32, scaleKm)}
+  [i32] salt{convert<i32>(seedF)}
+  [f32] wx{vc_fbm2(pxKm * invS * 0.8f32 + 4.1f32, pzKm * invS * 0.8f32 - 2.7f32, 2, salt + 11)}
+  [f32] wz{vc_fbm2(pxKm * invS * 0.8f32 - 8.3f32, pzKm * invS * 0.8f32 + 6.5f32, 2, salt + 43)}
+  [f32] warpX{(wx - 0.5f32) * curlStrength * 3.5f32}
+  [f32] warpZ{(wz - 0.5f32) * curlStrength * 3.5f32}
+  // Stretch along wind shear vector for classic feathery mare's-tail cirrus streaks.
+  [f32] sx{(pxKm + warpX + pyKm * shearX) * invS * 0.45f32}
+  [f32] sz{(pzKm + warpZ + pyKm * shearZ) * invS * 1.85f32}
+  [f32] streak{vc_fbm2(sx, sz, 3, salt + 89)}
+  [f32] fine{vc_fbm2(sx * 2.8f32 + 5.2f32, sz * 1.4f32 - 3.1f32, 2, salt + 137)}
+  [f32] f{0.68f32 * streak + 0.32f32 * fine}
+  [f32] thresh{0.78f32 - gwf_clamp(coverage, 0.0f32, 1.0f32) * 0.55f32}
+  return(vc_smoothstep(thresh, thresh + 0.28f32, f) * vProf)
+}
+
+// ---------------------------------------------------------------------------
+// Jendersie & d'Eon (SIGGRAPH 2023) HG + Draine Mie Droplet Phase Function
+// ---------------------------------------------------------------------------
+
+[public return<f32> effects(none)]
+vc_phase_hg([f32] cosTheta, [f32] gIn) {
+  [f32] g{gwf_clamp(gIn, -0.98f32, 0.98f32)}
+  [f32] g2{g * g}
+  [f32] d{/std/gpu/max(1.0e-5f32, 1.0f32 + g2 - 2.0f32 * g * cosTheta)}
+  return(vc_inv_4pi() * (1.0f32 - g2) / (d * gwf_sqrt(d)))
+}
+
+[public return<f32> effects(none)]
+vc_phase_draine([f32] cosTheta, [f32] alpha, [f32] gIn) {
+  [f32] g{gwf_clamp(gIn, -0.98f32, 0.98f32)}
+  [f32] g2{g * g}
+  [f32] d{/std/gpu/max(1.0e-5f32, 1.0f32 + g2 - 2.0f32 * g * cosTheta)}
+  [f32] norm{1.0f32 + alpha * (1.0f32 + 2.0f32 * g2) / 3.0f32}
+  [f32] num{1.0f32 + alpha * cosTheta * cosTheta}
+  return(vc_inv_4pi() * ((1.0f32 - g2) / (d * gwf_sqrt(d))) * (num / /std/gpu/max(1.0e-5f32, norm)))
+}
+
+// Exact Jendersie & d'Eon (SIGGRAPH 2023) Mie cloud phase approximation for 5 <= d <= 50 um.
+[public return<f32> effects(none)]
+vc_phase_hg_draine([f32] cosTheta, [f32] dropletUm) {
+  [f32] d{gwf_clamp(dropletUm, 5.0f32, 50.0f32)}
+  [f32] gHg{gwf_exp(-0.0990567f32 / (d - 1.67154f32))}
+  [f32] gD{gwf_exp(-2.20679f32 / (d + 3.91029f32) - 0.428934f32)}
+  [f32] alpha{gwf_exp(3.62489f32 - 8.29288f32 / (d + 5.52825f32))}
+  [f32] wD{gwf_exp(-0.599085f32 / (d - 0.641583f32) - 0.665888f32)}
+  [f32] pHg{vc_phase_hg(cosTheta, gHg)}
+  [f32] pD{vc_phase_draine(cosTheta, alpha, gD)}
+  return((1.0f32 - wD) * pHg + wD * pD)
+}
+
+// Kallweit (2017) / Wrenninge (2013) multi-scattering phase octave flattening.
+[public return<f32> effects(none)]
+vc_phase_multi_octave([f32] cosTheta, [f32] dropletUm, [i32] octave) {
+  [f32] p0{vc_phase_hg_draine(cosTheta, dropletUm)}
+  if(octave <= 0) { return(p0) }
+  [f32 mut] cPow{1.0f32}
+  for([i32 mut] i{0}; i < octave; ++i) { cPow = cPow * 0.45f32 }
+  // Blend smoothly from sharp Mie forward peak toward isotropic 1/(4*pi).
+  return(vc_inv_4pi() + (p0 - vc_inv_4pi()) * cPow)
+}
+
+// Beer-Powder relief modulated by sun angle (sharp dark creases when backlit/sidelit).
+[public return<f32> effects(none)]
+vc_beer_powder([f32] tauSun, [f32] powderStrength, [f32] cosTheta) {
+  [f32] p{1.0f32 - gwf_clamp(powderStrength, 0.0f32, 1.0f32) * gwf_exp(-2.0f32 * /std/gpu/max(0.0f32, tauSun))}
+  [f32] sunMod{gwf_clamp(0.55f32 + 0.45f32 * (1.0f32 - cosTheta * 0.5f32), 0.35f32, 1.0f32)}
+  return(1.0f32 + (p - 1.0f32) * sunMod)
+}
+
+// Distance from observer at (0, rE, 0) along ray with Y component rdY to concentric sphere radius R.
+[public return<f32> effects(none)]
+vc_ray_shell_dist([f32] rdY, [f32] altKm) {
+  [f32] rE{vc_earth_radius_km()}
+  [f32] rS{rE + /std/gpu/max(0.01f32, altKm)}
+  [f32] b{rE * rdY}
+  [f32] c{rE * rE - rS * rS}
+  [f32] disc{b * b - c}
+  if(disc <= 0.0f32) { return(0.0f32) }
+  return(/std/gpu/max(0.0f32, -b + gwf_sqrt(disc)))
+}
+
+// Fast analytical sky & sun colors (pure-scalar [effects(none)] for aerial perspective & ambient).
+[public return<f32> effects(none)] vc_sun_col_r([f32] sunY) { return(gwf_clamp(1.18f32 + 0.55f32 * gwf_exp(-/std/gpu/max(0.0f32, sunY) * 4.5f32), 0.0f32, 2.2f32)) }
+[public return<f32> effects(none)] vc_sun_col_g([f32] sunY) { [f32] h{gwf_clamp(sunY, 0.0f32, 1.0f32)}; return(gwf_clamp(0.38f32 + 0.68f32 * gwf_sqrt(h), 0.0f32, 1.2f32)) }
+[public return<f32> effects(none)] vc_sun_col_b([f32] sunY) { [f32] h{gwf_clamp(sunY, 0.0f32, 1.0f32)}; return(gwf_clamp(0.14f32 + 0.80f32 * h, 0.0f32, 1.1f32)) }
+
+[public return<f32> effects(none)]
+vc_sky_base_r([f32] dy, [f32] cosTheta, [f32] sunY) {
+  [f32] up{gwf_clamp(dy, 0.0f32, 1.0f32)}
+  [f32] hz{gwf_exp(-up * 5.2f32)}
+  [f32] golden{gwf_exp(-/std/gpu/max(0.0f32, sunY) * 4.2f32)}
+  [f32] zen{0.10f32 + 0.08f32 * (1.0f32 - golden)}
+  [f32] hor{0.58f32 + 0.62f32 * golden}
+  [f32] mie{gwf_exp(-/std/gpu/max(0.0f32, 1.0f32 - cosTheta) * 14.0f32) * (0.45f32 + 0.95f32 * golden)}
+  return((zen * (1.0f32 - hz) + hor * hz + mie * vc_sun_col_r(sunY)) * gwf_clamp(sunY * 3.0f32 + 0.25f32, 0.15f32, 1.0f32))
+}
+
+[public return<f32> effects(none)]
+vc_sky_base_g([f32] dy, [f32] cosTheta, [f32] sunY) {
+  [f32] up{gwf_clamp(dy, 0.0f32, 1.0f32)}
+  [f32] hz{gwf_exp(-up * 5.2f32)}
+  [f32] golden{gwf_exp(-/std/gpu/max(0.0f32, sunY) * 4.2f32)}
+  [f32] zen{0.26f32 + 0.14f32 * (1.0f32 - golden)}
+  [f32] hor{0.56f32 + 0.14f32 * golden}
+  [f32] mie{gwf_exp(-/std/gpu/max(0.0f32, 1.0f32 - cosTheta) * 14.0f32) * (0.35f32 + 0.60f32 * golden)}
+  return((zen * (1.0f32 - hz) + hor * hz + mie * vc_sun_col_g(sunY)) * gwf_clamp(sunY * 3.0f32 + 0.25f32, 0.15f32, 1.0f32))
+}
+
+[public return<f32> effects(none)]
+vc_sky_base_b([f32] dy, [f32] cosTheta, [f32] sunY) {
+  [f32] up{gwf_clamp(dy, 0.0f32, 1.0f32)}
+  [f32] hz{gwf_exp(-up * 5.2f32)}
+  [f32] golden{gwf_exp(-/std/gpu/max(0.0f32, sunY) * 4.2f32)}
+  [f32] zen{0.68f32 + 0.22f32 * (1.0f32 - golden)}
+  [f32] hor{0.58f32 - 0.18f32 * golden}
+  [f32] mie{gwf_exp(-/std/gpu/max(0.0f32, 1.0f32 - cosTheta) * 14.0f32) * (0.28f32 + 0.30f32 * golden)}
+  return((zen * (1.0f32 - hz) + hor * hz + mie * vc_sun_col_b(sunY)) * gwf_clamp(sunY * 3.0f32 + 0.25f32, 0.15f32, 1.0f32))
+}
+
+// ---------------------------------------------------------------------------
+// Volumetric SSA Bytecode Builder & CPU Reference Evaluator
+// ---------------------------------------------------------------------------
+
+[public return<void> effects(heap_alloc)]
+vol_push_op(
+  [vector<i32> mut] ops,
+  [i32] op, [i32] dst, [i32] srcA, [i32] srcB, [i32] srcC,
+  [i32] subOp, [i32] constOff, [i32] constCount
+) {
+  ops.push(op); ops.push(dst); ops.push(srcA); ops.push(srcB)
+  ops.push(srcC); ops.push(subOp); ops.push(constOff); ops.push(constCount)
+}
+
+[private return<f32> effects(none)]
+vc_c_at([vector<f32>] c, [i32] idx, [f32] defV) {
+  if(idx >= 0 && idx < c.count()) { return(c[idx]) }
+  return(defV)
+}
+
+[private return<f32> effects(none)]
+vc_math_op([i32] subOp, [f32] a, [f32] b, [f32] c) {
+  if(subOp == 0) { return(a + b) }
+  if(subOp == 1) { return(a - b) }
+  if(subOp == 2) { return(a * b) }
+  if(subOp == 3) { if(/std/gpu/abs(b) < 1.0e-6f32) { return(0.0f32) }; return(a / b) }
+  if(subOp == 4) { return(/std/math/pow(/std/gpu/max(1.0e-6f32, a), b)) }
+  if(subOp == 5) { return(/std/gpu/min(a, b)) }
+  if(subOp == 6) { return(/std/gpu/max(a, b)) }
+  if(subOp == 7) { return(gwf_clamp(a, b, c)) }
+  if(subOp == 8) { return(vc_smoothstep(a, b, c)) }
+  return(a)
+}
+
+// Evaluates a single CloudLayerSpec's compiled SSA bytecode on CPU.
+// Returns (density, tintR, tintG, tintB) inside a 4-element vector? No, returns Vec3{r,g,b} via out param + density.
+[public return<f32> effects(heap_alloc)]
+vol_eval_layer_ssa_cpu(
+  [VolumetricEnvProgram] prog, [CloudLayerSpec] layer,
+  [f32] pxKm, [f32] pyKm, [f32] pzKm, [f32] h01,
+  [f32 mut] outR, [f32 mut] outG, [f32 mut] outB
+) {
+  outR = layer.tint.x; outG = layer.tint.y; outB = layer.tint.z
+  if(layer.opCount <= 0) { return(0.0f32) }
+  [vector<f32> mut] reg{vector<f32>()}
+  for([i32 mut] r{0}; r < 64; ++r) { reg.push(0.0f32) }
+  [f32 mut] outDens{0.0f32}
+
+  for([i32 mut] i{0}; i < layer.opCount; ++i) {
+    [i32] ob{(layer.opOffset + i) * 8}
+    if(ob + 7 >= prog.opsI32.count()) { return(outDens) }
+    [i32] op{prog.opsI32[ob]}
+    [i32] dst{/std/math/clamp(prog.opsI32[ob + 1], 0, 15) * 4}
+    [i32] sa{/std/math/clamp(prog.opsI32[ob + 2], 0, 15) * 4}
+    [i32] sb{/std/math/clamp(prog.opsI32[ob + 3], 0, 15) * 4}
+    [i32] sc{/std/math/clamp(prog.opsI32[ob + 4], 0, 15) * 4}
+    [i32] subOp{prog.opsI32[ob + 5]}
+    [i32] cb{layer.constOffset + prog.opsI32[ob + 6]}
+    [i32] cc{prog.opsI32[ob + 7]}
+
+    if(op == 0) {
+      reg[dst] = vc_c_at(prog.constsF32, cb, 0.0f32)
+      if(cc > 1) { reg[dst + 1] = vc_c_at(prog.constsF32, cb + 1, 0.0f32) } else { reg[dst + 1] = reg[dst] }
+      if(cc > 2) { reg[dst + 2] = vc_c_at(prog.constsF32, cb + 2, 0.0f32) } else { reg[dst + 2] = reg[dst] }
+      if(cc > 3) { reg[dst + 3] = vc_c_at(prog.constsF32, cb + 3, 1.0f32) } else { reg[dst + 3] = 1.0f32 }
+    } else {
+      if(op == 1) {
+        reg[dst] = pxKm; reg[dst + 1] = pyKm; reg[dst + 2] = pzKm; reg[dst + 3] = h01
+      } else {
+        if(op == 2) {
+          [f32] cCov{vc_c_at(prog.constsF32, cb, 0.55f32)}
+          [f32] cType{vc_c_at(prog.constsF32, cb + 1, 0.5f32)}
+          [f32] cScale{vc_c_at(prog.constsF32, cb + 2, 16.0f32)}
+          [f32] cWx{vc_c_at(prog.constsF32, cb + 3, 0.0f32)}
+          [f32] cWz{vc_c_at(prog.constsF32, cb + 4, 0.0f32)}
+          [f32] cSeed{vc_c_at(prog.constsF32, cb + 5, 1.0f32)}
+          [f32 mut] cov{vc_weather_coverage(pxKm, pzKm, cCov, cScale, cWx, cWz, cSeed)}
+          if(prog.opsI32[ob + 2] >= 0) { cov = cov * gwf_clamp(reg[sa], 0.0f32, 1.0f32) }
+          [f32] ct{if(prog.opsI32[ob + 3] >= 0) { gwf_clamp(reg[sb], 0.0f32, 1.0f32) } else { cType }}
+          reg[dst] = cov; reg[dst + 1] = ct; reg[dst + 2] = h01; reg[dst + 3] = 1.0f32
+        } else {
+          if(op == 3) {
+            [f32] cov{if(prog.opsI32[ob + 2] >= 0) { reg[sa] } else { 0.65f32 }}
+            [f32] cType{if(prog.opsI32[ob + 2] >= 0) { reg[sa + 1] } else { 0.55f32 }}
+            [f32] bScale{vc_c_at(prog.constsF32, cb, 0.24f32)}
+            [f32] billow{vc_c_at(prog.constsF32, cb + 1, 0.65f32)}
+            [f32] eroStr{vc_c_at(prog.constsF32, cb + 2, 0.55f32)}
+            [f32] eroScl{vc_c_at(prog.constsF32, cb + 3, 2.4f32)}
+            [f32] shear{vc_c_at(prog.constsF32, cb + 4, 0.5f32)}
+            [f32] anvil{vc_c_at(prog.constsF32, cb + 5, 0.0f32)}
+            [f32] d{vc_perlin_worley_density(pxKm, pyKm, pzKm, h01, cov, cType, bScale, billow, eroStr, eroScl, shear, anvil)}
+            reg[dst] = d; reg[dst + 1] = d; reg[dst + 2] = d; reg[dst + 3] = 1.0f32
+          } else {
+            if(op == 4) {
+              [f32] cov{vc_c_at(prog.constsF32, cb, 0.45f32)}
+              [f32] cSc{vc_c_at(prog.constsF32, cb + 1, 18.0f32)}
+              [f32] sx{vc_c_at(prog.constsF32, cb + 2, 2.2f32)}
+              [f32] sz{vc_c_at(prog.constsF32, cb + 3, 0.8f32)}
+              [f32] curl{vc_c_at(prog.constsF32, cb + 4, 0.65f32)}
+              [f32] seed{vc_c_at(prog.constsF32, cb + 5, 7.0f32)}
+              [f32] d{vc_cirrus_curl_density(pxKm, pyKm, pzKm, h01, cov, cSc, sx, sz, curl, seed)}
+              reg[dst] = d; reg[dst + 1] = d; reg[dst + 2] = d; reg[dst + 3] = 1.0f32
+            } else {
+              if(op == 5) {
+                [f32] fSc{vc_c_at(prog.constsF32, cb, 0.3f32)}
+                [i32] oct{convert<i32>(vc_c_at(prog.constsF32, cb + 1, 3.0f32))}
+                [i32] salt{convert<i32>(vc_c_at(prog.constsF32, cb + 2, 17.0f32))}
+                [f32] n{vc_fbm3(pxKm * fSc, pyKm * fSc, pzKm * fSc, oct, salt)}
+                reg[dst] = n; reg[dst + 1] = n; reg[dst + 2] = n; reg[dst + 3] = 1.0f32
+              } else {
+                if(op == 6) {
+                  [f32] wSc{vc_c_at(prog.constsF32, cb, 0.4f32)}
+                  [i32] salt{convert<i32>(vc_c_at(prog.constsF32, cb + 1, 41.0f32))}
+                  [f32] w{vc_worley3_inv(pxKm * wSc, pyKm * wSc, pzKm * wSc, salt)}
+                  reg[dst] = w; reg[dst + 1] = w; reg[dst + 2] = w; reg[dst + 3] = 1.0f32
+                } else {
+                  if(op == 7) {
+                    [f32] a{reg[sa]}; [f32] b{reg[sb]}; [f32] c{reg[sc]}
+                    [f32] v{vc_math_op(subOp, a, b, c)}
+                    reg[dst] = v; reg[dst + 1] = v; reg[dst + 2] = v; reg[dst + 3] = 1.0f32
+                  } else {
+                    if(op == 8) {
+                      [f32] v{vc_remap(reg[sa], vc_c_at(prog.constsF32, cb, 0.0f32), vc_c_at(prog.constsF32, cb + 1, 1.0f32), vc_c_at(prog.constsF32, cb + 2, 0.0f32), vc_c_at(prog.constsF32, cb + 3, 1.0f32))}
+                      reg[dst] = v; reg[dst + 1] = v; reg[dst + 2] = v; reg[dst + 3] = 1.0f32
+                    } else {
+                      if(op == 9) {
+                        [f32] t{gwf_clamp(reg[sc], 0.0f32, 1.0f32)}
+                        reg[dst] = reg[sa] + (reg[sb] - reg[sa]) * t
+                        reg[dst + 1] = reg[sa + 1] + (reg[sb + 1] - reg[sa + 1]) * t
+                        reg[dst + 2] = reg[sa + 2] + (reg[sb + 2] - reg[sa + 2]) * t
+                        reg[dst + 3] = reg[sa + 3] + (reg[sb + 3] - reg[sa + 3]) * t
+                      } else {
+                        if(op == 10) {
+                          outDens = gwf_clamp(reg[sa], 0.0f32, 1.0f32)
+                          if(prog.opsI32[ob + 3] >= 0) {
+                            outR = gwf_clamp(reg[sb], 0.0f32, 2.0f32)
+                            outG = gwf_clamp(reg[sb + 1], 0.0f32, 2.0f32)
+                            outB = gwf_clamp(reg[sb + 2], 0.0f32, 2.0f32)
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return(outDens)
+}
+
+// ---------------------------------------------------------------------------
+// CPU Reference Volumetric Cloud & Crepuscular God-Ray Integrator
+// ---------------------------------------------------------------------------
+
+[public return<Vec3> effects(heap_alloc)]
+vol_march_dir_cpu([VolumetricEnvProgram] prog, [NishitaSkyConfig] skyCfg, [Vec3] rawDir) {
+  [Vec3] dir{vec3_normalize(rawDir)}
+  [Vec3] sunDir{nishita_sun_direction(skyCfg)}
+  [f32] cosT{dir.dot(sunDir)}
+  [f32] sunY{sunDir.y}
+  [f32] sR{vc_sun_col_r(sunY) * 14.0f32}
+  [f32] sG{vc_sun_col_g(sunY) * 14.0f32}
+  [f32] sB{vc_sun_col_b(sunY) * 14.0f32}
+  [f32] ambR{vc_sky_base_r(0.6f32, cosT, sunY) * 1.1f32 * prog.ambientBoost}
+  [f32] ambG{vc_sky_base_g(0.6f32, cosT, sunY) * 1.1f32 * prog.ambientBoost}
+  [f32] ambB{vc_sky_base_b(0.6f32, cosT, sunY) * 1.1f32 * prog.ambientBoost}
+
+  [NishitaSkyConfig mut] skyOnly{skyCfg}
+  skyOnly.sunDiscScale = 0.0f32
+  [Vec3] baseSky{if(skyCfg.enabled) { nishita_eval_dir(skyOnly, dir) } else { Vec3{vc_sky_base_r(dir.y, cosT, sunY), vc_sky_base_g(dir.y, cosT, sunY), vc_sky_base_b(dir.y, cosT, sunY)} }}
+  if(dir.y <= 0.005f32) { return(baseSky) }
+
+  [f32 mut] tr{1.0f32}
+  [f32 mut] accR{0.0f32}; [f32 mut] accG{0.0f32}; [f32 mut] accB{0.0f32}
+  [f32 mut] firstCloudDist{80.0f32}
+  [bool mut] hitCloud{false}
+
+  for([i32 mut] li{0}; li < prog.layers.count(); ++li) {
+    [CloudLayerSpec] lyr{prog.layers[li]}
+    if(lyr.enabled && tr >= 0.005f32 && lyr.topKm > lyr.baseKm) {
+      [f32] t0{vc_ray_shell_dist(dir.y, lyr.baseKm)}
+      [f32] t1{/std/gpu/min(vc_ray_shell_dist(dir.y, lyr.topKm), t0 + 48.0f32)}
+      if(t1 > t0) {
+        [i32] steps{/std/math/clamp(lyr.marchSteps, 8, 48)}
+        [f32] dt{(t1 - t0) / convert<f32>(steps)}
+        [f32] thick{/std/gpu/max(0.05f32, lyr.topKm - lyr.baseKm)}
+        [f32] rE{vc_earth_radius_km()}
+
+        for([i32 mut] s{0}; s < steps; ++s) {
+          if(tr >= 0.005f32) {
+            [f32] t{t0 + (convert<f32>(s) + 0.5f32) * dt}
+            [f32] px{dir.x * t}; [f32] py{dir.y * t}; [f32] pz{dir.z * t}
+            [f32] alt{gwf_sqrt(px * px + (rE + py) * (rE + py) + pz * pz) - rE}
+            [f32] h01{gwf_clamp((alt - lyr.baseKm) / thick, 0.0f32, 1.0f32)}
+            [f32 mut] tR{lyr.tint.x}; [f32 mut] tG{lyr.tint.y}; [f32 mut] tB{lyr.tint.z}
+            [f32] d{vol_eval_layer_ssa_cpu(prog, lyr, px, alt, pz, h01, tR, tG, tB)}
+            if(d > 0.003f32) {
+              if(!hitCloud) { firstCloudDist = t; hitCloud = true }
+              [f32] sigma{d * lyr.extinction}
+              [f32] stepTr{gwf_exp(-sigma * dt)}
+              [f32 mut] tauSun{0.0f32}
+              for([i32 mut] st{0}; st < 4; ++st) {
+                [f32] sd{0.18f32 * (convert<f32>(st) + 0.5f32) * thick}
+                [f32] spx{px + sunDir.x * sd}; [f32] spy{py + sunDir.y * sd}; [f32] spz{pz + sunDir.z * sd}
+                [f32] salt{gwf_sqrt(spx * spx + (rE + spy) * (rE + spy) + spz * spz) - rE}
+                [f32] sh01{gwf_clamp((salt - lyr.baseKm) / thick, 0.0f32, 1.0f32)}
+                [f32 mut] sr{1.0f32}; [f32 mut] sg{1.0f32}; [f32 mut] sb{1.0f32}
+                tauSun = tauSun + vol_eval_layer_ssa_cpu(prog, lyr, spx, salt, spz, sh01, sr, sg, sb) * lyr.extinction * sd * 0.45f32
+              }
+              [f32 mut] scatter{0.0f32}; [f32 mut] aPow{1.0f32}; [f32 mut] bPow{1.0f32}
+              [f32] bp{vc_beer_powder(tauSun, lyr.powder, cosT)}
+              for([i32 mut] oct{0}; oct < 4; ++oct) {
+                [f32] ph{vc_phase_multi_octave(cosT, lyr.dropletUm, oct)}
+                [f32] wOct{if(oct == 0) { 1.0f32 } else { bPow * lyr.multiScatter }}
+                scatter = scatter + wOct * ph * gwf_exp(-tauSun * aPow) * bp
+                aPow = aPow * 0.52f32; bPow = bPow * 0.58f32
+              }
+              [f32] hAmb{0.25f32 + 0.75f32 * h01}
+              [f32] lR{(sR * scatter + ambR * hAmb) * tR}
+              [f32] lG{(sG * scatter + ambG * hAmb) * tG}
+              [f32] lB{(sB * scatter + ambB * hAmb) * tB}
+              [f32] integ{1.0f32 - stepTr}
+              accR = accR + tr * lR * integ
+              accG = accG + tr * lG * integ
+              accB = accB + tr * lB * integ
+              tr = tr * stepTr
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Blend horizon aerial perspective (Hillaire 2016)
+  if(hitCloud && prog.aerialPerspective > 0.0f32) {
+    [f32] haze{gwf_clamp((1.0f32 - gwf_exp(-firstCloudDist * 0.032f32 * prog.aerialPerspective)) * (1.0f32 - gwf_clamp(dir.y * 1.8f32, 0.0f32, 0.85f32)), 0.0f32, 0.92f32)}
+    accR = accR * (1.0f32 - haze)
+    accG = accG * (1.0f32 - haze)
+    accB = accB * (1.0f32 - haze)
+    tr = tr + (1.0f32 - tr) * haze
+  }
+
+  // Add physical sun disc attenuated by cloud transmittance!
+  [f32 mut] outR{baseSky.x * tr + accR}
+  [f32 mut] outG{baseSky.y * tr + accG}
+  [f32 mut] outB{baseSky.z * tr + accB}
+  if(skyCfg.sunDiscScale > 0.0f32 && sunY > -0.02f32 && cosT > 0.9994f32) {
+    [f32] disc{vc_smoothstep(0.9994f32, 0.9999f32, cosT) * 180.0f32 * skyCfg.sunDiscScale * tr}
+    outR = outR + vc_sun_col_r(sunY) * disc
+    outG = outG + vc_sun_col_g(sunY) * disc
+    outB = outB + vc_sun_col_b(sunY) * disc
+  }
+
+  // Crepuscular sky rays (god-rays) piercing gaps in the primary cloud layer!
+  if(prog.fog.enabled && prog.fog.godRayStrength > 0.0f32 && prog.layers.count() > 0 && sunY > 0.01f32) {
+    [CloudLayerSpec] cLyr{prog.layers[0]}
+    [f32] phMie{vc_phase_hg(cosT, prog.fog.anisotropyG)}
+    [f32] maxDist{/std/gpu/min(26.0f32, firstCloudDist)}
+    [i32] gSteps{12}
+    [f32] gdt{maxDist / convert<f32>(gSteps)}
+    [f32 mut] rayR{0.0f32}; [f32 mut] rayG{0.0f32}; [f32 mut] rayB{0.0f32}
+    [f32] thick{/std/gpu/max(0.05f32, cLyr.topKm - cLyr.baseKm)}
+    [f32] invSunY{1.0f32 / /std/gpu/max(0.06f32, sunY)}
+    for([i32 mut] gi{0}; gi < gSteps; ++gi) {
+      [f32] gt{(convert<f32>(gi) + 0.5f32) * gdt}
+      [f32] px{dir.x * gt}; [f32] py{dir.y * gt}; [f32] pz{dir.z * gt}
+      [f32] fDens{prog.fog.density * gwf_exp(-py / /std/gpu/max(0.2f32, prog.fog.heightFalloffKm))}
+      [f32 mut] sunTr{1.0f32}
+      if(py < cLyr.topKm) {
+        [f32] tMid{((cLyr.baseKm + cLyr.topKm) * 0.5f32 - py) * invSunY}
+        if(tMid > 0.0f32) {
+          [f32] sx{px + sunDir.x * tMid}; [f32] sy{py + sunDir.y * tMid}; [f32] sz{pz + sunDir.z * tMid}
+          [f32] sh01{gwf_clamp((sy - cLyr.baseKm) / thick, 0.0f32, 1.0f32)}
+          [f32 mut] dr{1.0f32}; [f32 mut] dg{1.0f32}; [f32 mut] db{1.0f32}
+          [f32] cd{vol_eval_layer_ssa_cpu(prog, cLyr, sx, sy, sz, sh01, dr, dg, db)}
+          sunTr = gwf_exp(-cd * cLyr.extinction * thick * 2.2f32)
+        }
+      }
+      [f32] w{fDens * gdt * sunTr * phMie * prog.fog.godRayStrength}
+      rayR = rayR + sR * w * prog.fog.tint.x
+      rayG = rayG + sG * w * prog.fog.tint.y
+      rayB = rayB + sB * w * prog.fog.tint.z
+    }
+    outR = outR + rayR; outG = outG + rayG; outB = outB + rayB
+  }
+
+  return(Vec3{/std/gpu/max(0.0f32, outR), /std/gpu/max(0.0f32, outG), /std/gpu/max(0.0f32, outB)})
+}
+
+[public return<EnvMapHdri> effects(heap_alloc)]
+bake_vol_env_map_cpu([VolumetricEnvProgram] prog, [NishitaSkyConfig] skyCfg, [i32] width, [i32] height) {
+  [EnvMapHdri mut] env{EnvMapHdri{}}
+  if(width <= 0 || height <= 0) { return(env) }
+  [f32] pi{3.14159265359f32}; [f32] twoPi{6.28318530718f32}
+  for([i32 mut] y{0}; y < height; ++y) {
+    [f32] v{(convert<f32>(y) + 0.5f32) / convert<f32>(height)}
+    [f32] theta{v * pi}; [f32] sinT{/std/math/sin(theta)}; [f32] dy{/std/math/cos(theta)}
+    for([i32 mut] x{0}; x < width; ++x) {
+      [f32] u{(convert<f32>(x) + 0.5f32) / convert<f32>(width)}
+      [f32] phi{u * twoPi}
+      [Vec3] col{vol_march_dir_cpu(prog, skyCfg, Vec3{sinT * /std/math/cos(phi), dy, sinT * /std/math/sin(phi)})}
+      env.rgbF32.push(col.x); env.rgbF32.push(col.y); env.rgbF32.push(col.z)
+    }
+  }
+  env.width = width; env.height = height; env.intensity = 1.0f32; env.rotationY = 0.0f32; env.enabled = true
+  return(env)
+}
+
+// ---------------------------------------------------------------------------
+// 1-Button Built-In Volumetric Environment Presets
+// ---------------------------------------------------------------------------
+
+[private return<CloudLayerSpec> effects(heap_alloc)]
+vc_add_cumulus_layer(
+  [VolumetricEnvProgram mut] prog,
+  [f32] baseKm, [f32] topKm, [f32] extinction, [f32] dropletUm, [f32] multiScatter, [f32] powder, [i32] steps, [Vec3] tint,
+  [f32] coverage, [f32] cType, [f32] scaleKm, [f32] windX, [f32] windZ, [f32] seed,
+  [f32] baseScale, [f32] billow, [f32] eroStr, [f32] eroScl, [f32] shear, [f32] anvil
+) {
+  [i32] opOff{prog.opsI32.count() / 8}
+  [i32] cOff{prog.constsF32.count()}
+  prog.constsF32.push(coverage); prog.constsF32.push(cType); prog.constsF32.push(scaleKm)
+  prog.constsF32.push(windX); prog.constsF32.push(windZ); prog.constsF32.push(seed)
+  prog.constsF32.push(baseScale); prog.constsF32.push(billow); prog.constsF32.push(eroStr)
+  prog.constsF32.push(eroScl); prog.constsF32.push(shear); prog.constsF32.push(anvil)
+  vol_push_op(prog.opsI32, VOL_OP_WEATHER_2D(), 0, -1, -1, -1, 0, 0, 6)
+  vol_push_op(prog.opsI32, VOL_OP_PERLIN_WORLEY_3D(), 1, 0, -1, -1, 0, 6, 6)
+  vol_push_op(prog.opsI32, VOL_OP_OUTPUT(), 2, 1, -1, -1, 0, 0, 0)
+  return(CloudLayerSpec{
+    [enabled] true, [baseKm] baseKm, [topKm] topKm, [extinction] extinction,
+    [dropletUm] dropletUm, [multiScatter] multiScatter, [powder] powder,
+    [marchSteps] steps, [tint] tint, [opOffset] opOff, [opCount] 3, [constOffset] cOff
+  })
+}
+
+[private return<CloudLayerSpec> effects(heap_alloc)]
+vc_add_cirrus_layer(
+  [VolumetricEnvProgram mut] prog,
+  [f32] baseKm, [f32] topKm, [f32] extinction, [i32] steps, [Vec3] tint,
+  [f32] coverage, [f32] scaleKm, [f32] shearX, [f32] shearZ, [f32] curl, [f32] seed
+) {
+  [i32] opOff{prog.opsI32.count() / 8}
+  [i32] cOff{prog.constsF32.count()}
+  prog.constsF32.push(coverage); prog.constsF32.push(scaleKm); prog.constsF32.push(shearX)
+  prog.constsF32.push(shearZ); prog.constsF32.push(curl); prog.constsF32.push(seed)
+  vol_push_op(prog.opsI32, VOL_OP_CIRRUS_CURL_3D(), 0, -1, -1, -1, 0, 0, 6)
+  vol_push_op(prog.opsI32, VOL_OP_OUTPUT(), 1, 0, -1, -1, 0, 0, 0)
+  return(CloudLayerSpec{
+    [enabled] true, [baseKm] baseKm, [topKm] topKm, [extinction] extinction,
+    [dropletUm] 26.0f32, [multiScatter] 0.65f32, [powder] 0.35f32,
+    [marchSteps] steps, [tint] tint, [opOffset] opOff, [opCount] 2, [constOffset] cOff
+  })
+}
+
+[private return<bool> effects(none)]
+vc_eq([StringView] a, [StringView] b) {
+  if(a.count() != b.count()) { return(false) }
+  for([i32 mut] i{0}; i < a.count(); ++i) {
+    if(a.byteAt(i) != b.byteAt(i)) { return(false) }
+  }
+  return(true)
+}
+
+[public return<VolumetricEnvProgram> effects(heap_alloc)]
+vol_env_preset([StringView] name) {
+  [VolumetricEnvProgram mut] p{VolumetricEnvProgram{}}
+  p.enabled = true
+  p.presetName = stringFrom("fair-cumulus")
+  p.ambientBoost = 1.0f32
+  p.aerialPerspective = 0.65f32
+
+  if(vc_eq(name, "golden-clouds")) {
+    p.presetName = stringFrom("golden-clouds")
+    p.ambientBoost = 0.72f32
+    p.aerialPerspective = 0.28f32
+    p.fog = VolumetricFogSpec{[enabled] true, [density] 0.008f32, [heightFalloffKm] 1.5f32, [anisotropyG] 0.78f32, [godRayStrength] 0.75f32, [tint] Vec3{1.0f32, 0.76f32, 0.44f32}}
+    p.layers.push(vc_add_cumulus_layer(p, 2.2f32, 5.2f32, 0.42f32, 16.0f32, 0.78f32, 0.85f32, 24, Vec3{1.0f32, 0.96f32, 0.90f32}, 0.48f32, 0.68f32, 9.5f32, 1.8f32, -1.2f32, 3.0f32, 0.42f32, 0.90f32, 0.75f32, 2.2f32, 0.55f32, 0.0f32))
+    p.layers.push(vc_add_cumulus_layer(p, 6.2f32, 7.0f32, 0.16f32, 18.0f32, 0.72f32, 0.60f32, 14, Vec3{1.0f32, 0.88f32, 0.74f32}, 0.42f32, 0.26f32, 14.0f32, -2.5f32, 3.2f32, 19.0f32, 0.26f32, 0.55f32, 0.50f32, 2.0f32, 0.9f32, 0.0f32))
+    p.layers.push(vc_add_cirrus_layer(p, 9.6f32, 11.4f32, 0.085f32, 12, Vec3{1.0f32, 0.86f32, 0.70f32}, 0.56f32, 11.0f32, 2.4f32, 0.9f32, 0.75f32, 7.0f32))
+    return(p)
+  }
+
+  if(vc_eq(name, "god-rays-clouds")) {
+    p.presetName = stringFrom("god-rays-clouds")
+    p.ambientBoost = 0.55f32
+    p.aerialPerspective = 0.22f32
+    p.fog = VolumetricFogSpec{[enabled] true, [density] 0.026f32, [heightFalloffKm] 2.6f32, [anisotropyG] 0.72f32, [godRayStrength] 2.80f32, [tint] Vec3{1.0f32, 0.86f32, 0.56f32}}
+    p.layers.push(vc_add_cumulus_layer(p, 2.2f32, 5.4f32, 0.54f32, 14.0f32, 0.72f32, 0.92f32, 24, Vec3{1.0f32, 0.95f32, 0.88f32}, 0.52f32, 0.74f32, 6.8f32, 0.8f32, 0.4f32, 11.0f32, 0.46f32, 0.92f32, 0.78f32, 2.3f32, 0.45f32, 0.0f32))
+    p.layers.push(vc_add_cirrus_layer(p, 9.5f32, 11.2f32, 0.065f32, 10, Vec3{1.0f32, 0.88f32, 0.74f32}, 0.46f32, 12.0f32, 2.1f32, 0.7f32, 0.65f32, 23.0f32))
+    return(p)
+  }
+
+  if(vc_eq(name, "storm-anvil")) {
+    p.presetName = stringFrom("storm-anvil")
+    p.ambientBoost = 0.75f32
+    p.aerialPerspective = 0.70f32
+    p.fog = VolumetricFogSpec{[enabled] true, [density] 0.028f32, [heightFalloffKm] 1.6f32, [anisotropyG] 0.76f32, [godRayStrength] 1.65f32, [tint] Vec3{0.82f32, 0.86f32, 0.94f32}}
+    p.layers.push(vc_add_cumulus_layer(p, 1.2f32, 6.5f32, 0.18f32, 20.0f32, 0.68f32, 0.90f32, 34, Vec3{0.82f32, 0.85f32, 0.90f32}, 0.72f32, 0.92f32, 13.0f32, 0.8f32, -2.5f32, 5.0f32, 0.22f32, 0.78f32, 0.60f32, 2.6f32, 0.85f32, 0.85f32))
+    p.layers.push(vc_add_cirrus_layer(p, 9.5f32, 11.6f32, 0.020f32, 10, Vec3{0.88f32, 0.90f32, 0.96f32}, 0.50f32, 17.0f32, 2.8f32, 1.2f32, 0.75f32, 31.0f32))
+    return(p)
+  }
+
+  if(vc_eq(name, "cirrus-wisps")) {
+    p.presetName = stringFrom("cirrus-wisps")
+    p.ambientBoost = 1.05f32
+    p.aerialPerspective = 0.40f32
+    p.fog = VolumetricFogSpec{[enabled] true, [density] 0.008f32, [heightFalloffKm] 1.2f32, [anisotropyG] 0.72f32, [godRayStrength] 0.35f32, [tint] Vec3{0.92f32, 0.95f32, 1.0f32}}
+    p.layers.push(vc_add_cirrus_layer(p, 8.8f32, 11.4f32, 0.030f32, 16, Vec3{1.0f32, 0.98f32, 0.96f32}, 0.62f32, 15.0f32, 3.0f32, 1.1f32, 0.82f32, 13.0f32))
+    return(p)
+  }
+
+  // Default: "fair-cumulus"
+  p.presetName = stringFrom("fair-cumulus")
+  p.fog = VolumetricFogSpec{[enabled] true, [density] 0.012f32, [heightFalloffKm] 1.4f32, [anisotropyG] 0.76f32, [godRayStrength] 0.65f32, [tint] Vec3{0.96f32, 0.97f32, 1.0f32}}
+  p.layers.push(vc_add_cumulus_layer(p, 1.5f32, 4.5f32, 0.088f32, 14.0f32, 0.86f32, 0.76f32, 28, Vec3{1.0f32, 0.99f32, 0.98f32}, 0.50f32, 0.52f32, 15.0f32, 1.8f32, 0.6f32, 1.0f32, 0.23f32, 0.68f32, 0.55f32, 2.3f32, 0.45f32, 0.0f32))
+  p.layers.push(vc_add_cirrus_layer(p, 9.5f32, 11.5f32, 0.018f32, 10, Vec3{1.0f32, 0.99f32, 1.0f32}, 0.42f32, 19.0f32, 2.2f32, 0.6f32, 0.62f32, 17.0f32))
+  return(p)
+}
+
+// Updates coverage on every WEATHER_2D / CIRRUS_CURL_3D op in the program (for CLI --cloud-coverage).
+[public return<void> effects(none)]
+vol_env_set_coverage([VolumetricEnvProgram mut] prog, [f32] coverage) {
+  [f32] cov{gwf_clamp(coverage, 0.0f32, 1.0f32)}
+  for([i32 mut] li{0}; li < prog.layers.count(); ++li) {
+    [CloudLayerSpec] lyr{prog.layers[li]}
+    for([i32 mut] i{0}; i < lyr.opCount; ++i) {
+      [i32] ob{(lyr.opOffset + i) * 8}
+      if(ob + 7 < prog.opsI32.count()) {
+        [i32] op{prog.opsI32[ob]}
+        if(op == VOL_OP_WEATHER_2D() || op == VOL_OP_CIRRUS_CURL_3D()) {
+          [i32] ci{lyr.constOffset + prog.opsI32[ob + 6]}
+          if(ci >= 0 && ci < prog.constsF32.count()) {
+            prog.constsF32[ci] = cov
+          }
+        }
+      }
+    }
+  }
+}

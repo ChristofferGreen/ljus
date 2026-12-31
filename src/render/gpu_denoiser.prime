@@ -13,6 +13,7 @@ import<"prism_caustics.prime">
 import<"gpu_scene.prime">
 import<"gpu_wavefront_math.prime">
 import<"gpu_wavefront.prime">
+import<"gpu_vol_env.prime">
 
 // Kernel 1: Per-pixel 5-bucket Adaptive Gini Median-of-Means (G-MoN) resolve
 [compute workgroup_size(64, 1, 1)]
@@ -635,6 +636,9 @@ render_scene_gpu_gmon_filtered(
   [Buffer<f32>] globalsF32{/std/gpu/upload(gfV)}; [Buffer<f32>] hwTriVertsF32{/std/gpu/upload(hvV)}; [Buffer<i32>] hwTriMapI32{/std/gpu/upload(hmV)}
   [vector<f32>] txFV{gpuSc.texF32}; [vector<i32>] txMV{gpuSc.texMetaI32}
   [Buffer<f32>] texF32{/std/gpu/upload(txFV)}; [Buffer<i32>] texMetaI32{/std/gpu/upload(txMV)}
+  [vector<f32>] vgV{gpuSc.volGlobalsF32}; [vector<f32>] vlFV{gpuSc.volLayersF32}; [vector<i32>] vlIV{gpuSc.volLayersI32}; [vector<i32>] voV{gpuSc.volOpsI32}; [vector<f32>] vcV{gpuSc.volConstsF32}
+  [Buffer<f32>] volGlobF32{/std/gpu/upload(vgV)}; [Buffer<f32>] volLyrF32{/std/gpu/upload(vlFV)}; [Buffer<i32>] volLyrI32{/std/gpu/upload(vlIV)}; [Buffer<i32>] volOpsI32{/std/gpu/upload(voV)}; [Buffer<f32>] volConstsF32{/std/gpu/upload(vcV)}
+  [Buffer<f32>] volRegF32{/std/gpu/buffer<f32>(if(gpuSc.hasVolEnv) { 64 * numPaths } else { 1 })}
 
   [Buffer<f32>] pathF32{/std/gpu/buffer<f32>(51 * numPaths)}
   [Buffer<i32>] pathI32{/std/gpu/buffer<i32>(21 * numPaths)}
@@ -659,6 +663,7 @@ render_scene_gpu_gmon_filtered(
       /std/gpu/dispatch(/gpu_wf_raygen, numPaths, 1, 1, globalsF32, pathF32, pathI32, numPaths, x0, y0, regW, regH, tilesX, cfg.width, cfg.height, sampleIdx, seedI32)
       for([i32 mut] d{0}; d < maxB; ++d) {
         /std/gpu/dispatch(/gpu_wf_trace_and_prep_hw, numPaths, 1, 1, hwTriVertsF32, hwTriMapI32, triF32, triI32, instF32, matF32, matI32, lightF32, lightI32, globalsF32, envF32, pathF32, pathI32, hitF32, texF32, texMetaI32, bvhStackIdx, bvhStackT, numPaths, gpuSc.hwTriCount, gpuSc.matCount, gpuSc.lightCount, gpuSc.texCount, suppressC)
+        if(gpuSc.hasVolEnv && d <= 1) { /std/gpu/dispatch(/gpu_wf_sky_clouds, numPaths, 1, 1, globalsF32, volGlobF32, volLyrF32, volLyrI32, volOpsI32, volConstsF32, volRegF32, pathF32, pathI32, numPaths, sampleIdx, seedI32) }
         if(gpuSc.hasVolumesOrSss) { /std/gpu/dispatch(/gpu_wf_step_volume, numPaths, 1, 1, lightF32, globalsF32, pathF32, pathI32, hitF32, shadowF32, numPaths, gpuSc.lightCount) }
         /std/gpu/dispatch(/gpu_wf_shade_glass, numPaths, 1, 1, matF32, matI32, pathF32, pathI32, hitF32, numPaths, sampleIdx, seedI32)
         /std/gpu/dispatch(/gpu_wf_shade_opaque, numPaths, 1, 1, matF32, matSssF32, lightF32, globalsF32, envF32, pathF32, pathI32, hitF32, shadowF32, dummyHitShF32, 0, numPaths, gpuSc.lightCount, sampleIdx, seedI32)

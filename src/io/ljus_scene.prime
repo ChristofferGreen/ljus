@@ -14,6 +14,7 @@ import<"../render/bvh_cwbvh.prime">
 import<"../render/bsdf_layered.prime">
 import<"../render/gpu_env_dof.prime">
 import<"../render/nishita_sky.prime">
+import<"../render/volumetric_clouds.prime">
 import<"../render/gpu_textures.prime">
 import<"../render/integrator_wavefront.prime">
 
@@ -300,6 +301,47 @@ ljus_serialize_scene([RenderScene] sc) {
   w.key("noiseThreshold"); w.f64Value(convert<f64>(sc.volumeBox.noiseThreshold))
   w.endObject()
 
+  // Volumetric Environment (multi-layered clouds, crepuscular fog, SSA bytecode)
+  w.key("volumetricEnv"); w.beginObject()
+  w.key("enabled"); w.boolValue(sc.volEnv.enabled)
+  w.key("presetName"); w.stringValue(sc.volEnv.presetName.view())
+  w.key("ambientBoost"); w.f64Value(convert<f64>(sc.volEnv.ambientBoost))
+  w.key("aerialPerspective"); w.f64Value(convert<f64>(sc.volEnv.aerialPerspective))
+  w.key("fog"); w.beginObject()
+  w.key("enabled"); w.boolValue(sc.volEnv.fog.enabled)
+  w.key("density"); w.f64Value(convert<f64>(sc.volEnv.fog.density))
+  w.key("heightFalloffKm"); w.f64Value(convert<f64>(sc.volEnv.fog.heightFalloffKm))
+  w.key("anisotropyG"); w.f64Value(convert<f64>(sc.volEnv.fog.anisotropyG))
+  w.key("godRayStrength"); w.f64Value(convert<f64>(sc.volEnv.fog.godRayStrength))
+  w.key("tint"); lj_w_vec3(w, sc.volEnv.fog.tint)
+  w.endObject()
+  w.key("layers"); w.beginArray()
+  for([i32 mut] li{0}; li < sc.volEnv.layers.count(); ++li) {
+    [CloudLayerSpec] lyr{sc.volEnv.layers[li]}
+    w.beginObject()
+    w.key("enabled"); w.boolValue(lyr.enabled)
+    w.key("baseKm"); w.f64Value(convert<f64>(lyr.baseKm))
+    w.key("topKm"); w.f64Value(convert<f64>(lyr.topKm))
+    w.key("extinction"); w.f64Value(convert<f64>(lyr.extinction))
+    w.key("dropletUm"); w.f64Value(convert<f64>(lyr.dropletUm))
+    w.key("multiScatter"); w.f64Value(convert<f64>(lyr.multiScatter))
+    w.key("powder"); w.f64Value(convert<f64>(lyr.powder))
+    w.key("marchSteps"); w.intValue(convert<i64>(lyr.marchSteps))
+    w.key("tint"); lj_w_vec3(w, lyr.tint)
+    w.key("opOffset"); w.intValue(convert<i64>(lyr.opOffset))
+    w.key("opCount"); w.intValue(convert<i64>(lyr.opCount))
+    w.key("constOffset"); w.intValue(convert<i64>(lyr.constOffset))
+    w.endObject()
+  }
+  w.endArray()
+  w.key("ops"); w.beginArray()
+  for([i32 mut] oi{0}; oi < sc.volEnv.opsI32.count(); ++oi) { w.intValue(convert<i64>(sc.volEnv.opsI32[oi])) }
+  w.endArray()
+  w.key("consts"); w.beginArray()
+  for([i32 mut] ci{0}; ci < sc.volEnv.constsF32.count(); ++ci) { w.f64Value(convert<f64>(sc.volEnv.constsF32[ci])) }
+  w.endArray()
+  w.endObject()
+
   // Textures (GPU 2D UV atlas)
   w.key("textures"); w.beginArray()
   for([i32 mut] ti{0}; ti < sc.textures.count(); ++ti) {
@@ -561,6 +603,55 @@ ljus_deserialize_scene([StringView] jsonText) {
     sc.volumeBox.emissionRgb = lj_r_vec3(doc, doc.get(vNode, "emissionRgb"), sc.volumeBox.emissionRgb)
     sc.volumeBox.noiseScale = lj_r_f32(doc, doc.get(vNode, "noiseScale"), sc.volumeBox.noiseScale)
     sc.volumeBox.noiseThreshold = lj_r_f32(doc, doc.get(vNode, "noiseThreshold"), sc.volumeBox.noiseThreshold)
+  }
+
+  // Volumetric Environment (optional, backward compatible)
+  [i32] veNode{doc.get(root, "volumetricEnv")}
+  if(doc.isObject(veNode)) {
+    sc.volEnv.enabled = lj_r_bool(doc, doc.get(veNode, "enabled"), false)
+    [i32] pnNode{doc.get(veNode, "presetName")}
+    if(doc.isString(pnNode)) { sc.volEnv.presetName = lj_str(doc.text(pnNode)) }
+    sc.volEnv.ambientBoost = lj_r_f32(doc, doc.get(veNode, "ambientBoost"), 1.0f32)
+    sc.volEnv.aerialPerspective = lj_r_f32(doc, doc.get(veNode, "aerialPerspective"), 0.65f32)
+    [i32] fNode{doc.get(veNode, "fog")}
+    if(doc.isObject(fNode)) {
+      sc.volEnv.fog.enabled = lj_r_bool(doc, doc.get(fNode, "enabled"), true)
+      sc.volEnv.fog.density = lj_r_f32(doc, doc.get(fNode, "density"), sc.volEnv.fog.density)
+      sc.volEnv.fog.heightFalloffKm = lj_r_f32(doc, doc.get(fNode, "heightFalloffKm"), sc.volEnv.fog.heightFalloffKm)
+      sc.volEnv.fog.anisotropyG = lj_r_f32(doc, doc.get(fNode, "anisotropyG"), sc.volEnv.fog.anisotropyG)
+      sc.volEnv.fog.godRayStrength = lj_r_f32(doc, doc.get(fNode, "godRayStrength"), sc.volEnv.fog.godRayStrength)
+      sc.volEnv.fog.tint = lj_r_vec3(doc, doc.get(fNode, "tint"), sc.volEnv.fog.tint)
+    }
+    [i32] lsNode{doc.get(veNode, "layers")}
+    if(doc.isArray(lsNode)) {
+      for([i32 mut] li{0}; li < doc.count(lsNode); ++li) {
+        [i32] ln{doc.at(lsNode, li)}
+        if(doc.isObject(ln)) {
+          sc.volEnv.layers.push(CloudLayerSpec{
+            [enabled] lj_r_bool(doc, doc.get(ln, "enabled"), true),
+            [baseKm] lj_r_f32(doc, doc.get(ln, "baseKm"), 1.5f32),
+            [topKm] lj_r_f32(doc, doc.get(ln, "topKm"), 4.5f32),
+            [extinction] lj_r_f32(doc, doc.get(ln, "extinction"), 0.065f32),
+            [dropletUm] lj_r_f32(doc, doc.get(ln, "dropletUm"), 14.0f32),
+            [multiScatter] lj_r_f32(doc, doc.get(ln, "multiScatter"), 0.85f32),
+            [powder] lj_r_f32(doc, doc.get(ln, "powder"), 0.75f32),
+            [marchSteps] doc.asI32Or(doc.get(ln, "marchSteps"), 28),
+            [tint] lj_r_vec3(doc, doc.get(ln, "tint"), Vec3{1.0f32, 0.99f32, 0.97f32}),
+            [opOffset] doc.asI32Or(doc.get(ln, "opOffset"), 0),
+            [opCount] doc.asI32Or(doc.get(ln, "opCount"), 0),
+            [constOffset] doc.asI32Or(doc.get(ln, "constOffset"), 0)
+          })
+        }
+      }
+    }
+    [i32] opsNode{doc.get(veNode, "ops")}
+    if(doc.isArray(opsNode)) {
+      for([i32 mut] oi{0}; oi < doc.count(opsNode); ++oi) { sc.volEnv.opsI32.push(doc.asI32Or(doc.at(opsNode, oi), 0)) }
+    }
+    [i32] vcNode{doc.get(veNode, "consts")}
+    if(doc.isArray(vcNode)) {
+      for([i32 mut] ci{0}; ci < doc.count(vcNode); ++ci) { sc.volEnv.constsF32.push(lj_r_f32(doc, doc.at(vcNode, ci), 0.0f32)) }
+    }
   }
 
   // Textures (GPU 2D UV atlas)

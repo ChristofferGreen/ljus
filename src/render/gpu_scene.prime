@@ -18,6 +18,8 @@ import<"gpu_env_dof.prime">
 import<"nishita_sky.prime">
 import<"gpu_textures.prime">
 import<"gpu_volumes.prime">
+import<"volumetric_clouds.prime">
+import<"gpu_vol_env.prime">
 
 // Layout strides for flattened GPU tables (shared with gpu_wavefront.prime).
 [public return<i32> effects(none)] GPU_NODE_F32_STRIDE() { return(54) }
@@ -85,6 +87,13 @@ GpuScene() {
   [public f32] glassCy{0.0}
   [public f32] glassCz{0.0}
   [public f32] glassRadius{0.0}
+  // Optional volumetric cloud & crepuscular sky-ray tables.
+  [public bool] hasVolEnv{false}
+  [public vector<f32>] volGlobalsF32{vector<f32>()}
+  [public vector<f32>] volLayersF32{vector<f32>()}
+  [public vector<i32>] volLayersI32{vector<i32>()}
+  [public vector<i32>] volOpsI32{vector<i32>()}
+  [public vector<f32>] volConstsF32{vector<f32>()}
 }
 
 [public return<i32> effects(none)]
@@ -395,6 +404,8 @@ upload_gpu_scene([RenderScene] sc) {
   }
 
   // 7. DoF & HDRI Environment Importance Table (globalsF32[491..500]).
+  g.hasVolEnv = sc.volEnv.enabled && sc.volEnv.layers.count() > 0
+  pack_vol_env_tables(sc.volEnv, sc.sky, g.volGlobalsF32, g.volLayersF32, g.volLayersI32, g.volOpsI32, g.volConstsF32)
   [EnvMapHdri mut] effectiveEnv{sc.envMap}
   if(!effectiveEnv.enabled && sc.sky.enabled) {
     effectiveEnv = bake_nishita_sky_env_map(sc.sky, 256, 128)

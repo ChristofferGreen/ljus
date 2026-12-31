@@ -1,0 +1,108 @@
+import /std/test/*
+import /std/collections/*
+import /std/math/*
+import /std/text/*
+import<"../../src/math/mat4.prime">
+import<"../../src/render/nishita_sky.prime">
+import<"../../src/render/volumetric_clouds.prime">
+import<"../../src/render/integrator_wavefront.prime">
+import<"../../src/render/showcases.prime">
+import<"../../src/io/ljus_scene.prime">
+
+[test return<void> effects(none)]
+/test_hg_draine_phase_forward_peak_and_droplet_size() {
+  [f32] fwd7{vc_phase_hg_draine(0.99f32, 7.0f32)}
+  [f32] side7{vc_phase_hg_draine(0.0f32, 7.0f32)}
+  [f32] back7{vc_phase_hg_draine(-0.95f32, 7.0f32)}
+  [f32] fwd20{vc_phase_hg_draine(0.99f32, 20.0f32)}
+
+  assert(fwd7 > side7 * 10.0f32)
+  assert(fwd7 > back7)
+  // Larger cloud droplets (20 um) produce a sharper forward Mie peak than 7 um haze droplets.
+  assert(fwd20 > fwd7)
+  // Multi-scattering octaves flatten phase toward isotropic 1/(4*pi).
+  [f32] oct0{vc_phase_multi_octave(0.99f32, 16.0f32, 0)}
+  [f32] oct3{vc_phase_multi_octave(0.99f32, 16.0f32, 3)}
+  assert(oct0 > oct3)
+  assert(oct3 > 0.0f32)
+}
+
+[test return<void> effects(heap_alloc)]
+/test_vol_ssa_builtin_and_custom_subgraph() {
+  [VolumetricEnvProgram] p{vol_env_preset("golden-clouds")}
+  assert(p.enabled)
+  assert(p.layers.count() == 3)
+  assert(p.opsI32.count() >= 16)
+
+  [CloudLayerSpec] cum{p.layers[0]}
+  [f32 mut] tr{1.0f32}; [f32 mut] tg{1.0f32}; [f32 mut] tb{1.0f32}
+  [f32 mut] maxDens{0.0f32}
+  for([i32 mut] i{0}; i < 20; ++i) {
+    [f32] d{vol_eval_layer_ssa_cpu(p, cum, convert<f32>(i) * 1.4f32 - 12.0f32, 2.8f32, convert<f32>(i) * 0.9f32 - 8.0f32, 0.45f32, tr, tg, tb)}
+    if(d > maxDens) { maxDens = d }
+  }
+  assert(maxDens > 0.05f32)
+
+  // Custom user-wired SSA subgraph: NOISE_FBM_3D -> MAP_RANGE -> OUTPUT
+  [VolumetricEnvProgram mut] cp{VolumetricEnvProgram{}}
+  cp.enabled = true
+  cp.constsF32.push(0.28f32); cp.constsF32.push(3.0f32); cp.constsF32.push(42.0f32) // fbm: scale, oct, salt
+  cp.constsF32.push(0.35f32); cp.constsF32.push(0.75f32); cp.constsF32.push(0.0f32); cp.constsF32.push(1.0f32) // map_range
+  vol_push_op(cp.opsI32, VOL_OP_NOISE_FBM_3D(), 0, -1, -1, -1, 0, 0, 3)
+  vol_push_op(cp.opsI32, VOL_OP_MAP_RANGE(), 1, 0, -1, -1, 0, 3, 4)
+  vol_push_op(cp.opsI32, VOL_OP_OUTPUT(), 2, 1, -1, -1, 0, 0, 0)
+  [CloudLayerSpec] cLyr{CloudLayerSpec{
+    [enabled] true, [baseKm] 1.5f32, [topKm] 4.0f32, [extinction] 0.1f32,
+    [opOffset] 0, [opCount] 3, [constOffset] 0
+  }}
+  cp.layers.push(cLyr)
+  [f32 mut] cr{1.0f32}; [f32 mut] cg{1.0f32}; [f32 mut] cb{1.0f32}
+  [f32 mut] minC{1.0f32}; [f32 mut] maxC{0.0f32}
+  for([i32 mut] i{0}; i < 24; ++i) {
+    [f32] cd{vol_eval_layer_ssa_cpu(cp, cLyr, convert<f32>(i) * 1.1f32, 2.5f32, convert<f32>(i) * -0.7f32, 0.4f32, cr, cg, cb)}
+    if(cd < minC) { minC = cd }
+    if(cd > maxC) { maxC = cd }
+  }
+  assert(maxC > minC)
+  assert(minC >= 0.0f32 && maxC <= 1.0f32)
+}
+
+[test return<void> effects(heap_alloc)]
+/test_vol_march_cpu_finite_and_god_rays() {
+  [VolumetricEnvProgram] prog{vol_env_preset("god-rays-clouds")}
+  [NishitaSkyConfig] sky{NishitaSkyConfig{
+    [enabled] true, [sunElevationDeg] 19.5f32, [sunAzimuthDeg] 174.0f32,
+    [turbidity] 2.9f32, [ozone] 1.10f32, [intensity] 1.15f32, [sunDiscScale] 1.0f32
+  }}
+  [Vec3] nearSun{vol_march_dir_cpu(prog, sky, Vec3{0.06f32, 0.30f32, -0.95f32})}
+  [Vec3] awaySun{vol_march_dir_cpu(prog, sky, Vec3{-0.85f32, 0.42f32, 0.32f32})}
+  assert(nearSun.x >= 0.0f32 && nearSun.y >= 0.0f32 && nearSun.z >= 0.0f32)
+  assert(awaySun.x >= 0.0f32 && awaySun.y >= 0.0f32 && awaySun.z >= 0.0f32)
+  [f32] lumNear{0.2126f32 * nearSun.x + 0.7152f32 * nearSun.y + 0.0722f32 * nearSun.z}
+  [f32] lumAway{0.2126f32 * awaySun.x + 0.7152f32 * awaySun.y + 0.0722f32 * awaySun.z}
+  assert(lumNear > lumAway)
+}
+
+[test return<void> effects(heap_alloc)]
+/test_vol_env_ljus_json_round_trip() {
+  [RenderScene] sc{build_golden_clouds_scene(1.6f32)}
+  assert(sc.volEnv.enabled)
+  [i32] origLayers{sc.volEnv.layers.count()}
+  [i32] origOps{sc.volEnv.opsI32.count()}
+  [i32] origConsts{sc.volEnv.constsF32.count()}
+  [String] jsonText{ljus_serialize_scene(sc)}
+  [LjusSceneLoadResult] loaded{ljus_deserialize_scene(jsonText.view())}
+  assert(loaded.ok)
+  assert(loaded.scene.volEnv.enabled)
+  assert(loaded.scene.volEnv.layers.count() == origLayers)
+  assert(loaded.scene.volEnv.opsI32.count() == origOps)
+  assert(loaded.scene.volEnv.constsF32.count() == origConsts)
+  assert(loaded.scene.volEnv.fog.godRayStrength > 0.5f32)
+}
+
+[test return<void> effects(heap_alloc)]
+/test_vol_env_coverage_override() {
+  [VolumetricEnvProgram mut] p{vol_env_preset("fair-cumulus")}
+  vol_env_set_coverage(p, 0.85f32)
+  assert(/std/math/abs(p.constsF32[0] - 0.85f32) < 1.0e-4f32)
+}

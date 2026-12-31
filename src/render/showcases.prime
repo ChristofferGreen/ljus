@@ -19,6 +19,7 @@ import<"./bvh_cwbvh.prime">
 import<"./bsdf_layered.prime">
 import<"./gpu_env_dof.prime">
 import<"./nishita_sky.prime">
+import<"./volumetric_clouds.prime">
 import<"./integrator_wavefront.prime">
 import<"./atelier_showcase.prime">
 import<"./prism_caustics.prime">
@@ -538,6 +539,158 @@ build_golden_hour_scene([f32] aspect) {
   return(sc)
 }
 
+[private return<void> effects(heap_alloc)]
+sh_push_box([vector<RenderTri> mut] tris, [f32] cx, [f32] y0, [f32] cz, [f32] hx, [f32] h, [f32] hz, [i32] matId) {
+  [f32] y1{y0 + h}
+  [Vec3] nU{Vec3{0.0, 1.0, 0.0}}; [Vec3] nF{Vec3{0.0, 0.0, 1.0}}; [Vec3] nB{Vec3{0.0, 0.0, -1.0}}
+  [Vec3] nL{Vec3{-1.0, 0.0, 0.0}}; [Vec3] nR{Vec3{1.0, 0.0, 0.0}}
+  [Vec3] c0{Vec3{cx - hx, y1, cz - hz}}; [Vec3] c1{Vec3{cx + hx, y1, cz - hz}}; [Vec3] c2{Vec3{cx + hx, y1, cz + hz}}; [Vec3] c3{Vec3{cx - hx, y1, cz + hz}}
+  [Vec3] d0{Vec3{cx - hx, y0, cz - hz}}; [Vec3] d1{Vec3{cx + hx, y0, cz - hz}}; [Vec3] d2{Vec3{cx + hx, y0, cz + hz}}; [Vec3] d3{Vec3{cx - hx, y0, cz + hz}}
+  sh_push_tri_smooth(tris, c0, c3, c2, nU, nU, nU, Vec2{0.0, 0.0}, Vec2{0.0, 1.0}, Vec2{1.0, 1.0}, matId)
+  sh_push_tri_smooth(tris, c0, c2, c1, nU, nU, nU, Vec2{0.0, 0.0}, Vec2{1.0, 1.0}, Vec2{1.0, 0.0}, matId)
+  sh_push_tri_smooth(tris, d3, d2, c2, nF, nF, nF, Vec2{0.0, 0.0}, Vec2{1.0, 0.0}, Vec2{1.0, 1.0}, matId)
+  sh_push_tri_smooth(tris, d3, c2, c3, nF, nF, nF, Vec2{0.0, 0.0}, Vec2{1.0, 1.0}, Vec2{0.0, 1.0}, matId)
+  sh_push_tri_smooth(tris, d1, d0, c0, nB, nB, nB, Vec2{0.0, 0.0}, Vec2{1.0, 0.0}, Vec2{1.0, 1.0}, matId)
+  sh_push_tri_smooth(tris, d1, c0, c1, nB, nB, nB, Vec2{0.0, 0.0}, Vec2{1.0, 1.0}, Vec2{0.0, 1.0}, matId)
+  sh_push_tri_smooth(tris, d0, d3, c3, nL, nL, nL, Vec2{0.0, 0.0}, Vec2{1.0, 0.0}, Vec2{1.0, 1.0}, matId)
+  sh_push_tri_smooth(tris, d0, c3, c0, nL, nL, nL, Vec2{0.0, 0.0}, Vec2{1.0, 1.0}, Vec2{0.0, 1.0}, matId)
+  sh_push_tri_smooth(tris, d2, d1, c1, nR, nR, nR, Vec2{0.0, 0.0}, Vec2{1.0, 0.0}, Vec2{1.0, 1.0}, matId)
+  sh_push_tri_smooth(tris, d2, c1, c2, nR, nR, nR, Vec2{0.0, 0.0}, Vec2{1.0, 1.0}, Vec2{0.0, 1.0}, matId)
+}
+
+// 11. Golden-Clouds Multi-Layered Volumetric Cloud Showcase (ground objects under dramatic clouds)
+[public return<RenderScene> effects(heap_alloc)]
+build_golden_clouds_scene([f32] aspect) {
+  [RenderScene mut] sc{RenderScene{}}
+  sc.hasSky = false
+  sc.envIntensity = 1.0f32
+  sc.sky = NishitaSkyConfig{
+    [enabled] true,
+    [sunElevationDeg] 16.5f32,
+    [sunAzimuthDeg] 162.0f32,
+    [turbidity] 2.6f32,
+    [ozone] 1.15f32,
+    [altitudeMeters] 120.0f32,
+    [intensity] 1.15f32,
+    [sunDiscScale] 1.25f32
+  }
+  sc.volEnv = vol_env_preset("golden-clouds")
+  sc.camera = RenderCamera{
+    [eye] Vec3{0.0, 1.12, 5.20}, [target] Vec3{0.0, 1.68, -2.50}, [up] Vec3{0.0, 1.0, 0.0},
+    [fovYDeg] 50.0, [aspect] /std/math/max(0.05, aspect)
+  }
+
+  // 0: Warm matte travertine ground tiles
+  scene_add_material(sc,
+    OpenPbrMaterial{[baseColor] Vec3{0.56, 0.51, 0.44}, [specularWeight] 0.25, [specularRoughness] 0.62},
+    RenderMaterialMeta{[texType] TEX_CHECKERBOARD(), [texScale] 0.55, [texUseWorldXZ] true,
+      [texColorA] Vec3{0.62, 0.57, 0.49}, [texColorB] Vec3{0.42, 0.39, 0.34}})
+  // 1: Clear dispersive glass sphere
+  scene_add_material(sc,
+    OpenPbrMaterial{[baseColor] Vec3{1.0, 1.0, 1.0}, [specularWeight] 1.0, [specularRoughness] 0.012,
+      [specularIor] 1.52, [transmissionWeight] 1.0, [transmissionColor] Vec3{0.97, 0.99, 1.0},
+      [transmissionDispersionAbbe] 44.0},
+    RenderMaterialMeta{[isGlass] true, [useGlassPreset] true, [glassPreset] GlassPreset.bk7, [mediumPriority] 20})
+  // 2: Brushed 24k gold torus
+  scene_add_material(sc,
+    OpenPbrMaterial{[baseColor] Vec3{1.0, 0.78, 0.34}, [baseMetalness] 1.0, [specularRoughness] 0.14},
+    RenderMaterialMeta{})
+  // 3: Architectural dark basalt/obsidian stone plinth & monolith
+  scene_add_material(sc,
+    OpenPbrMaterial{[baseColor] Vec3{0.14, 0.15, 0.17}, [specularWeight] 0.65, [specularRoughness] 0.22},
+    RenderMaterialMeta{})
+  // 4: Mirror chrome architectural monolith
+  scene_add_material(sc,
+    OpenPbrMaterial{[baseColor] Vec3{0.92, 0.94, 0.97}, [baseMetalness] 1.0, [specularRoughness] 0.04},
+    RenderMaterialMeta{})
+
+  [vector<RenderTri> mut] tris{vector<RenderTri>()}
+  sh_push_plane_xz(tris, 0.0, 220.0, 0)
+  // Stepped stone plinth centered in foreground
+  sh_push_box(tris, 0.0, 0.0, 0.0, 1.15, 0.18, 1.05, 3)
+  sh_push_box(tris, 0.0, 0.18, 0.0, 0.82, 0.22, 0.78, 3)
+  // Brushed gold torus & clear glass sphere on plinth
+  sh_push_torus(tris, Vec3{0.0, 0.54, 0.0}, 0.54, 0.13, 48, 22, 2)
+  sh_push_sphere(tris, Vec3{0.0, 0.94, 0.0}, 0.52, 40, 20, 1)
+  // Flanking obsidian & chrome monoliths reflecting the dramatic golden clouds
+  sh_push_box(tris, -2.55, 0.0, -1.65, 0.36, 1.75, 0.36, 3)
+  sh_push_box(tris, 2.55, 0.0, -1.95, 0.34, 1.48, 0.34, 4)
+  sh_push_sphere(tris, Vec3{1.65, 0.32, 0.55}, 0.32, 28, 14, 2)
+
+  [vector<CwbvhBlas> mut] blases{vector<CwbvhBlas>()}
+  [vector<TlasInstance> mut] insts{vector<TlasInstance>()}
+  [CwbvhBlas] blas{cwbvh_blas_build(tris)}
+  insts.push(tlas_instance_new(0, 0, mat4_identity(), blas.bounds))
+  blases.push(blas)
+  sc.tlas = cwbvh_tlas_build(blases, insts)
+  scene_prepare_env(sc)
+  return(sc)
+}
+
+// 12. Crepuscular God-Rays Through Broken Clouds Showcase
+[public return<RenderScene> effects(heap_alloc)]
+build_god_rays_clouds_scene([f32] aspect) {
+  [RenderScene mut] sc{RenderScene{}}
+  sc.hasSky = false
+  sc.envIntensity = 1.0f32
+  sc.sky = NishitaSkyConfig{
+    [enabled] true,
+    [sunElevationDeg] 19.5f32,
+    [sunAzimuthDeg] 174.0f32,
+    [turbidity] 2.9f32,
+    [ozone] 1.10f32,
+    [altitudeMeters] 100.0f32,
+    [intensity] 1.15f32,
+    [sunDiscScale] 1.15f32
+  }
+  sc.volEnv = vol_env_preset("god-rays-clouds")
+  sc.camera = RenderCamera{
+    [eye] Vec3{0.0, 1.05, 5.40}, [target] Vec3{0.0, 2.25, -4.00}, [up] Vec3{0.0, 1.0, 0.0},
+    [fovYDeg] 56.0, [aspect] /std/math/max(0.05, aspect)
+  }
+
+  // 0: Reflective dark polished obsidian / calm water courtyard
+  scene_add_material(sc,
+    OpenPbrMaterial{[baseColor] Vec3{0.06, 0.075, 0.095}, [specularWeight] 1.0, [specularRoughness] 0.055,
+      [specularIor] 1.48},
+    RenderMaterialMeta{})
+  // 1: Weathered warm limestone monolith pillars
+  scene_add_material(sc,
+    OpenPbrMaterial{[baseColor] Vec3{0.55, 0.50, 0.43}, [specularWeight] 0.22, [specularRoughness] 0.72},
+    RenderMaterialMeta{})
+  // 2: Clear glass orb on the plinth
+  scene_add_material(sc,
+    OpenPbrMaterial{[baseColor] Vec3{1.0, 1.0, 1.0}, [specularWeight] 1.0, [specularRoughness] 0.015,
+      [specularIor] 1.52, [transmissionWeight] 1.0, [transmissionColor] Vec3{0.96, 0.98, 1.0},
+      [transmissionDispersionAbbe] 40.0},
+    RenderMaterialMeta{[isGlass] true, [useGlassPreset] true, [glassPreset] GlassPreset.bk7, [mediumPriority] 20})
+  // 3: Aged brushed brass ring
+  scene_add_material(sc,
+    OpenPbrMaterial{[baseColor] Vec3{0.96, 0.74, 0.36}, [baseMetalness] 1.0, [specularRoughness] 0.18},
+    RenderMaterialMeta{})
+
+  [vector<RenderTri> mut] tris{vector<RenderTri>()}
+  sh_push_plane_xz(tris, 0.0, 260.0, 0)
+  // Low stone plinth + brass ring + clear glass orb in foreground
+  sh_push_box(tris, 0.0, 0.0, 0.4, 0.92, 0.22, 0.92, 1)
+  sh_push_torus(tris, Vec3{0.0, 0.35, 0.4}, 0.50, 0.11, 44, 20, 3)
+  sh_push_sphere(tris, Vec3{0.0, 0.76, 0.4}, 0.46, 36, 18, 2)
+  // Weathered stone colonnade / monolith framing the god-ray horizon
+  sh_push_box(tris, -3.10, 0.0, -2.40, 0.42, 2.35, 0.42, 1)
+  sh_push_box(tris, 3.10, 0.0, -2.40, 0.42, 2.35, 0.42, 1)
+  sh_push_box(tris, -1.95, 0.0, -4.60, 0.34, 1.45, 0.34, 1)
+  sh_push_box(tris, 1.95, 0.0, -4.60, 0.34, 1.45, 0.34, 1)
+
+  [vector<CwbvhBlas> mut] blases{vector<CwbvhBlas>()}
+  [vector<TlasInstance> mut] insts{vector<TlasInstance>()}
+  [CwbvhBlas] blas{cwbvh_blas_build(tris)}
+  insts.push(tlas_instance_new(0, 0, mat4_identity(), blas.bounds))
+  blases.push(blas)
+  sc.tlas = cwbvh_tlas_build(blases, insts)
+  scene_prepare_env(sc)
+  return(sc)
+}
+
 [private return<bool> effects(none)]
 sh_eq([StringView] a, [StringView] b) {
   if(a.count() != b.count()) { return(false) }
@@ -591,6 +744,12 @@ build_ljus_preset_scene([StringView] name, [f32] aspect) {
   }
   if(sh_eq(name, "golden-hour")) {
     return(build_golden_hour_scene(asp))
+  }
+  if(sh_eq(name, "golden-clouds")) {
+    return(build_golden_clouds_scene(asp))
+  }
+  if(sh_eq(name, "god-rays-clouds")) {
+    return(build_god_rays_clouds_scene(asp))
   }
   [RenderScene mut] fallback{build_spectral_atelier_scene()}
   fallback.camera.aspect = asp

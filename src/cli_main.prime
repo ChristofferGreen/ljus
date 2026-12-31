@@ -31,6 +31,8 @@ import<"./render/gpu_sms.prime">
 import<"./render/gpu_denoiser.prime">
 import<"./render/gpu_tonemap.prime">
 import<"./render/postfx.prime">
+import<"./render/volumetric_clouds.prime">
+import<"./render/gpu_vol_env.prime">
 
 [private return<i32> effects(none)]
 cli_parse_i32([StringView] v, [i32] fallback) {
@@ -189,6 +191,9 @@ main([array<string>] args) {
   [String mut] presetName{stringFrom("atelier")}
   [String mut] scenePath{stringFrom("")}
   [String mut] hdriArg{stringFrom("")}
+  [String mut] cloudsArg{stringFrom("")}
+  [f32 mut] cloudCoverageOverride{0.55f32}
+  [bool mut] hasCloudCoverage{false}
   [String mut] exportScenePath{stringFrom("")}
   [String mut] outPath{stringFrom("")}
 
@@ -227,6 +232,8 @@ main([array<string>] args) {
       if(ljus_str_eq(av, "--preset")) { presetName = val; i = i + 1; matched = true }
       if(!matched && ljus_str_eq(av, "--scene")) { scenePath = val; i = i + 1; matched = true }
       if(!matched && ljus_str_eq(av, "--hdri")) { hdriArg = val; i = i + 1; matched = true }
+      if(!matched && ljus_str_eq(av, "--clouds")) { cloudsArg = val; i = i + 1; matched = true }
+      if(!matched && ljus_str_eq(av, "--cloud-coverage")) { cloudCoverageOverride = /std/math/clamp(cli_parse_f32(vv, cloudCoverageOverride), 0.0f32, 1.0f32); hasCloudCoverage = true; i = i + 1; matched = true }
       if(!matched && ljus_str_eq(av, "--export-scene")) { exportScenePath = val; i = i + 1; matched = true }
       if(!matched && ljus_str_eq(av, "--out")) { outPath = val; i = i + 1; matched = true }
       if(!matched && ljus_str_eq(av, "--width")) { width = /std/math/max(16, cli_parse_i32(vv, width)); i = i + 1; matched = true }
@@ -316,6 +323,13 @@ main([array<string>] args) {
   }
 
   // Optional camera/optical overrides
+  if(cloudsArg.view().count() > 0) {
+    sc.volEnv = vol_env_preset(cloudsArg.view())
+    sc.sky.enabled = true
+    sc.hasSky = false
+    sc.envMap.enabled = false
+  }
+  if(hasCloudCoverage && sc.volEnv.enabled) { vol_env_set_coverage(sc.volEnv, cloudCoverageOverride) }
   if(hasApertureOverride) { sc.camera.apertureRadius = apertureOverride }
   if(hasFocusOverride) { sc.camera.focusDistance = focusOverride }
   if(hasBladesOverride) { sc.camera.apertureBlades = bladesOverride }
@@ -343,6 +357,9 @@ main([array<string>] args) {
   }
 
   [i64] t0{ps_os_monotonic_ms()}
+  if(sc.volEnv.enabled && !sc.envMap.enabled) {
+    sc.envMap = bake_vol_env_gpu(sc.volEnv, sc.sky, 512, 256)
+  }
   ljus_finalize_scene_env(sc)
   [i32] totalFrames{if(turntableFrames > 0) { turntableFrames } else { 1 }}
   [Vec3] baseEye{sc.camera.eye}
