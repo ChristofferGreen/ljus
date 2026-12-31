@@ -566,10 +566,10 @@ build_golden_clouds_scene([f32] aspect) {
   sc.envIntensity = 1.0f32
   sc.sky = NishitaSkyConfig{
     [enabled] true,
-    [sunElevationDeg] 16.5f32,
-    [sunAzimuthDeg] 162.0f32,
-    [turbidity] 2.6f32,
-    [ozone] 1.15f32,
+    [sunElevationDeg] 22.0f32,
+    [sunAzimuthDeg] 148.0f32,
+    [turbidity] 2.5f32,
+    [ozone] 1.18f32,
     [altitudeMeters] 120.0f32,
     [intensity] 1.15f32,
     [sunDiscScale] 1.25f32
@@ -635,10 +635,10 @@ build_god_rays_clouds_scene([f32] aspect) {
   sc.envIntensity = 1.0f32
   sc.sky = NishitaSkyConfig{
     [enabled] true,
-    [sunElevationDeg] 19.5f32,
-    [sunAzimuthDeg] 174.0f32,
-    [turbidity] 2.9f32,
-    [ozone] 1.10f32,
+    [sunElevationDeg] 18.0f32,
+    [sunAzimuthDeg] 172.0f32,
+    [turbidity] 2.8f32,
+    [ozone] 1.15f32,
     [altitudeMeters] 100.0f32,
     [intensity] 1.15f32,
     [sunDiscScale] 1.15f32
