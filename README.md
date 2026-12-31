@@ -2,6 +2,14 @@
 
 Pure-PrimeStruct spectral path tracer, physical optics renderer, standalone `ljus` Metal GPU CLI, and `Ljus.app` macOS studio application.
 
+## Gallery
+
+| The Spectral Atelier | Newton SF11 Prism |
+| :---: | :---: |
+| ![The Spectral Atelier — diamond, gold & titanium tori, SF11 prism and collimated beam](docs/gallery/spectral_atelier.png) | ![Newton SF11 Prism — Sellmeier dispersion with collimated xenon slit beam](docs/gallery/newton_prism.png) |
+| **Hexagonal Bokeh + Studio HDRI** | **Ljus.app Studio UI** |
+| ![Bokeh + Studio HDRI — 6-blade hexagonal thin-lens depth of field](docs/gallery/bokeh_hdri.png) | ![Ljus.app — interactive macOS Studio with progressive GPU raytraced viewport](docs/gallery/ljus_studio_ui.png) |
+
 ## Highlights
 
 - **100% Pure PrimeStruct** — zero app-owned C++ or Objective-C++ code. Every shader, compute kernel, BVH builder, denoiser, tonemapper, file encoder, and AppKit/Metal studio widget is written in PrimeStruct.
@@ -25,6 +33,13 @@ Pure-PrimeStruct spectral path tracer, physical optics renderer, standalone `lju
 | `anamorphic-studio` | **Anamorphic Studio** — `2x` oval bokeh neon studio |
 
 ## Quick Start
+
+### Clone
+
+```sh
+git clone --recurse-submodules https://github.com/ChristofferGreen/ljus.git
+cd ljus
+```
 
 ### Verify Everything (4 Stages)
 

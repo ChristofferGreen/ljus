@@ -11,6 +11,9 @@ if [ -f "$ROOT/out/cli/ljus" ]; then
   chmod +x "$APP/Contents/MacOS/ljus-cli"
 fi
 cp "$ROOT/macos/Info.plist" "$APP/Contents/Info.plist"
+if [ -f "$ROOT/macos/Ljus.icns" ]; then
+  cp "$ROOT/macos/Ljus.icns" "$APP/Contents/Resources/Ljus.icns"
+fi
 chmod +x "$APP/Contents/MacOS/ljus"
 codesign --force --sign - "$APP" 2>/dev/null || true
 echo "$APP"
