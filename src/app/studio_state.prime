@@ -27,6 +27,7 @@ StudioAction() {
   toggleRegion,
   toggleInspector,
   frameScene,
+  resetCamera,
   restartRender,
   stepRender,
 
@@ -91,6 +92,22 @@ StudioAction() {
   matThinFilmInc,
   matEmitDec,
   matEmitInc,
+  matBaseRDec,
+  matBaseRInc,
+  matBaseGDec,
+  matBaseGInc,
+  matBaseBDec,
+  matBaseBInc,
+  matIorDec,
+  matIorInc,
+  matAbbeDec,
+  matAbbeInc,
+  matTransDec,
+  matTransInc,
+  matSssWeightDec,
+  matSssWeightInc,
+  matSssRadiusDec,
+  matSssRadiusInc,
 
   tonemapCycle,
   wbDec,
@@ -113,6 +130,7 @@ studio_action_code([StudioAction] a) {
   if(a == StudioAction.toggleRegion) { return(12) }
   if(a == StudioAction.toggleInspector) { return(13) }
   if(a == StudioAction.frameScene) { return(14) }
+  if(a == StudioAction.resetCamera) { return(17) }
   if(a == StudioAction.restartRender) { return(15) }
   if(a == StudioAction.stepRender) { return(16) }
   if(a == StudioAction.presetAtelier) { return(20) }
@@ -171,6 +189,22 @@ studio_action_code([StudioAction] a) {
   if(a == StudioAction.matThinFilmInc) { return(94) }
   if(a == StudioAction.matEmitDec) { return(95) }
   if(a == StudioAction.matEmitInc) { return(96) }
+  if(a == StudioAction.matBaseRDec) { return(110) }
+  if(a == StudioAction.matBaseRInc) { return(111) }
+  if(a == StudioAction.matBaseGDec) { return(112) }
+  if(a == StudioAction.matBaseGInc) { return(113) }
+  if(a == StudioAction.matBaseBDec) { return(114) }
+  if(a == StudioAction.matBaseBInc) { return(115) }
+  if(a == StudioAction.matIorDec) { return(116) }
+  if(a == StudioAction.matIorInc) { return(117) }
+  if(a == StudioAction.matAbbeDec) { return(118) }
+  if(a == StudioAction.matAbbeInc) { return(119) }
+  if(a == StudioAction.matTransDec) { return(120) }
+  if(a == StudioAction.matTransInc) { return(121) }
+  if(a == StudioAction.matSssWeightDec) { return(122) }
+  if(a == StudioAction.matSssWeightInc) { return(123) }
+  if(a == StudioAction.matSssRadiusDec) { return(124) }
+  if(a == StudioAction.matSssRadiusInc) { return(125) }
   if(a == StudioAction.tonemapCycle) { return(100) }
   if(a == StudioAction.wbDec) { return(101) }
   if(a == StudioAction.wbInc) { return(102) }
@@ -193,6 +227,7 @@ studio_action_from_code([i32] code) {
   if(code == 12) { return(StudioAction.toggleRegion) }
   if(code == 13) { return(StudioAction.toggleInspector) }
   if(code == 14) { return(StudioAction.frameScene) }
+  if(code == 17) { return(StudioAction.resetCamera) }
   if(code == 15) { return(StudioAction.restartRender) }
   if(code == 16) { return(StudioAction.stepRender) }
   if(code == 20) { return(StudioAction.presetAtelier) }
@@ -251,6 +286,22 @@ studio_action_from_code([i32] code) {
   if(code == 94) { return(StudioAction.matThinFilmInc) }
   if(code == 95) { return(StudioAction.matEmitDec) }
   if(code == 96) { return(StudioAction.matEmitInc) }
+  if(code == 110) { return(StudioAction.matBaseRDec) }
+  if(code == 111) { return(StudioAction.matBaseRInc) }
+  if(code == 112) { return(StudioAction.matBaseGDec) }
+  if(code == 113) { return(StudioAction.matBaseGInc) }
+  if(code == 114) { return(StudioAction.matBaseBDec) }
+  if(code == 115) { return(StudioAction.matBaseBInc) }
+  if(code == 116) { return(StudioAction.matIorDec) }
+  if(code == 117) { return(StudioAction.matIorInc) }
+  if(code == 118) { return(StudioAction.matAbbeDec) }
+  if(code == 119) { return(StudioAction.matAbbeInc) }
+  if(code == 120) { return(StudioAction.matTransDec) }
+  if(code == 121) { return(StudioAction.matTransInc) }
+  if(code == 122) { return(StudioAction.matSssWeightDec) }
+  if(code == 123) { return(StudioAction.matSssWeightInc) }
+  if(code == 124) { return(StudioAction.matSssRadiusDec) }
+  if(code == 125) { return(StudioAction.matSssRadiusInc) }
   if(code == 100) { return(StudioAction.tonemapCycle) }
   if(code == 101) { return(StudioAction.wbDec) }
   if(code == 102) { return(StudioAction.wbInc) }

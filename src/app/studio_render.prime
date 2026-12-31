@@ -26,7 +26,9 @@ LjusRenderCtrl() {
   [public i32 mut] previewH{300}
   [public i32 mut] maxSpp{64}
   [public u64 mut] lastHash{0u64}
+  [public i32 mut] lastSceneEpoch{-1}
   [bool mut] initialized{false}
+  [public bool mut] cameraDirty{false}
   [public i32 mut] gpuTexToken{0i32}
   [public bool mut] texDirty{false}
 }
@@ -135,12 +137,24 @@ ljus_render_fingerprint(
 ljus_render_reset([LjusRenderCtrl mut] ctrl, [LjusRenderBuffers mut] buf) {
   ctrl.region.sppAccum = 0
   ctrl.initialized = false
+  ctrl.lastSceneEpoch = -1
+  ctrl.cameraDirty = false
   ctrl.texDirty = false
   buf.denoisedValid = false
   buf.beamTraced = false
   buf.areaTraced = false
   buf.hasForwardCaustics = false
   buf.rgbaBytes = vector<i32>()
+}
+
+// Fast reset for camera-only changes: preserves uploaded GPU BVH/materials and only resets accumulation.
+[public return<void> effects(none)]
+ljus_render_mark_camera_dirty([LjusRenderCtrl mut] ctrl, [LjusRenderBuffers mut] buf) {
+  ctrl.region.sppAccum = 0
+  ctrl.cameraDirty = true
+  buf.denoisedValid = false
+  buf.beamTraced = false
+  buf.areaTraced = false
 }
 
 [private return<PostFxConfig> effects(none)]
@@ -208,14 +222,19 @@ ljus_render_step(
   [i32] maxSpp{/std/math/max(1, prefs.targetSpp)}
 
   [u64] fp{ljus_render_fingerprint(sc, sceneEpoch, fullMode, ctrl.region, pw, ph, prefs)}
-  if(!ctrl.initialized || fp != ctrl.lastHash || ctrl.previewW != pw || ctrl.previewH != ph) {
+  [bool] needSceneUpload{!ctrl.initialized || sceneEpoch != ctrl.lastSceneEpoch}
+  if(needSceneUpload || fp != ctrl.lastHash || ctrl.cameraDirty || ctrl.previewW != pw || ctrl.previewH != ph) {
     ctrl.previewW = pw
     ctrl.previewH = ph
     ctrl.maxSpp = maxSpp
     ctrl.lastHash = fp
     ctrl.region.sppAccum = 0
-    ctrl.initialized = true
-    buf.gpuScene = upload_gpu_scene(sc)
+    ctrl.cameraDirty = false
+    if(needSceneUpload) {
+      buf.gpuScene = upload_gpu_scene(sc)
+      ctrl.lastSceneEpoch = sceneEpoch
+      ctrl.initialized = true
+    }
     buf.hasForwardCaustics = prefs.caustics && (sc.hasCollimatedBeam || (buf.gpuScene.hasGlassBounds && buf.gpuScene.lightCount > 0))
     buf.accumFilm = film_new(pw, ph)
     buf.denoisedValid = false

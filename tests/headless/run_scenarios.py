@@ -139,7 +139,22 @@ def scenario_aov_and_material_inspector():
         assert_labels(snap / "aov_variance.svg", ["AOV: Variance Heatmap"])
         assert_embedded_viewport_png(snap / "aov_normal.svg")
         assert_embedded_viewport_png(snap / "aov_variance.svg")
-        assert_labels(snap / "mat_inspector.svg", ["SELECTED MATERIAL #", "Metalness", "Roughness", "Glass:"])
+        assert_labels(
+            snap / "mat_inspector.svg",
+            [
+                "SELECTED MATERIAL #",
+                "Roughness",
+                "Metallic",
+                "IOR",
+                "Abbe (Disp)",
+                "Transmission",
+                "Glass:",
+                "SSS Weight",
+                "SSS Radius",
+                "Emission",
+                "Reset (R)",
+            ],
+        )
         assert_embedded_viewport_png(snap / "mat_inspector.svg")
 
 

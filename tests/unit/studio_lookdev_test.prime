@@ -1,0 +1,142 @@
+// Unit tests for interactive look-dev camera helpers, live material edits, and .ljus round-trip.
+import /std/collections/*
+import /std/math/*
+import /std/text/*
+import<"../../src/math/mat4.prime">
+import<"../../src/io/ljus_scene.prime">
+import<"../../src/render/bsdf_layered.prime">
+import<"../../src/render/integrator_wavefront.prime">
+import<"../../src/render/showcases.prime">
+import<"../../src/app/studio_lookdev.prime">
+
+[private return<bool> effects(none)]
+ld_approx([f32] a, [f32] b, [f32] eps) {
+  return(/std/math/abs(a - b) <= eps)
+}
+
+[test]
+test_lookdev_orbit_preserves_radius_and_clamps_pitch() {
+  [RenderCamera mut] cam{RenderCamera{
+    [eye] Vec3{0.0f32, 1.0f32, 5.0f32},
+    [target] Vec3{0.0f32, 1.0f32, 0.0f32},
+    [up] Vec3{0.0f32, 1.0f32, 0.0f32}
+  }}
+  [f32] r0{vec3_length(cam.eye.sub(cam.target))}
+  lookdev_orbit_camera(cam, 0.75f32, 0.35f32)
+  [f32] r1{vec3_length(cam.eye.sub(cam.target))}
+  assert(ld_approx(r0, r1, 1.0e-3f32))
+  assert(cam.eye.x > 0.1f32)
+  assert(cam.eye.y > 1.5f32)
+
+  // Extreme pitch should clamp cleanly without flipping past zenith.
+  lookdev_orbit_camera(cam, 0.0f32, 10.0f32)
+  [f32] r2{vec3_length(cam.eye.sub(cam.target))}
+  assert(ld_approx(r0, r2, 1.0e-3f32))
+  [f32] sinPitch{(cam.eye.y - cam.target.y) / r2}
+  assert(sinPitch < 0.999f32)
+  assert(sinPitch > 0.95f32)
+}
+
+[test]
+test_lookdev_pan_and_dolly() {
+  [RenderCamera mut] cam{RenderCamera{
+    [eye] Vec3{0.0f32, 0.0f32, 4.0f32},
+    [target] Vec3{0.0f32, 0.0f32, 0.0f32},
+    [up] Vec3{0.0f32, 1.0f32, 0.0f32}
+  }}
+  [Vec3] off0{cam.eye.sub(cam.target)}
+  lookdev_pan_camera(cam, 50.0f32, -30.0f32)
+  [Vec3] off1{cam.eye.sub(cam.target)}
+  // Pan translates eye and target identically, preserving relative offset.
+  assert(ld_approx(off0.x, off1.x, 1.0e-4f32))
+  assert(ld_approx(off0.y, off1.y, 1.0e-4f32))
+  assert(ld_approx(off0.z, off1.z, 1.0e-4f32))
+  assert(/std/math/abs(cam.target.x) > 0.1f32)
+  assert(/std/math/abs(cam.target.y) > 0.05f32)
+
+  // Dolly clamps at min distance 0.25 and max distance 40.0.
+  lookdev_dolly_camera(cam, 0.001f32)
+  assert(ld_approx(vec3_length(cam.eye.sub(cam.target)), 0.25f32, 1.0e-3f32))
+  lookdev_dolly_camera(cam, 1000.0f32)
+  assert(ld_approx(vec3_length(cam.eye.sub(cam.target)), 40.0f32, 1.0e-3f32))
+}
+
+[test effects(heap_alloc)]
+test_lookdev_material_adjust_clamping_and_roundtrip() {
+  [RenderScene mut] sc{build_cornell_box_scene()}
+  assert(sc.materials.count() > 0)
+
+  // Mutate material #0 across every look-dev parameter and test upper/lower clamping.
+  [bool] o0{lookdev_adjust_material_param(sc, 0, LookdevMatParam.baseR, -5.0f32)}; assert(o0)
+  assert(ld_approx(sc.materials[0].baseColor.x, 0.0f32, 1.0e-5f32))
+  [bool] o1{lookdev_adjust_material_param(sc, 0, LookdevMatParam.baseR, 0.72f32)}; assert(o1)
+  assert(ld_approx(sc.materials[0].baseColor.x, 0.72f32, 1.0e-4f32))
+
+  [bool] o2{lookdev_adjust_material_param(sc, 0, LookdevMatParam.roughness, -5.0f32)}; assert(o2)
+  assert(ld_approx(sc.materials[0].specularRoughness, 0.005f32, 1.0e-5f32))
+  [bool] o3{lookdev_adjust_material_param(sc, 0, LookdevMatParam.roughness, 0.245f32)}; assert(o3)
+  assert(ld_approx(sc.materials[0].specularRoughness, 0.25f32, 1.0e-4f32))
+
+  [bool] o4{lookdev_adjust_material_param(sc, 0, LookdevMatParam.metalness, 5.0f32)}; assert(o4)
+  assert(ld_approx(sc.materials[0].baseMetalness, 1.0f32, 1.0e-5f32))
+
+  [bool] o5{lookdev_adjust_material_param(sc, 0, LookdevMatParam.ior, 5.0f32)}; assert(o5)
+  assert(ld_approx(sc.materials[0].specularIor, 2.6f32, 1.0e-5f32))
+  [bool] o6{lookdev_adjust_material_param(sc, 0, LookdevMatParam.ior, -0.8f32)}; assert(o6)
+  assert(ld_approx(sc.materials[0].specularIor, 1.8f32, 1.0e-4f32))
+
+  [bool] o7{lookdev_adjust_material_param(sc, 0, LookdevMatParam.abbe, 200.0f32)}; assert(o7)
+  assert(ld_approx(sc.materials[0].transmissionDispersionAbbe, 90.0f32, 1.0e-5f32))
+  [bool] o8{lookdev_adjust_material_param(sc, 0, LookdevMatParam.abbe, -45.0f32)}; assert(o8)
+  assert(ld_approx(sc.materials[0].transmissionDispersionAbbe, 45.0f32, 1.0e-4f32))
+
+  [bool] o9{lookdev_adjust_material_param(sc, 0, LookdevMatParam.transmission, 2.0f32)}; assert(o9)
+  assert(ld_approx(sc.materials[0].transmissionWeight, 1.0f32, 1.0e-5f32))
+  if(sc.matMeta.count() > 0) {
+    assert(sc.matMeta[0].isGlass)
+  }
+
+  [bool] o10{lookdev_adjust_material_param(sc, 0, LookdevMatParam.sssWeight, 2.0f32)}; assert(o10)
+  assert(ld_approx(sc.materials[0].subsurfaceWeight, 1.0f32, 1.0e-5f32))
+  [bool] o11{lookdev_adjust_material_param(sc, 0, LookdevMatParam.sssRadius, -10.0f32)}; assert(o11)
+  assert(ld_approx(sc.materials[0].subsurfaceRadiusScale, 0.02f32, 1.0e-5f32))
+  [bool] o12{lookdev_adjust_material_param(sc, 0, LookdevMatParam.sssRadius, 0.48f32)}; assert(o12)
+  assert(ld_approx(sc.materials[0].subsurfaceRadiusScale, 0.50f32, 1.0e-4f32))
+
+  [bool] o13{lookdev_adjust_material_param(sc, 0, LookdevMatParam.emission, 99.0f32)}; assert(o13)
+  assert(ld_approx(sc.materials[0].emissionLuminance, 50.0f32, 1.0e-5f32))
+  [bool] o14{lookdev_adjust_material_param(sc, 0, LookdevMatParam.emission, -40.0f32)}; assert(o14)
+  assert(ld_approx(sc.materials[0].emissionLuminance, 10.0f32, 1.0e-4f32))
+
+  // Out-of-bounds material id returns false cleanly.
+  [bool] bad1{lookdev_adjust_material_param(sc, -1, LookdevMatParam.roughness, 0.1f32)}; assert(!bad1)
+  [bool] bad2{lookdev_adjust_material_param(sc, 999, LookdevMatParam.roughness, 0.1f32)}; assert(!bad2)
+
+  // Orbit camera and round-trip full RenderScene through .ljus JSON serde.
+  lookdev_orbit_camera(sc.camera, 0.4f32, 0.2f32)
+  [String] json{ljus_serialize_scene(sc)}
+  [LjusSceneLoadResult] loaded{ljus_deserialize_scene(json.view())}
+  assert(loaded.ok)
+  assert(ld_approx(loaded.scene.materials[0].baseColor.x, 0.72f32, 1.0e-3f32))
+  assert(ld_approx(loaded.scene.materials[0].specularRoughness, 0.25f32, 1.0e-3f32))
+  assert(ld_approx(loaded.scene.materials[0].baseMetalness, 1.0f32, 1.0e-3f32))
+  assert(ld_approx(loaded.scene.materials[0].specularIor, 1.8f32, 1.0e-3f32))
+  assert(ld_approx(loaded.scene.materials[0].transmissionDispersionAbbe, 45.0f32, 1.0e-3f32))
+  assert(ld_approx(loaded.scene.materials[0].transmissionWeight, 1.0f32, 1.0e-3f32))
+  assert(ld_approx(loaded.scene.materials[0].subsurfaceWeight, 1.0f32, 1.0e-3f32))
+  assert(ld_approx(loaded.scene.materials[0].subsurfaceRadiusScale, 0.50f32, 1.0e-3f32))
+  assert(ld_approx(loaded.scene.materials[0].emissionLuminance, 10.0f32, 1.0e-3f32))
+  assert(ld_approx(loaded.scene.camera.eye.x, sc.camera.eye.x, 1.0e-3f32))
+  assert(ld_approx(loaded.scene.camera.eye.y, sc.camera.eye.y, 1.0e-3f32))
+  assert(ld_approx(loaded.scene.camera.eye.z, sc.camera.eye.z, 1.0e-3f32))
+}
+
+[test return<void> effects(none)]
+test_lookdev_mod_bit() {
+  assert(lookdev_has_mod_bit(1, 1))
+  assert(!lookdev_has_mod_bit(1, 4))
+  assert(lookdev_has_mod_bit(5, 1))
+  assert(lookdev_has_mod_bit(5, 4))
+  assert(!lookdev_has_mod_bit(5, 8))
+  assert(lookdev_has_mod_bit(9, 8))
+}

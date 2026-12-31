@@ -1,0 +1,137 @@
+// Pure-domain interactive look-dev helpers (orbit/pan/dolly camera + live material edits).
+// Zero /std/ui/*, /std/os/*, or FFI imports so this module runs directly on the VM.
+import /std/collections/*
+import /std/math/*
+import<"../math/mat4.prime">
+import<"../render/bsdf_layered.prime">
+import<"../render/integrator_wavefront.prime">
+import<"../render/spectrum.prime">
+
+[public enum]
+LookdevMatParam() {
+  baseR,
+  baseG,
+  baseB,
+  roughness,
+  metalness,
+  ior,
+  abbe,
+  transmission,
+  sssWeight,
+  sssRadius,
+  emission,
+  thinFilmThickness
+}
+
+// Orbits camera eye around camera.target, preserving orbit radius and clamping pitch to prevent gimbal flip.
+[public return<void> effects(none)]
+lookdev_orbit_camera([RenderCamera mut] cam, [f32] dYaw, [f32] dPitch) {
+  [Vec3] off{cam.eye.sub(cam.target)}
+  [f32] dist{/std/math/max(0.25f32, vec3_length(off))}
+  [f32] xzLen{math_sqrt(off.x * off.x + off.z * off.z)}
+  [f32] yaw{/std/math/atan2(off.x, off.z) + dYaw}
+  [f32] pitch{/std/math/clamp(/std/math/atan2(off.y, /std/math/max(1.0e-5f32, xzLen)) + dPitch, -1.42f32, 1.42f32)}
+  [f32] cp{/std/math/cos(pitch)}
+  [Vec3] newOff{Vec3{cp * /std/math/sin(yaw) * dist, /std/math/sin(pitch) * dist, cp * /std/math/cos(yaw) * dist}}
+  cam.eye = cam.target.add(newOff)
+}
+
+// Pans both camera.eye and camera.target in the camera right/up plane scaled by target distance.
+[public return<void> effects(none)]
+lookdev_pan_camera([RenderCamera mut] cam, [f32] dx, [f32] dy) {
+  [Vec3] diff{cam.target.sub(cam.eye)}
+  [f32] dist{/std/math/max(0.25f32, vec3_length(diff))}
+  [Vec3] fwd{vec3_normalize(diff)}
+  [Vec3] right{vec3_normalize(fwd.cross(cam.up))}
+  [Vec3] up{vec3_normalize(right.cross(fwd))}
+  [f32] s{dist * 0.002f32}
+  [Vec3] delta{right.mulScalar(-dx * s).add(up.mulScalar(dy * s))}
+  cam.eye = cam.eye.add(delta)
+  cam.target = cam.target.add(delta)
+}
+
+// Dollies camera.eye toward/away from camera.target by `factor`, clamped to [0.25, 40.0].
+[public return<void> effects(none)]
+lookdev_dolly_camera([RenderCamera mut] cam, [f32] factor) {
+  [Vec3] off{cam.eye.sub(cam.target)}
+  [f32] dist{/std/math/clamp(vec3_length(off) * factor, 0.25f32, 40.0f32)}
+  [Vec3] dir{vec3_normalize(off)}
+  cam.eye = cam.target.add(dir.mulScalar(dist))
+}
+
+// Adjusts a material parameter on `sc.materials[matId]` with physical clamping and updates spectral metadata.
+[public return<bool> effects(none)]
+lookdev_adjust_material_param([RenderScene mut] sc, [i32] matId, [LookdevMatParam] param, [f32] delta) {
+  if(matId < 0 || matId >= sc.materials.count()) { return(false) }
+  [OpenPbrMaterial mut] mat{sc.materials[matId]}
+  [bool mut] colorDirty{false}
+  [bool mut] transDirty{false}
+
+  if(param == LookdevMatParam.baseR) {
+    mat.baseColor = Vec3{/std/math/clamp(mat.baseColor.x + delta, 0.0f32, 1.0f32), mat.baseColor.y, mat.baseColor.z}
+    colorDirty = true
+  }
+  if(param == LookdevMatParam.baseG) {
+    mat.baseColor = Vec3{mat.baseColor.x, /std/math/clamp(mat.baseColor.y + delta, 0.0f32, 1.0f32), mat.baseColor.z}
+    colorDirty = true
+  }
+  if(param == LookdevMatParam.baseB) {
+    mat.baseColor = Vec3{mat.baseColor.x, mat.baseColor.y, /std/math/clamp(mat.baseColor.z + delta, 0.0f32, 1.0f32)}
+    colorDirty = true
+  }
+  if(param == LookdevMatParam.roughness) {
+    mat.specularRoughness = /std/math/clamp(mat.specularRoughness + delta, 0.005f32, 1.0f32)
+  }
+  if(param == LookdevMatParam.metalness) {
+    mat.baseMetalness = /std/math/clamp(mat.baseMetalness + delta, 0.0f32, 1.0f32)
+  }
+  if(param == LookdevMatParam.ior) {
+    mat.specularIor = /std/math/clamp(mat.specularIor + delta, 1.0f32, 2.6f32)
+  }
+  if(param == LookdevMatParam.abbe) {
+    mat.transmissionDispersionAbbe = /std/math/clamp(mat.transmissionDispersionAbbe + delta, 0.0f32, 90.0f32)
+  }
+  if(param == LookdevMatParam.transmission) {
+    mat.transmissionWeight = /std/math/clamp(mat.transmissionWeight + delta, 0.0f32, 1.0f32)
+    transDirty = true
+  }
+  if(param == LookdevMatParam.sssWeight) {
+    mat.subsurfaceWeight = /std/math/clamp(mat.subsurfaceWeight + delta, 0.0f32, 1.0f32)
+  }
+  if(param == LookdevMatParam.sssRadius) {
+    mat.subsurfaceRadiusScale = /std/math/clamp(mat.subsurfaceRadiusScale + delta, 0.02f32, 2.0f32)
+  }
+  if(param == LookdevMatParam.emission) {
+    mat.emissionLuminance = /std/math/clamp(mat.emissionLuminance + delta, 0.0f32, 50.0f32)
+  }
+  if(param == LookdevMatParam.thinFilmThickness) {
+    mat.thinFilmThicknessNm = /std/math/clamp(mat.thinFilmThicknessNm + delta, 60.0f32, 1500.0f32)
+  }
+
+  if(colorDirty && mat.transmissionWeight > 0.35f32) {
+    mat.transmissionColor = mat.baseColor
+    transDirty = true
+  }
+
+  sc.materials[matId] = mat
+  if(matId < sc.matMeta.count()) {
+    [RenderMaterialMeta mut] meta{sc.matMeta[matId]}
+    if(colorDirty) {
+      meta.baseSpec = rgb_to_spec_coeffs(mat.baseColor)
+    }
+    if(transDirty) {
+      meta.transSpec = rgb_to_spec_coeffs(mat.transmissionColor)
+      meta.isGlass = (mat.transmissionWeight >= 0.35f32)
+    }
+    sc.matMeta[matId] = meta
+  }
+  return(true)
+}
+
+// Pure arithmetic power-of-two bit test (no bitwise operators).
+[public return<bool> effects(none)]
+lookdev_has_mod_bit([i32] mods, [i32] pow2) {
+  if(pow2 <= 0) { return(false) }
+  [i32] above{mods / pow2}
+  return((above - (above / 2) * 2) == 1)
+}

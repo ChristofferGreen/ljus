@@ -17,6 +17,7 @@ import<"../render/postfx.prime">
 import<"../render/region_state.prime">
 import<"../render/showcases.prime">
 import<"./studio_state.prime">
+import<"./studio_lookdev.prime">
 import<"./studio_render.prime">
 import<"./studio_io.prime">
 import<"./studio_ui.prime">
@@ -70,8 +71,10 @@ LjusApp() {
   [public i32 mut] selectedMatId{-1}
 
   // Camera drag state
+  [public RenderCamera mut] initialCamera{RenderCamera{}}
   [public bool mut] dragging{false}
   [public bool mut] panDrag{false}
+  [public bool mut] dollyDrag{false}
   [public bool mut] maybeClickPick{false}
   [public f64 mut] dragStartX{0.0}
   [public f64 mut] dragStartY{0.0}
@@ -123,6 +126,7 @@ LjusApp() {
     [StudioMetrics] m{studio_compute_metrics(convert<f64>(this.winW), convert<f64>(this.winH), this.showInspector)}
     [f32] asp{convert<f32>(m.vpW / /std/math/max(1.0f64, m.vpH))}
     this.scene = build_ljus_preset_scene(key, asp)
+    this.initialCamera = this.scene.camera
     this.presetKey = stringFrom("")
     this.presetKey.appendBytes(key.data, key.count())
     this.sceneTitle = studio_preset_label(key)
@@ -143,6 +147,7 @@ LjusApp() {
     this.statusMsg = res.status
     if(res.ok) {
       this.scene = res.scene
+      this.initialCamera = this.scene.camera
       if(res.hasExposure) { this.prefs.exposure = res.exposure }
       this.presetKey = stringFrom("")
       this.sceneTitle = stringFrom("Custom Scene")
@@ -183,6 +188,7 @@ LjusApp() {
     [RenderScene mut] sc{loaded.scene}
     sc.camera.aspect = /std/math/max(0.25f32, asp)
     this.scene = sc
+    this.initialCamera = this.scene.camera
     this.lastLoadedFileHash = newHash
     if(this.selectedMatId >= this.scene.materials.count()) {
       this.selectedMatId = -1
@@ -262,37 +268,29 @@ LjusApp() {
 
   [public mut effects(heap_alloc, ffi)]
   orbitCamera([f32] dYaw, [f32] dPitch) {
-    [Vec3] off{this.scene.camera.eye.sub(this.scene.camera.target)}
-    [f32] dist{/std/math/max(0.4f32, vec3_length(off))}
-    [f32] xzLen{math_sqrt(off.x * off.x + off.z * off.z)}
-    [f32] yaw{/std/math/atan2(off.x, off.z) + dYaw}
-    [f32] pitch{/std/math/clamp(/std/math/atan2(off.y, /std/math/max(1.0e-5f32, xzLen)) + dPitch, -1.42f32, 1.42f32)}
-    [f32] cp{/std/math/cos(pitch)}
-    [Vec3] newOff{Vec3{cp * /std/math/sin(yaw) * dist, /std/math/sin(pitch) * dist, cp * /std/math/cos(yaw) * dist}}
-    this.scene.camera.eye = this.scene.camera.target.add(newOff)
-    ljus_render_reset(this.renderCtrl, this.renderBuf)
+    lookdev_orbit_camera(this.scene.camera, dYaw, dPitch)
+    ljus_render_mark_camera_dirty(this.renderCtrl, this.renderBuf)
   }
 
   [public mut effects(heap_alloc, ffi)]
   panCamera([f32] dx, [f32] dy) {
-    [Vec3] fwd{vec3_normalize(this.scene.camera.target.sub(this.scene.camera.eye))}
-    [Vec3] right{vec3_normalize(fwd.cross(this.scene.camera.up))}
-    [Vec3] up{vec3_normalize(right.cross(fwd))}
-    [f32] dist{/std/math/max(0.5f32, vec3_length(this.scene.camera.target.sub(this.scene.camera.eye)))}
-    [f32] s{dist * 0.002f32}
-    [Vec3] delta{right.mulScalar(-dx * s).add(up.mulScalar(dy * s))}
-    this.scene.camera.eye = this.scene.camera.eye.add(delta)
-    this.scene.camera.target = this.scene.camera.target.add(delta)
-    ljus_render_reset(this.renderCtrl, this.renderBuf)
+    lookdev_pan_camera(this.scene.camera, dx, dy)
+    ljus_render_mark_camera_dirty(this.renderCtrl, this.renderBuf)
   }
 
   [public mut effects(heap_alloc, ffi)]
   zoomCamera([f32] factor) {
-    [Vec3] off{this.scene.camera.eye.sub(this.scene.camera.target)}
-    [f32] dist{/std/math/clamp(vec3_length(off) * factor, 0.45f32, 40.0f32)}
-    [Vec3] dir{vec3_normalize(off)}
-    this.scene.camera.eye = this.scene.camera.target.add(dir.mulScalar(dist))
-    ljus_render_reset(this.renderCtrl, this.renderBuf)
+    lookdev_dolly_camera(this.scene.camera, factor)
+    ljus_render_mark_camera_dirty(this.renderCtrl, this.renderBuf)
+  }
+
+  [public mut effects(heap_alloc, ffi)]
+  resetCamera() {
+    [f32] curAspect{this.scene.camera.aspect}
+    this.scene.camera = this.initialCamera
+    this.scene.camera.aspect = /std/math/max(0.25f32, curAspect)
+    ljus_render_mark_camera_dirty(this.renderCtrl, this.renderBuf)
+    this.statusMsg = stringFrom("Reset camera to initial view")
   }
 
   [public mut effects(heap_alloc, gpu_dispatch, file_read, file_write, ffi)]
@@ -329,8 +327,12 @@ LjusApp() {
     }
     if(act == StudioAction.frameScene) {
       ljus_frame_scene_camera(this.scene)
-      ljus_render_reset(this.renderCtrl, this.renderBuf)
+      ljus_render_mark_camera_dirty(this.renderCtrl, this.renderBuf)
       this.statusMsg = stringFrom("Framed camera to scene bounds")
+      return()
+    }
+    if(act == StudioAction.resetCamera) {
+      this.resetCamera()
       return()
     }
     if(act == StudioAction.restartRender) {
@@ -446,30 +448,26 @@ LjusApp() {
       if(act == StudioAction.matSwatchSapphire) { studio_apply_material_swatch(this.scene, mid, 3); this.commitMaterialEdit(); return() }
       if(act == StudioAction.matSwatchRuby) { studio_apply_material_swatch(this.scene, mid, 4); this.commitMaterialEdit(); return() }
       if(act == StudioAction.matSwatchObsidian) { studio_apply_material_swatch(this.scene, mid, 5); this.commitMaterialEdit(); return() }
-      if(act == StudioAction.matMetalDec) {
-        [OpenPbrMaterial mut] mt{this.scene.materials[mid]}
-        mt.baseMetalness = /std/math/max(0.0f32, mt.baseMetalness - 0.25f32)
-        this.scene.materials[mid] = mt
-        this.commitMaterialEdit(); return()
-      }
-      if(act == StudioAction.matMetalInc) {
-        [OpenPbrMaterial mut] mt{this.scene.materials[mid]}
-        mt.baseMetalness = /std/math/min(1.0f32, mt.baseMetalness + 0.25f32)
-        this.scene.materials[mid] = mt
-        this.commitMaterialEdit(); return()
-      }
-      if(act == StudioAction.matRoughDec) {
-        [OpenPbrMaterial mut] mt{this.scene.materials[mid]}
-        mt.specularRoughness = /std/math/max(0.01f32, mt.specularRoughness - 0.05f32)
-        this.scene.materials[mid] = mt
-        this.commitMaterialEdit(); return()
-      }
-      if(act == StudioAction.matRoughInc) {
-        [OpenPbrMaterial mut] mt{this.scene.materials[mid]}
-        mt.specularRoughness = /std/math/min(1.0f32, mt.specularRoughness + 0.05f32)
-        this.scene.materials[mid] = mt
-        this.commitMaterialEdit(); return()
-      }
+      if(act == StudioAction.matMetalDec) { lookdev_adjust_material_param(this.scene, mid, LookdevMatParam.metalness, -0.10f32); this.commitMaterialEdit(); return() }
+      if(act == StudioAction.matMetalInc) { lookdev_adjust_material_param(this.scene, mid, LookdevMatParam.metalness, 0.10f32); this.commitMaterialEdit(); return() }
+      if(act == StudioAction.matRoughDec) { lookdev_adjust_material_param(this.scene, mid, LookdevMatParam.roughness, -0.05f32); this.commitMaterialEdit(); return() }
+      if(act == StudioAction.matRoughInc) { lookdev_adjust_material_param(this.scene, mid, LookdevMatParam.roughness, 0.05f32); this.commitMaterialEdit(); return() }
+      if(act == StudioAction.matBaseRDec) { lookdev_adjust_material_param(this.scene, mid, LookdevMatParam.baseR, -0.08f32); this.commitMaterialEdit(); return() }
+      if(act == StudioAction.matBaseRInc) { lookdev_adjust_material_param(this.scene, mid, LookdevMatParam.baseR, 0.08f32); this.commitMaterialEdit(); return() }
+      if(act == StudioAction.matBaseGDec) { lookdev_adjust_material_param(this.scene, mid, LookdevMatParam.baseG, -0.08f32); this.commitMaterialEdit(); return() }
+      if(act == StudioAction.matBaseGInc) { lookdev_adjust_material_param(this.scene, mid, LookdevMatParam.baseG, 0.08f32); this.commitMaterialEdit(); return() }
+      if(act == StudioAction.matBaseBDec) { lookdev_adjust_material_param(this.scene, mid, LookdevMatParam.baseB, -0.08f32); this.commitMaterialEdit(); return() }
+      if(act == StudioAction.matBaseBInc) { lookdev_adjust_material_param(this.scene, mid, LookdevMatParam.baseB, 0.08f32); this.commitMaterialEdit(); return() }
+      if(act == StudioAction.matIorDec) { lookdev_adjust_material_param(this.scene, mid, LookdevMatParam.ior, -0.05f32); this.commitMaterialEdit(); return() }
+      if(act == StudioAction.matIorInc) { lookdev_adjust_material_param(this.scene, mid, LookdevMatParam.ior, 0.05f32); this.commitMaterialEdit(); return() }
+      if(act == StudioAction.matAbbeDec) { lookdev_adjust_material_param(this.scene, mid, LookdevMatParam.abbe, -5.0f32); this.commitMaterialEdit(); return() }
+      if(act == StudioAction.matAbbeInc) { lookdev_adjust_material_param(this.scene, mid, LookdevMatParam.abbe, 5.0f32); this.commitMaterialEdit(); return() }
+      if(act == StudioAction.matTransDec) { lookdev_adjust_material_param(this.scene, mid, LookdevMatParam.transmission, -0.10f32); this.commitMaterialEdit(); return() }
+      if(act == StudioAction.matTransInc) { lookdev_adjust_material_param(this.scene, mid, LookdevMatParam.transmission, 0.10f32); this.commitMaterialEdit(); return() }
+      if(act == StudioAction.matSssWeightDec) { lookdev_adjust_material_param(this.scene, mid, LookdevMatParam.sssWeight, -0.10f32); this.commitMaterialEdit(); return() }
+      if(act == StudioAction.matSssWeightInc) { lookdev_adjust_material_param(this.scene, mid, LookdevMatParam.sssWeight, 0.10f32); this.commitMaterialEdit(); return() }
+      if(act == StudioAction.matSssRadiusDec) { lookdev_adjust_material_param(this.scene, mid, LookdevMatParam.sssRadius, -0.10f32); this.commitMaterialEdit(); return() }
+      if(act == StudioAction.matSssRadiusInc) { lookdev_adjust_material_param(this.scene, mid, LookdevMatParam.sssRadius, 0.10f32); this.commitMaterialEdit(); return() }
       if(act == StudioAction.matGlassCycle) {
         studio_cycle_material_glass(this.scene, mid)
         this.commitMaterialEdit(); return()
@@ -480,30 +478,10 @@ LjusApp() {
         this.scene.materials[mid] = mt
         this.commitMaterialEdit(); return()
       }
-      if(act == StudioAction.matThinFilmDec) {
-        [OpenPbrMaterial mut] mt{this.scene.materials[mid]}
-        mt.thinFilmThicknessNm = /std/math/max(60.0f32, mt.thinFilmThicknessNm - 60.0f32)
-        this.scene.materials[mid] = mt
-        this.commitMaterialEdit(); return()
-      }
-      if(act == StudioAction.matThinFilmInc) {
-        [OpenPbrMaterial mut] mt{this.scene.materials[mid]}
-        mt.thinFilmThicknessNm = /std/math/min(1500.0f32, mt.thinFilmThicknessNm + 60.0f32)
-        this.scene.materials[mid] = mt
-        this.commitMaterialEdit(); return()
-      }
-      if(act == StudioAction.matEmitDec) {
-        [OpenPbrMaterial mut] mt{this.scene.materials[mid]}
-        mt.emissionLuminance = /std/math/max(0.0f32, mt.emissionLuminance - 1.0f32)
-        this.scene.materials[mid] = mt
-        this.commitMaterialEdit(); return()
-      }
-      if(act == StudioAction.matEmitInc) {
-        [OpenPbrMaterial mut] mt{this.scene.materials[mid]}
-        mt.emissionLuminance = /std/math/min(50.0f32, mt.emissionLuminance + 1.0f32)
-        this.scene.materials[mid] = mt
-        this.commitMaterialEdit(); return()
-      }
+      if(act == StudioAction.matThinFilmDec) { lookdev_adjust_material_param(this.scene, mid, LookdevMatParam.thinFilmThickness, -60.0f32); this.commitMaterialEdit(); return() }
+      if(act == StudioAction.matThinFilmInc) { lookdev_adjust_material_param(this.scene, mid, LookdevMatParam.thinFilmThickness, 60.0f32); this.commitMaterialEdit(); return() }
+      if(act == StudioAction.matEmitDec) { lookdev_adjust_material_param(this.scene, mid, LookdevMatParam.emission, -1.0f32); this.commitMaterialEdit(); return() }
+      if(act == StudioAction.matEmitInc) { lookdev_adjust_material_param(this.scene, mid, LookdevMatParam.emission, 1.0f32); this.commitMaterialEdit(); return() }
     }
 
     // File Dialogs
@@ -515,9 +493,19 @@ LjusApp() {
       return()
     }
     if(act == StudioAction.saveScene) {
-      [StudioIoResult] res{studio_save_scene_dialog(this.scene, this.currentPath)}
+      [StudioIoResult mut] res{StudioIoResult{}}
+      if(this.currentPath.view().count() > 0 && ljus_ends_with_ci(this.currentPath.view(), ".ljus")) {
+        res = studio_save_scene_to_path(this.scene, this.currentPath)
+      } else {
+        res = studio_save_scene_dialog(this.scene, this.currentPath)
+      }
       if(res.status.view().count() > 0) { this.statusMsg = res.status }
-      if(res.ok) { this.currentPath = res.path }
+      if(res.ok) {
+        this.currentPath = res.path
+        this.watchedFilePath = res.path
+        this.lastLoadedFileHash = res.contentHash
+        this.startWatching(res.path)
+      }
       return()
     }
     if(act == StudioAction.loadHdri) {

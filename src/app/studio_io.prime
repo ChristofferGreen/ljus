@@ -30,6 +30,7 @@ StudioIoResult() {
   [public RenderScene] scene{RenderScene{}}
   [public f32] exposure{0.0f32}
   [public bool] hasExposure{false}
+  [public u64] contentHash{0u64}
 }
 
 [private return<void> effects(none)]
@@ -97,16 +98,25 @@ studio_load_scene_from_path([String] path, [f32] aspect) {
 }
 
 [public return<StudioIoResult> effects(heap_alloc)]
+studio_save_scene_to_path([RenderScene] sc, [String] path) {
+  [String] json{ljus_serialize_scene(sc)}
+  if(ps_ui_write_text(path, json)) {
+    [String mut] msg{stringFrom("Saved .ljus: ")}
+    msg.appendString(path)
+    return(StudioIoResult{[ok] true, [path] path, [status] msg, [contentHash] studio_fnv1a_hash(json.view())})
+  }
+  return(StudioIoResult{[ok] false, [path] path, [status] "Failed to save .ljus scene"})
+}
+
+[public return<StudioIoResult> effects(heap_alloc)]
 studio_save_scene_dialog([RenderScene] sc, [String] currentPath) {
   [String] path{ps_ui_save_panel("Save Ljus Scene (.ljus)", "scene.ljus")}
   if(!ps_ui_panel_chosen() || path.view().count() == 0) {
     return(StudioIoResult{})
   }
-  [String] json{ljus_serialize_scene(sc)}
-  if(ps_ui_write_text(path, json)) {
-    return(StudioIoResult{[ok] true, [path] path, [status] "Saved .ljus scene"})
-  }
-  return(StudioIoResult{[ok] false, [path] currentPath, [status] "Failed to save .ljus scene"})
+  [StudioIoResult] res{studio_save_scene_to_path(sc, path)}
+  if(res.ok) { return(res) }
+  return(StudioIoResult{[ok] false, [path] currentPath, [status] res.status})
 }
 
 [public return<StudioIoResult> effects(heap_alloc, file_read)]
