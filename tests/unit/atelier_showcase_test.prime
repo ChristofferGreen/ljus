@@ -1,0 +1,65 @@
+// Spectral Atelier showcase scene, thin-film interference & GGX NEE helper tests.
+// Runs directly on the PrimeStruct VM via: primec --test tests/unit/atelier_showcase_test.prime
+import /std/test/*
+import /std/math/*
+import /std/collections/*
+import<"../../src/math/mat4.prime">
+import<"../../src/render/film_color.prime">
+import<"../../src/render/integrator_wavefront.prime">
+import<"../../src/render/prism_caustics.prime">
+import<"../../src/render/atelier_showcase.prime">
+import<"../../src/render/gpu_scene.prime">
+import<"../../src/render/gpu_wavefront_math.prime">
+
+[test effects(none) return<void>]
+test_gwf_thin_film_dispersion() {
+  [f32] rBlue{gwf_thin_film(0.85f32, 460.0f32, 1.88f32, 450.0f32)}
+  [f32] rGreen{gwf_thin_film(0.85f32, 460.0f32, 1.88f32, 550.0f32)}
+  [f32] rRed{gwf_thin_film(0.85f32, 460.0f32, 1.88f32, 650.0f32)}
+  assert(rBlue >= 0.0f32 && rBlue <= 1.0f32)
+  assert(rGreen >= 0.0f32 && rGreen <= 1.0f32)
+  assert(rRed >= 0.0f32 && rRed <= 1.0f32)
+  assert(/std/math/abs(rBlue - rGreen) > 0.05f32 || /std/math/abs(rGreen - rRed) > 0.05f32)
+  assert(/std/math/abs(gwf_thin_film_mod(0.85f32, 0.0f32, 460.0f32, 1.88f32, 550.0f32) - 1.0f32) < 1.0e-5f32)
+  assert(gwf_sigma_at_nm(2.8f32, 0.16f32, 0.65f32, 440.0f32) == 0.65f32)
+  assert(gwf_sigma_at_nm(2.8f32, 0.16f32, 0.65f32, 545.0f32) == 0.16f32)
+  assert(gwf_sigma_at_nm(2.8f32, 0.16f32, 0.65f32, 650.0f32) == 2.8f32)
+}
+
+[test effects(none) return<void>]
+test_gwf_ggx_ndf_and_g1() {
+  [f32] alpha{0.01f32}
+  [f32] dPeak{gwf_ggx_ndf(1.0f32, alpha)}
+  [f32] dOff{gwf_ggx_ndf(0.9f32, alpha)}
+  assert(dPeak > dOff)
+  assert(dOff > 0.0f32)
+  [f32] gNormal{gwf_ggx_g1(1.0f32, alpha)}
+  [f32] gGraze{gwf_ggx_g1(0.15f32, alpha)}
+  assert(gNormal > 0.99f32 && gNormal <= 1.0001f32)
+  assert(gGraze > 0.0f32 && gGraze <= 1.0f32)
+}
+
+[test effects(heap_alloc) return<void>]
+test_spectral_atelier_scene_valid() {
+  [RenderScene] sc{build_spectral_atelier_scene()}
+  assert(sc.materials.count() >= 9)
+  assert(sc.lights.count() == 4)
+  assert(sc.tlas.blases.count() == 1)
+  assert(sc.tlas.blases[0].tris.count() > 5000)
+
+  // Verify thin-film titanium material (index 5) and gold torus (index 3)
+  assert(sc.materials[3].baseMetalness >= 0.99f32)
+  assert(sc.materials[5].thinFilmWeight > 0.8f32)
+  assert(sc.materials[5].thinFilmThicknessNm > 300.0f32)
+
+  // Verify GpuScene includes glass + smooth specular metal caustic bounds
+  [GpuScene] gpuSc{upload_gpu_scene(sc)}
+  assert(gpuSc.hasGlassBounds)
+  assert(gpuSc.glassRadius > 0.5f32)
+  assert(gpuSc.hwTriCount == sc.tlas.blases[0].tris.count())
+
+  // Verify collimated slit beam is normalized and has positive power
+  [CollimatedBeam] beam{spectral_atelier_default_beam()}
+  assert(/std/math/abs(vec3_length(beam.dir) - 1.0f32) < 1.0e-3f32)
+  assert(beam.power > 0.0f32)
+}

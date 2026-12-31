@@ -1,0 +1,360 @@
+// Pure-domain XSI-style in-viewport Render Region state machine & quality preferences.
+// Zero /std/ui/* or FFI imports so primec --test runs directly on the VM.
+import /std/math/*
+import /std/text/*
+import /std/text/view/*
+import /std/json/*
+
+// Drag mode constants:
+//   0 = none, 1 = move, 2..5 = TL/TR/BL/BR, 6 = draw new region, 7 = drag quality slider.
+[public return<i32> effects(none)] REGION_DRAG_NONE() { return(0) }
+[public return<i32> effects(none)] REGION_DRAG_MOVE() { return(1) }
+[public return<i32> effects(none)] REGION_DRAG_TL() { return(2) }
+[public return<i32> effects(none)] REGION_DRAG_TR() { return(3) }
+[public return<i32> effects(none)] REGION_DRAG_BL() { return(4) }
+[public return<i32> effects(none)] REGION_DRAG_BR() { return(5) }
+[public return<i32> effects(none)] REGION_DRAG_DRAW() { return(6) }
+[public return<i32> effects(none)] REGION_DRAG_QUALITY() { return(7) }
+
+[private return<f32> effects(none)] region_min_coord() { return(0.02) }
+[private return<f32> effects(none)] region_max_coord() { return(0.98) }
+[private return<f32> effects(none)] region_min_size() { return(0.08) }
+[private return<f32> effects(none)] region_draw_threshold() { return(0.03) }
+
+[public struct]
+RenderQualityPrefs() {
+  [public f32] minResScale{0.25}
+  [public f32] maxResScale{1.00}
+  [public i32] minMaxSpp{4}
+  [public i32] maxMaxSpp{64}
+  [public i32] minBounces{2}
+  [public i32] maxBounces{8}
+  [public f32] defaultQuality{0.50}
+  [public f32] exposure{0.0}
+  [public bool] denoiseRegion{false}
+}
+
+[public struct]
+ResolvedRenderQuality() {
+  [public f32] quality{0.50}
+  [public f32] resScale{0.625}
+  [public i32] previewW{200}
+  [public i32] previewH{150}
+  [public i32] maxSpp{34}
+  [public i32] maxBounces{5}
+  [public f32] exposure{0.0}
+  [public bool] denoise{false}
+}
+
+[public return<RenderQualityPrefs> effects(none)]
+render_quality_prefs_default() {
+  return(RenderQualityPrefs{})
+}
+
+[public return<ResolvedRenderQuality> effects(none)]
+region_resolve_quality([RenderQualityPrefs] prefs, [f32] quality) {
+  [f32] q{/std/math/clamp(quality, 0.0, 1.0)}
+  [f32] loRes{/std/math/min(prefs.minResScale, prefs.maxResScale)}
+  [f32] hiRes{/std/math/max(prefs.minResScale, prefs.maxResScale)}
+  [f32] resScale{loRes + (hiRes - loRes) * q}
+  [i32] pw{/std/math/max(48, convert<i32>(320.0 * resScale + 0.5))}
+  [i32] ph{/std/math/max(36, convert<i32>(240.0 * resScale + 0.5))}
+
+  [i32] loSpp{/std/math/min(prefs.minMaxSpp, prefs.maxMaxSpp)}
+  [i32] hiSpp{/std/math/max(prefs.minMaxSpp, prefs.maxMaxSpp)}
+  [i32] spp{/std/math/max(1, convert<i32>(convert<f32>(loSpp) + convert<f32>(hiSpp - loSpp) * q + 0.5))}
+
+  [i32] loB{/std/math/min(prefs.minBounces, prefs.maxBounces)}
+  [i32] hiB{/std/math/max(prefs.minBounces, prefs.maxBounces)}
+  [i32] b{/std/math/max(1, convert<i32>(convert<f32>(loB) + convert<f32>(hiB - loB) * q + 0.5))}
+
+  return(ResolvedRenderQuality{
+    [quality] q,
+    [resScale] resScale,
+    [previewW] pw,
+    [previewH] ph,
+    [maxSpp] spp,
+    [maxBounces] b,
+    [exposure] /std/math/clamp(prefs.exposure, -2.0, 2.0),
+    [denoise] prefs.denoiseRegion
+  })
+}
+
+[public return<String> effects(heap_alloc)]
+render_prefs_to_json([RenderQualityPrefs] p) {
+  [mut] w{/std/json/Writer{}}
+  w.beginObject()
+  w.key("version"); w.intValue(1)
+  w.key("minResScalePct"); w.intValue(convert<i64>(convert<i32>(p.minResScale * 100.0 + 0.5)))
+  w.key("maxResScalePct"); w.intValue(convert<i64>(convert<i32>(p.maxResScale * 100.0 + 0.5)))
+  w.key("minMaxSpp"); w.intValue(convert<i64>(p.minMaxSpp))
+  w.key("maxMaxSpp"); w.intValue(convert<i64>(p.maxMaxSpp))
+  w.key("minBounces"); w.intValue(convert<i64>(p.minBounces))
+  w.key("maxBounces"); w.intValue(convert<i64>(p.maxBounces))
+  w.key("defaultQualityPct"); w.intValue(convert<i64>(convert<i32>(p.defaultQuality * 100.0 + 0.5)))
+  [f32 mut] expRound{-0.5}
+  if(p.exposure >= 0.0) { expRound = 0.5 }
+  w.key("exposureQ4"); w.intValue(convert<i64>(convert<i32>(p.exposure * 100.0 + expRound)))
+  w.key("denoiseRegion"); w.intValue(if(p.denoiseRegion) { 1 } else { 0 })
+  w.endObject()
+  return(w.out)
+}
+
+[public return<RenderQualityPrefs> effects(heap_alloc)]
+render_prefs_from_json([StringView] jsonText) {
+  doc{/std/json/parse(jsonText)}
+  if(!doc.parsed()) {
+    return(render_quality_prefs_default())
+  }
+  root{doc.root()}
+  if(doc.asI32Or(doc.get(root, "version"), 0) != 1) {
+    return(render_quality_prefs_default())
+  }
+  [RenderQualityPrefs mut] p{render_quality_prefs_default()}
+  p.minResScale = /std/math/clamp(convert<f32>(doc.asI32Or(doc.get(root, "minResScalePct"), 25)) * 0.01, 0.15, 0.75)
+  p.maxResScale = /std/math/clamp(convert<f32>(doc.asI32Or(doc.get(root, "maxResScalePct"), 100)) * 0.01, 0.50, 1.50)
+  p.minMaxSpp = /std/math/clamp(doc.asI32Or(doc.get(root, "minMaxSpp"), 4), 1, 32)
+  p.maxMaxSpp = /std/math/clamp(doc.asI32Or(doc.get(root, "maxMaxSpp"), 64), 8, 256)
+  p.minBounces = /std/math/clamp(doc.asI32Or(doc.get(root, "minBounces"), 2), 1, 6)
+  p.maxBounces = /std/math/clamp(doc.asI32Or(doc.get(root, "maxBounces"), 8), 2, 16)
+  p.defaultQuality = /std/math/clamp(convert<f32>(doc.asI32Or(doc.get(root, "defaultQualityPct"), 50)) * 0.01, 0.0, 1.0)
+  p.exposure = /std/math/clamp(convert<f32>(doc.asI32Or(doc.get(root, "exposureQ4"), 0)) * 0.01, -2.0, 2.0)
+  p.denoiseRegion = doc.asI32Or(doc.get(root, "denoiseRegion"), 0) != 0
+  return(p)
+}
+
+[public struct]
+RenderRegionState() {
+  [public bool] active{false}
+  [public bool] armed{false}
+  [public f32] quality{0.50}
+  [public f32] u0{0.25}
+  [public f32] v0{0.20}
+  [public f32] u1{0.75}
+  [public f32] v1{0.80}
+  [public i32] dragMode{0}
+  [public f32] dragStartU{0.0}
+  [public f32] dragStartV{0.0}
+  [public f32] origU0{0.25}
+  [public f32] origV0{0.20}
+  [public f32] origU1{0.75}
+  [public f32] origV1{0.80}
+  [public i32] sppAccum{0}
+  [public u64] sceneEpoch{0u64}
+}
+
+[public struct]
+RegionPixelBounds() {
+  [public i32] x0{0}
+  [public i32] y0{0}
+  [public i32] x1{0}
+  [public i32] y1{0}
+}
+
+[public return<RenderRegionState> effects(none)]
+region_state_new() {
+  return(RenderRegionState{})
+}
+
+[public return<void> effects(none)]
+region_toggle([RenderRegionState mut] st) {
+  st.active = !st.active
+  st.armed = false
+  st.dragMode = REGION_DRAG_NONE()
+  if(st.active) {
+    st.sppAccum = 0
+  }
+}
+
+// Softimage XSI Q state machine:
+//   active -> OFF
+//   armed  -> cancel armed
+//   off    -> armed (crosshair draw mode; does NOT render until user drags a rectangle)
+[public return<void> effects(none)]
+region_press_q([RenderRegionState mut] st, [f32] defaultQuality) {
+  if(st.active) {
+    st.active = false
+    st.armed = false
+    st.dragMode = REGION_DRAG_NONE()
+    return()
+  }
+  if(st.armed) {
+    st.armed = false
+    st.dragMode = REGION_DRAG_NONE()
+    return()
+  }
+  st.armed = true
+  st.active = false
+  st.dragMode = REGION_DRAG_NONE()
+  st.quality = /std/math/clamp(defaultQuality, 0.0, 1.0)
+}
+
+[public return<void> effects(none)]
+region_cancel_armed([RenderRegionState mut] st) {
+  st.armed = false
+  st.dragMode = REGION_DRAG_NONE()
+}
+
+[public return<void> effects(none)]
+region_set_quality([RenderRegionState mut] st, [f32] q) {
+  st.quality = /std/math/clamp(q, 0.0, 1.0)
+  st.sppAccum = 0
+}
+
+[public return<void> effects(none)]
+region_reset_accum([RenderRegionState mut] st, [u64] nextEpoch) {
+  if(nextEpoch != st.sceneEpoch) {
+    st.sceneEpoch = nextEpoch
+    st.sppAccum = 0
+  }
+}
+
+[public return<bool> effects(none)]
+region_begin_draw([RenderRegionState mut] st, [f32] u, [f32] v) {
+  if(!st.armed) { return(false) }
+  [f32] lo{region_min_coord()}
+  [f32] hi{region_max_coord()}
+  [f32] cu{/std/math/clamp(u, lo, hi)}
+  [f32] cv{/std/math/clamp(v, lo, hi)}
+  st.dragMode = REGION_DRAG_DRAW()
+  st.dragStartU = cu
+  st.dragStartV = cv
+  st.u0 = cu
+  st.v0 = cv
+  st.u1 = cu
+  st.v1 = cv
+  return(true)
+}
+
+// Hit-tests normalized viewport coordinates (u, v) in [0, 1] against the
+// region corner handles and body. Returns 0=none, 1=move, 2..5=TL/TR/BL/BR.
+[public return<i32> effects(none)]
+region_hit_test([RenderRegionState] st, [f32] u, [f32] v, [f32] handleRadius) {
+  if(!st.active) { return(REGION_DRAG_NONE()) }
+  [f32] r{/std/math/max(0.01, handleRadius)}
+  if(/std/math/abs(u - st.u0) <= r && /std/math/abs(v - st.v0) <= r) { return(REGION_DRAG_TL()) }
+  if(/std/math/abs(u - st.u1) <= r && /std/math/abs(v - st.v0) <= r) { return(REGION_DRAG_TR()) }
+  if(/std/math/abs(u - st.u0) <= r && /std/math/abs(v - st.v1) <= r) { return(REGION_DRAG_BL()) }
+  if(/std/math/abs(u - st.u1) <= r && /std/math/abs(v - st.v1) <= r) { return(REGION_DRAG_BR()) }
+  if(u >= st.u0 && u <= st.u1 && v >= st.v0 && v <= st.v1) { return(REGION_DRAG_MOVE()) }
+  return(REGION_DRAG_NONE())
+}
+
+[public return<bool> effects(none)]
+region_begin_drag([RenderRegionState mut] st, [f32] u, [f32] v, [f32] handleRadius) {
+  [i32] mode{region_hit_test(st, u, v, handleRadius)}
+  if(mode == REGION_DRAG_NONE()) { return(false) }
+  st.dragMode = mode
+  st.dragStartU = u
+  st.dragStartV = v
+  st.origU0 = st.u0
+  st.origV0 = st.v0
+  st.origU1 = st.u1
+  st.origV1 = st.v1
+  return(true)
+}
+
+[public return<bool> effects(none)]
+region_update_drag([RenderRegionState mut] st, [f32] u, [f32] v) {
+  if(st.dragMode == REGION_DRAG_NONE()) { return(false) }
+  [f32] lo{region_min_coord()}
+  [f32] hi{region_max_coord()}
+  [f32] minSz{region_min_size()}
+  [f32] du{u - st.dragStartU}
+  [f32] dv{v - st.dragStartV}
+
+  if(st.dragMode == REGION_DRAG_DRAW()) {
+    st.u0 = /std/math/clamp(/std/math/min(st.dragStartU, u), lo, hi)
+    st.u1 = /std/math/clamp(/std/math/max(st.dragStartU, u), lo, hi)
+    st.v0 = /std/math/clamp(/std/math/min(st.dragStartV, v), lo, hi)
+    st.v1 = /std/math/clamp(/std/math/max(st.dragStartV, v), lo, hi)
+    return(true)
+  }
+  if(st.dragMode == REGION_DRAG_MOVE()) {
+    [f32] w{st.origU1 - st.origU0}
+    [f32] h{st.origV1 - st.origV0}
+    [f32] nu0{/std/math/clamp(st.origU0 + du, lo, hi - w)}
+    [f32] nv0{/std/math/clamp(st.origV0 + dv, lo, hi - h)}
+    st.u0 = nu0
+    st.v0 = nv0
+    st.u1 = nu0 + w
+    st.v1 = nv0 + h
+    st.sppAccum = 0
+    return(true)
+  }
+  if(st.dragMode == REGION_DRAG_TL()) {
+    st.u0 = /std/math/clamp(st.origU0 + du, lo, st.origU1 - minSz)
+    st.v0 = /std/math/clamp(st.origV0 + dv, lo, st.origV1 - minSz)
+    st.sppAccum = 0
+    return(true)
+  }
+  if(st.dragMode == REGION_DRAG_TR()) {
+    st.u1 = /std/math/clamp(st.origU1 + du, st.origU0 + minSz, hi)
+    st.v0 = /std/math/clamp(st.origV0 + dv, lo, st.origV1 - minSz)
+    st.sppAccum = 0
+    return(true)
+  }
+  if(st.dragMode == REGION_DRAG_BL()) {
+    st.u0 = /std/math/clamp(st.origU0 + du, lo, st.origU1 - minSz)
+    st.v1 = /std/math/clamp(st.origV1 + dv, st.origV0 + minSz, hi)
+    st.sppAccum = 0
+    return(true)
+  }
+  if(st.dragMode == REGION_DRAG_BR()) {
+    st.u1 = /std/math/clamp(st.origU1 + du, st.origU0 + minSz, hi)
+    st.v1 = /std/math/clamp(st.origV1 + dv, st.origV0 + minSz, hi)
+    st.sppAccum = 0
+    return(true)
+  }
+  return(false)
+}
+
+// Finishes a drag gesture. Returns true if a draw-region gesture just activated rendering.
+[public return<bool> effects(none)]
+region_finish_drag([RenderRegionState mut] st) {
+  if(st.dragMode == REGION_DRAG_DRAW()) {
+    st.dragMode = REGION_DRAG_NONE()
+    [f32] w{st.u1 - st.u0}
+    [f32] h{st.v1 - st.v0}
+    [f32] thresh{region_draw_threshold()}
+    if(w >= thresh && h >= thresh) {
+      [f32] lo{region_min_coord()}
+      [f32] hi{region_max_coord()}
+      [f32] minSz{region_min_size()}
+      if(w < minSz) {
+        st.u1 = /std/math/clamp(st.u0 + minSz, lo + minSz, hi)
+        st.u0 = st.u1 - minSz
+      }
+      if(h < minSz) {
+        st.v1 = /std/math/clamp(st.v0 + minSz, lo + minSz, hi)
+        st.v0 = st.v1 - minSz
+      }
+      st.armed = false
+      st.active = true
+      st.sppAccum = 0
+      return(true)
+    }
+    // Tiny click: stay armed so user can drag again (Q or Esc cancels).
+    st.armed = true
+    return(false)
+  }
+  st.dragMode = REGION_DRAG_NONE()
+  return(false)
+}
+
+[public return<void> effects(none)]
+region_end_drag([RenderRegionState mut] st) {
+  [bool] _activated{region_finish_drag(st)}
+}
+
+// Converts normalized region bounds into inclusive pixel coordinates [x0..x1, y0..y1].
+[public return<RegionPixelBounds> effects(none)]
+region_pixel_bounds([RenderRegionState] st, [i32] vpW, [i32] vpH) {
+  [i32] w{/std/math/max(1, vpW)}
+  [i32] h{/std/math/max(1, vpH)}
+  [i32] x0{/std/math/clamp(convert<i32>(st.u0 * convert<f32>(w)), 0, w - 1)}
+  [i32] y0{/std/math/clamp(convert<i32>(st.v0 * convert<f32>(h)), 0, h - 1)}
+  [i32] x1{/std/math/clamp(convert<i32>(st.u1 * convert<f32>(w)) - 1, x0, w - 1)}
+  [i32] y1{/std/math/clamp(convert<i32>(st.v1 * convert<f32>(h)) - 1, y0, h - 1)}
+  return(RegionPixelBounds{[x0] x0, [y0] y0, [x1] x1, [y1] y1})
+}

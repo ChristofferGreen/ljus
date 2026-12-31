@@ -1,0 +1,155 @@
+// Unit tests for XSI-style Render Region state machine.
+import /std/math/*
+import<"../../src/render/region_state.prime">
+
+[private return<bool> effects(none)]
+approx_eq([f32] a, [f32] b, [f32] eps) {
+  return(/std/math/abs(a - b) <= eps)
+}
+
+[test]
+test_region_toggle_and_defaults() {
+  [RenderRegionState mut] st{region_state_new()}
+  assert(!st.active)
+  assert(approx_eq(st.u0, 0.25, 1.0e-4))
+  assert(approx_eq(st.v0, 0.20, 1.0e-4))
+  assert(approx_eq(st.u1, 0.75, 1.0e-4))
+  assert(approx_eq(st.v1, 0.80, 1.0e-4))
+
+  st.sppAccum = 12
+  region_toggle(st)
+  assert(st.active)
+  assert(st.sppAccum == 0)
+
+  region_toggle(st)
+  assert(!st.active)
+}
+
+[test]
+test_region_hit_test_and_drag_clamping() {
+  [RenderRegionState mut] st{region_state_new()}
+  region_toggle(st)
+  assert(region_hit_test(st, 0.10, 0.10, 0.04) == REGION_DRAG_NONE())
+  assert(region_hit_test(st, 0.50, 0.50, 0.04) == REGION_DRAG_MOVE())
+  assert(region_hit_test(st, 0.25, 0.20, 0.04) == REGION_DRAG_TL())
+  assert(region_hit_test(st, 0.75, 0.20, 0.04) == REGION_DRAG_TR())
+  assert(region_hit_test(st, 0.25, 0.80, 0.04) == REGION_DRAG_BL())
+  assert(region_hit_test(st, 0.75, 0.80, 0.04) == REGION_DRAG_BR())
+
+  // Move clamping against [0.02, 0.98] while preserving width/height.
+  st.sppAccum = 5
+  [bool] b1{region_begin_drag(st, 0.50, 0.50, 0.04)}
+  assert(b1)
+  [bool] u1{region_update_drag(st, 0.99, 0.99)}
+  assert(u1)
+  assert(st.sppAccum == 0)
+  assert(approx_eq(st.u1, 0.98, 1.0e-4))
+  assert(approx_eq(st.v1, 0.98, 1.0e-4))
+  assert(approx_eq(st.u1 - st.u0, 0.50, 1.0e-4))
+  assert(approx_eq(st.v1 - st.v0, 0.60, 1.0e-4))
+  region_end_drag(st)
+
+  // Corner resize enforces minimum size 0.08.
+  [bool] b2{region_begin_drag(st, st.u0, st.v0, 0.04)}
+  assert(b2)
+  [bool] u2{region_update_drag(st, 1.0, 1.0)}
+  assert(u2)
+  assert(approx_eq(st.u1 - st.u0, 0.08, 1.0e-4))
+  assert(approx_eq(st.v1 - st.v0, 0.08, 1.0e-4))
+  region_end_drag(st)
+  assert(st.dragMode == REGION_DRAG_NONE())
+}
+
+[test]
+test_region_pixel_bounds_and_epoch_reset() {
+  [RenderRegionState mut] st{region_state_new()}
+  [RegionPixelBounds] b{region_pixel_bounds(st, 160, 120)}
+  assert(b.x0 == 40)
+  assert(b.y0 == 24)
+  assert(b.x1 == 119)
+  assert(b.y1 == 95)
+
+  st.sppAccum = 9
+  region_reset_accum(st, 0u64)
+  assert(st.sppAccum == 9)
+  region_reset_accum(st, 1u64)
+  assert(st.sppAccum == 0)
+  assert(st.sceneEpoch == 1u64)
+}
+
+[test]
+test_xsi_q_state_machine_and_quality() {
+  [RenderRegionState mut] st{region_state_new()}
+  assert(!st.armed && !st.active)
+
+  // Press Q: off -> armed (does NOT start rendering yet).
+  region_press_q(st, 0.70)
+  assert(st.armed && !st.active)
+  assert(approx_eq(st.quality, 0.70, 1.0e-4))
+
+  // Esc cancels armed mode.
+  region_cancel_armed(st)
+  assert(!st.armed && !st.active)
+
+  // Re-arm and perform a tiny click (< 0.03): stays armed, does not activate.
+  region_press_q(st, 0.50)
+  [bool] bd1{region_begin_draw(st, 0.40, 0.40)}
+  [bool] ud1{region_update_drag(st, 0.41, 0.41)}
+  [bool] fd1{region_finish_drag(st)}
+  assert(bd1 && ud1 && !fd1)
+  assert(st.armed && !st.active)
+
+  // Drag a valid rectangle (bottom-right to top-left reverses cleanly).
+  [bool] bd2{region_begin_draw(st, 0.70, 0.75)}
+  [bool] ud2{region_update_drag(st, 0.30, 0.25)}
+  [bool] fd2{region_finish_drag(st)}
+  assert(bd2 && ud2 && fd2)
+  assert(!st.armed && st.active)
+  assert(approx_eq(st.u0, 0.30, 1.0e-4))
+  assert(approx_eq(st.v0, 0.25, 1.0e-4))
+  assert(approx_eq(st.u1, 0.70, 1.0e-4))
+  assert(approx_eq(st.v1, 0.75, 1.0e-4))
+
+  // Adjusting quality resets accumulation.
+  st.sppAccum = 10
+  region_set_quality(st, 1.2)
+  assert(approx_eq(st.quality, 1.0, 1.0e-4))
+  assert(st.sppAccum == 0)
+
+  // Press Q while active -> OFF.
+  region_press_q(st, 0.50)
+  assert(!st.armed && !st.active)
+}
+
+[test effects(heap_alloc)]
+test_render_quality_prefs_resolve_and_json() {
+  [RenderQualityPrefs mut] prefs{render_quality_prefs_default()}
+  [ResolvedRenderQuality] q0{region_resolve_quality(prefs, 0.0)}
+  [ResolvedRenderQuality] q5{region_resolve_quality(prefs, 0.5)}
+  [ResolvedRenderQuality] q1{region_resolve_quality(prefs, 1.0)}
+  assert(q0.previewW == 80 && q0.previewH == 60 && q0.maxSpp == 4 && q0.maxBounces == 2)
+  assert(q5.previewW == 200 && q5.previewH == 150 && q5.maxSpp == 34 && q5.maxBounces == 5)
+  assert(q1.previewW == 320 && q1.previewH == 240 && q1.maxSpp == 64 && q1.maxBounces == 8)
+
+  prefs.minResScale = 0.30
+  prefs.maxResScale = 1.20
+  prefs.minMaxSpp = 8
+  prefs.maxMaxSpp = 96
+  prefs.minBounces = 3
+  prefs.maxBounces = 12
+  prefs.defaultQuality = 0.80
+  prefs.exposure = -0.75
+  prefs.denoiseRegion = true
+
+  [String] j{render_prefs_to_json(prefs)}
+  [RenderQualityPrefs] rt{render_prefs_from_json(j.view())}
+  assert(approx_eq(rt.minResScale, 0.30, 1.0e-3))
+  assert(approx_eq(rt.maxResScale, 1.20, 1.0e-3))
+  assert(rt.minMaxSpp == 8)
+  assert(rt.maxMaxSpp == 96)
+  assert(rt.minBounces == 3)
+  assert(rt.maxBounces == 12)
+  assert(approx_eq(rt.defaultQuality, 0.80, 1.0e-3))
+  assert(approx_eq(rt.exposure, -0.75, 1.0e-3))
+  assert(rt.denoiseRegion)
+}

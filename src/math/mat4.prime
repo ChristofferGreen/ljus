@@ -1,0 +1,330 @@
+// Row-major Mat4 helpers, Vec3 utilities, and Metal [0, 1] NDC projections.
+// PrimeStruct Mat4{} defaults to all-zero; always construct identity with mat4_identity().
+// NOTE: Avoid stdlib /std/math/sqrt at runtime (and Vec3/Quat .length()/.toNormalized()),
+// because PrimeStruct 95187f1ad's runtime sqrt(2.0) returns ~0.966 instead of 1.414.
+// Use math_sqrt(), vec3_length(), vec3_normalize(), quat_length(), quat_normalize().
+import /std/math/*
+import /std/maybe/*
+
+// Exact range-reduced Newton-Raphson square root for all positive finite f32 values.
+[public return<f32> effects(none)]
+math_sqrt([f32] x) {
+  if(x <= 0.0) {
+    return(0.0)
+  }
+  [mut] v{x}
+  [mut] scale{1.0}
+  for([i32 mut] i{0}; i < 64; ++i) {
+    if(v >= 4.0) {
+      v = v * 0.25
+      scale = scale * 2.0
+    } else {
+      if(v < 0.25) {
+        v = v * 4.0
+        scale = scale * 0.5
+      } else {
+        i = 64
+      }
+    }
+  }
+  [mut] g{0.5 * (v + 1.0)}
+  g = 0.5 * (g + v / g)
+  g = 0.5 * (g + v / g)
+  g = 0.5 * (g + v / g)
+  g = 0.5 * (g + v / g)
+  return(g * scale)
+}
+
+[public return<f32> effects(none)]
+vec3_length_sq([Vec3] v) {
+  return(v.x * v.x + v.y * v.y + v.z * v.z)
+}
+
+[public return<f32> effects(none)]
+vec3_length([Vec3] v) {
+  return(math_sqrt(v.x * v.x + v.y * v.y + v.z * v.z))
+}
+
+[public return<Vec3> effects(none)]
+vec3_normalize([Vec3] v) {
+  len{math_sqrt(v.x * v.x + v.y * v.y + v.z * v.z)}
+  if(len <= 0.0) {
+    return(v)
+  }
+  inv{1.0 / len}
+  return(Vec3{v.x * inv, v.y * inv, v.z * inv})
+}
+
+[public return<Vec3> effects(none)]
+vec3_hadamard([Vec3] a, [Vec3] b) {
+  return(Vec3{a.x * b.x, a.y * b.y, a.z * b.z})
+}
+
+[public return<Vec3> effects(none)]
+vec3_clamp([Vec3] v, [Vec3] lo, [Vec3] hi) {
+  return(Vec3{
+    /std/math/clamp(v.x, lo.x, hi.x),
+    /std/math/clamp(v.y, lo.y, hi.y),
+    /std/math/clamp(v.z, lo.z, hi.z)
+  })
+}
+
+[public return<bool> effects(none)]
+vec3_near_equal([Vec3] a, [Vec3] b, [f32] eps) {
+  return(
+    /std/math/abs(a.x - b.x) <= eps &&
+    /std/math/abs(a.y - b.y) <= eps &&
+    /std/math/abs(a.z - b.z) <= eps
+  )
+}
+
+[public return<Mat4> effects(none)]
+mat4_identity() {
+  return(Mat4{
+    1.0, 0.0, 0.0, 0.0,
+    0.0, 1.0, 0.0, 0.0,
+    0.0, 0.0, 1.0, 0.0,
+    0.0, 0.0, 0.0, 1.0
+  })
+}
+
+[public return<Mat4> effects(none)]
+mat4_translation([Vec3] t) {
+  return(Mat4{
+    1.0, 0.0, 0.0, t.x,
+    0.0, 1.0, 0.0, t.y,
+    0.0, 0.0, 1.0, t.z,
+    0.0, 0.0, 0.0, 1.0
+  })
+}
+
+[public return<Mat4> effects(none)]
+mat4_scale([Vec3] s) {
+  return(Mat4{
+    s.x, 0.0, 0.0, 0.0,
+    0.0, s.y, 0.0, 0.0,
+    0.0, 0.0, s.z, 0.0,
+    0.0, 0.0, 0.0, 1.0
+  })
+}
+
+[public return<Mat4> effects(none)]
+mat4_rotation_axis_angle([Vec3] axis, [f32] radians) {
+  len{vec3_length(axis)}
+  if(len <= 1.0e-8) {
+    return(mat4_identity())
+  }
+  invLen{1.0 / len}
+  u{axis.mulScalar(invLen)}
+  c{/std/math/cos(radians)}
+  s{/std/math/sin(radians)}
+  ic{1.0 - c}
+  return(Mat4{
+    c + u.x * u.x * ic,       u.x * u.y * ic - u.z * s, u.x * u.z * ic + u.y * s, 0.0,
+    u.y * u.x * ic + u.z * s, c + u.y * u.y * ic,       u.y * u.z * ic - u.x * s, 0.0,
+    u.z * u.x * ic - u.y * s, u.z * u.y * ic + u.x * s, c + u.z * u.z * ic,       0.0,
+    0.0,                      0.0,                      0.0,                      1.0
+  })
+}
+
+[public return<Mat4> effects(none)]
+mat4_trs([Vec3] t, [Quat] r, [Vec3] s) {
+  len{math_sqrt(r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w)}
+  invLen{if(len > 0.0) { 1.0 / len } else { 0.0 }}
+  qx{r.x * invLen}
+  qy{r.y * invLen}
+  qz{r.z * invLen}
+  qw{r.w * invLen}
+  xx{qx * qx}
+  yy{qy * qy}
+  zz{qz * qz}
+  xy{qx * qy}
+  xz{qx * qz}
+  yz{qy * qz}
+  wx{qw * qx}
+  wy{qw * qy}
+  wz{qw * qz}
+  return(Mat4{
+    (1.0 - 2.0 * (yy + zz)) * s.x, (2.0 * (xy - wz)) * s.y,       (2.0 * (xz + wy)) * s.z,       t.x,
+    (2.0 * (xy + wz)) * s.x,       (1.0 - 2.0 * (xx + zz)) * s.y, (2.0 * (yz - wx)) * s.z,       t.y,
+    (2.0 * (xz - wy)) * s.x,       (2.0 * (yz + wx)) * s.y,       (1.0 - 2.0 * (xx + yy)) * s.z, t.z,
+    0.0,                           0.0,                           0.0,                           1.0
+  })
+}
+
+[public return<Mat4> effects(none)]
+mat4_transpose([Mat4] m) {
+  return(Mat4{
+    m.m00, m.m10, m.m20, m.m30,
+    m.m01, m.m11, m.m21, m.m31,
+    m.m02, m.m12, m.m22, m.m32,
+    m.m03, m.m13, m.m23, m.m33
+  })
+}
+
+[public return<f32> effects(none)]
+mat4_get([Mat4] m, [i32] idx) {
+  if(idx == 0) { return(m.m00) }
+  if(idx == 1) { return(m.m01) }
+  if(idx == 2) { return(m.m02) }
+  if(idx == 3) { return(m.m03) }
+  if(idx == 4) { return(m.m10) }
+  if(idx == 5) { return(m.m11) }
+  if(idx == 6) { return(m.m12) }
+  if(idx == 7) { return(m.m13) }
+  if(idx == 8) { return(m.m20) }
+  if(idx == 9) { return(m.m21) }
+  if(idx == 10) { return(m.m22) }
+  if(idx == 11) { return(m.m23) }
+  if(idx == 12) { return(m.m30) }
+  if(idx == 13) { return(m.m31) }
+  if(idx == 14) { return(m.m32) }
+  return(m.m33)
+}
+
+[public return<f32> effects(none)]
+mat4_determinant([Mat4] m) {
+  s0{m.m00 * m.m11 - m.m10 * m.m01}
+  s1{m.m00 * m.m12 - m.m10 * m.m02}
+  s2{m.m00 * m.m13 - m.m10 * m.m03}
+  s3{m.m01 * m.m12 - m.m11 * m.m02}
+  s4{m.m01 * m.m13 - m.m11 * m.m03}
+  s5{m.m02 * m.m13 - m.m12 * m.m03}
+
+  c5{m.m22 * m.m33 - m.m32 * m.m23}
+  c4{m.m21 * m.m33 - m.m31 * m.m23}
+  c3{m.m21 * m.m32 - m.m31 * m.m22}
+  c2{m.m20 * m.m33 - m.m30 * m.m23}
+  c1{m.m20 * m.m32 - m.m30 * m.m22}
+  c0{m.m20 * m.m31 - m.m30 * m.m21}
+
+  return(s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0)
+}
+
+[public return<Maybe<Mat4>> effects(none)]
+mat4_try_inverse([Mat4] m) {
+  s0{m.m00 * m.m11 - m.m10 * m.m01}
+  s1{m.m00 * m.m12 - m.m10 * m.m02}
+  s2{m.m00 * m.m13 - m.m10 * m.m03}
+  s3{m.m01 * m.m12 - m.m11 * m.m02}
+  s4{m.m01 * m.m13 - m.m11 * m.m03}
+  s5{m.m02 * m.m13 - m.m12 * m.m03}
+
+  c5{m.m22 * m.m33 - m.m32 * m.m23}
+  c4{m.m21 * m.m33 - m.m31 * m.m23}
+  c3{m.m21 * m.m32 - m.m31 * m.m22}
+  c2{m.m20 * m.m33 - m.m30 * m.m23}
+  c1{m.m20 * m.m32 - m.m30 * m.m22}
+  c0{m.m20 * m.m31 - m.m30 * m.m21}
+
+  det{s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0}
+  if(/std/math/abs(det) <= 1.0e-12) {
+    return(none<Mat4>())
+  }
+  inv{1.0 / det}
+  return(some<Mat4>(Mat4{
+    ( m.m11 * c5 - m.m12 * c4 + m.m13 * c3) * inv,
+    (-m.m01 * c5 + m.m02 * c4 - m.m03 * c3) * inv,
+    ( m.m31 * s5 - m.m32 * s4 + m.m33 * s3) * inv,
+    (-m.m21 * s5 + m.m22 * s4 - m.m23 * s3) * inv,
+
+    (-m.m10 * c5 + m.m12 * c2 - m.m13 * c1) * inv,
+    ( m.m00 * c5 - m.m02 * c2 + m.m03 * c1) * inv,
+    (-m.m30 * s5 + m.m32 * s2 - m.m33 * s1) * inv,
+    ( m.m20 * s5 - m.m22 * s2 + m.m23 * s1) * inv,
+
+    ( m.m10 * c4 - m.m11 * c2 + m.m13 * c0) * inv,
+    (-m.m00 * c4 + m.m01 * c2 - m.m03 * c0) * inv,
+    ( m.m30 * s4 - m.m31 * s2 + m.m33 * s0) * inv,
+    (-m.m20 * s4 + m.m21 * s2 - m.m23 * s0) * inv,
+
+    (-m.m10 * c3 + m.m11 * c1 - m.m12 * c0) * inv,
+    ( m.m00 * c3 - m.m01 * c1 + m.m02 * c0) * inv,
+    (-m.m30 * s3 + m.m31 * s1 - m.m32 * s0) * inv,
+    ( m.m20 * s3 - m.m21 * s1 + m.m22 * s0) * inv
+  }))
+}
+
+[public return<Mat4> effects(none)]
+mat4_inverse([Mat4] m) {
+  return(mat4_try_inverse(m).unwrapOr(mat4_identity()))
+}
+
+[public return<Vec3> effects(none)]
+mat4_transform_point([Mat4] m, [Vec3] p) {
+  x{m.m00 * p.x + m.m01 * p.y + m.m02 * p.z + m.m03}
+  y{m.m10 * p.x + m.m11 * p.y + m.m12 * p.z + m.m13}
+  z{m.m20 * p.x + m.m21 * p.y + m.m22 * p.z + m.m23}
+  w{m.m30 * p.x + m.m31 * p.y + m.m32 * p.z + m.m33}
+  if(/std/math/abs(w) > 1.0e-8) {
+    invW{1.0 / w}
+    return(Vec3{x * invW, y * invW, z * invW})
+  }
+  return(Vec3{x, y, z})
+}
+
+[public return<Vec3> effects(none)]
+mat4_transform_dir([Mat4] m, [Vec3] d) {
+  return(Vec3{
+    m.m00 * d.x + m.m01 * d.y + m.m02 * d.z,
+    m.m10 * d.x + m.m11 * d.y + m.m12 * d.z,
+    m.m20 * d.x + m.m21 * d.y + m.m22 * d.z
+  })
+}
+
+// Right-handed look-at view matrix (-Z forward in view space).
+[public return<Mat4> effects(none)]
+mat4_look_at([Vec3] eye, [Vec3] target, [Vec3] up) {
+  f{vec3_normalize(target.sub(eye))}
+  s{vec3_normalize(f.cross(up))}
+  u{s.cross(f)}
+  return(Mat4{
+     s.x,  s.y,  s.z, -s.dot(eye),
+     u.x,  u.y,  u.z, -u.dot(eye),
+    -f.x, -f.y, -f.z,  f.dot(eye),
+     0.0,  0.0,  0.0,  1.0
+  })
+}
+
+// Right-handed perspective projection with Metal [0, 1] NDC depth.
+[public return<Mat4> effects(none)]
+mat4_perspective_zo([f32] fovYRad, [f32] aspect, [f32] nearZ, [f32] farZ) {
+  f{1.0 / /std/math/tan(fovYRad * 0.5)}
+  invRange{1.0 / (nearZ - farZ)}
+  return(Mat4{
+    f / aspect, 0.0, 0.0,             0.0,
+    0.0,        f,   0.0,             0.0,
+    0.0,        0.0, farZ * invRange, farZ * nearZ * invRange,
+    0.0,        0.0, -1.0,            0.0
+  })
+}
+
+// Right-handed orthographic projection with Metal [0, 1] NDC depth.
+[public return<Mat4> effects(none)]
+mat4_ortho_zo([f32] left, [f32] right, [f32] bottom, [f32] top, [f32] nearZ, [f32] farZ) {
+  invW{1.0 / (right - left)}
+  invH{1.0 / (top - bottom)}
+  invD{1.0 / (farZ - nearZ)}
+  return(Mat4{
+    2.0 * invW, 0.0,        0.0,   -(right + left) * invW,
+    0.0,        2.0 * invH, 0.0,   -(top + bottom) * invH,
+    0.0,        0.0,        -invD, -nearZ * invD,
+    0.0,        0.0,        0.0,   1.0
+  })
+}
+
+// Projects a world-space point into top-down viewport coordinates (x, y) and [0, 1] NDC depth z.
+[public return<Maybe<Vec3>> effects(none)]
+project_to_screen([Vec3] worldPos, [Mat4] viewProj, [f32] vpX, [f32] vpY, [f32] vpW, [f32] vpH) {
+  clip{viewProj * Vec4{worldPos.x, worldPos.y, worldPos.z, 1.0}}
+  if(clip.w <= 1.0e-6) {
+    return(none<Vec3>())
+  }
+  invW{1.0 / clip.w}
+  ndcX{clip.x * invW}
+  ndcY{clip.y * invW}
+  ndcZ{clip.z * invW}
+  sx{vpX + (ndcX * 0.5 + 0.5) * vpW}
+  sy{vpY + (0.5 - ndcY * 0.5) * vpH}
+  return(some<Vec3>(Vec3{sx, sy, ndcZ}))
+}

@@ -1,0 +1,642 @@
+// PRISM Spectral Core: Hero Wavelengths, CIE 1931 CMFs, Jakob-Hanika RGB->Spectrum
+// upsampling, physical illuminants (CIE D65, Planckian blackbody), and Sellmeier
+// optical glass dispersion catalog.
+//
+// Pure domain module (zero /std/ui/* or FFI imports) so primec --test runs on the VM.
+import /std/math/*
+import /std/simd/*
+import<"../math/mat4.prime">
+
+// Visible spectral integration bounds in nanometers.
+[public return<f32> effects(none)]
+spectral_lambda_min() { return(360.0) }
+
+[public return<f32> effects(none)]
+spectral_lambda_max() { return(830.0) }
+
+[public return<f32> effects(none)]
+spectral_lambda_range() { return(470.0) }
+
+// Deterministic range-reduced exp(x) for f32 (immune to VM libm quirks).
+// exp(x) = 2^k * exp(r), where r = x - k * ln(2), |r| <= ln(2) / 2.
+[public return<f32> effects(none)]
+spectral_exp([f32] x) {
+  if(x > 88.0) {
+    return(1.0e38)
+  }
+  if(x < -88.0) {
+    return(0.0)
+  }
+  [f32] invLn2{1.44269504089}
+  [f32] ln2{0.69314718056}
+  [f32] kf{x * invLn2}
+  [i32 mut] k{0}
+  if(kf >= 0.0) {
+    k = convert<i32>(kf + 0.5)
+  } else {
+    k = convert<i32>(kf - 0.5)
+  }
+  [f32] r{x - convert<f32>(k) * ln2}
+  // Degree-7 Horner polynomial for exp(r) on [-0.347, 0.347] (error < 1e-7).
+  [f32] p{1.0 + r * (1.0 + r * (0.5 + r * (0.166666667 + r * (0.0416666667 + r * (0.00833333333 + r * (0.00138888889 + r * 0.000198412698))))))}
+  [f32 mut] scale{1.0}
+  if(k > 0) {
+    for([i32 mut] i{0}; i < k; ++i) {
+      scale = scale * 2.0
+    }
+  } else {
+    [i32] negK{-k}
+    for([i32 mut] i{0}; i < negK; ++i) {
+      scale = scale * 0.5
+    }
+  }
+  return(p * scale)
+}
+
+[private return<f32> effects(none)]
+frac_01([f32] x) {
+  [f32] f{x - convert<f32>(convert<i32>(x))}
+  if(f < 0.0) {
+    return(f + 1.0)
+  }
+  return(f)
+}
+
+// ---------------------------------------------------------------------------
+// Hero Wavelengths (Wilkie et al. 2014)
+// ---------------------------------------------------------------------------
+
+// Four stratified wavelengths in [360.0, 830.0] nm with per-lane inverse PDF.
+// To integrate over [360, 830] nm: average(f(lambda_k) * invPdf_k) across 4 lanes.
+[public struct]
+HeroWavelengths() {
+  [public F32x4] lambdaNm{F32x4{}}
+  [public F32x4] invPdf{F32x4{}}
+  [public bool] singleHeroDispersed{false}
+}
+
+[public return<HeroWavelengths> effects(none)]
+sample_hero_wavelengths([f32] u) {
+  [f32] lo{spectral_lambda_min()}
+  [f32] span{spectral_lambda_range()}
+  [f32] u0{frac_01(u)}
+  [f32] u1{frac_01(u0 + 0.25)}
+  [f32] u2{frac_01(u0 + 0.50)}
+  [f32] u3{frac_01(u0 + 0.75)}
+  [F32x4] lambdas{F32x4{
+    lo + u0 * span,
+    lo + u1 * span,
+    lo + u2 * span,
+    lo + u3 * span
+  }}
+  [F32x4] invP{f32x4_splat(span)}
+  return(HeroWavelengths{
+    [lambdaNm] lambdas,
+    [invPdf] invP,
+    [singleHeroDispersed] false
+  })
+}
+
+// Collapses hero packet to lane 0 after a dispersive refraction event.
+// Scales lane-0 invPdf by 4.0 and zeros lanes 1..3 so standard 4-lane averaging
+// remains an unbiased estimator of the integral.
+[public return<HeroWavelengths> effects(none)]
+hero_collapse_to_lane0([HeroWavelengths] hw) {
+  if(hw.singleHeroDispersed) {
+    return(hw)
+  }
+  [f32] l0{hw.lambdaNm.x}
+  return(HeroWavelengths{
+    [lambdaNm] F32x4{l0, l0, l0, l0},
+    [invPdf] F32x4{hw.invPdf.x * 4.0, 0.0, 0.0, 0.0},
+    [singleHeroDispersed] true
+  })
+}
+
+// ---------------------------------------------------------------------------
+// CIE 1931 2-degree Color Matching Functions (Wyman-Sloan-Shirley 2013 fit)
+// ---------------------------------------------------------------------------
+
+[public return<Vec3> effects(none)]
+cie_xyz_at_nm([f32] lambdaNm) {
+  if(lambdaNm < 360.0 || lambdaNm > 830.0) {
+    return(Vec3{0.0, 0.0, 0.0})
+  }
+  // X lobes
+  [f32] xt1{(lambdaNm - 442.0) * (if(lambdaNm < 442.0) { 0.0624 } else { 0.0374 })}
+  [f32] xt2{(lambdaNm - 599.8) * (if(lambdaNm < 599.8) { 0.0264 } else { 0.0323 })}
+  [f32] xt3{(lambdaNm - 501.1) * (if(lambdaNm < 501.1) { 0.0490 } else { 0.0382 })}
+  [f32] x{
+    0.362 * spectral_exp(-0.5 * xt1 * xt1) +
+    1.056 * spectral_exp(-0.5 * xt2 * xt2) -
+    0.065 * spectral_exp(-0.5 * xt3 * xt3)
+  }
+
+  // Y lobes
+  [f32] yt1{(lambdaNm - 568.8) * (if(lambdaNm < 568.8) { 0.0213 } else { 0.0247 })}
+  [f32] yt2{(lambdaNm - 530.9) * (if(lambdaNm < 530.9) { 0.0613 } else { 0.0322 })}
+  [f32] y{
+    0.821 * spectral_exp(-0.5 * yt1 * yt1) +
+    0.286 * spectral_exp(-0.5 * yt2 * yt2)
+  }
+
+  // Z lobes
+  [f32] zt1{(lambdaNm - 437.0) * (if(lambdaNm < 437.0) { 0.0845 } else { 0.0278 })}
+  [f32] zt2{(lambdaNm - 459.0) * (if(lambdaNm < 459.0) { 0.0385 } else { 0.0725 })}
+  [f32] z{
+    1.217 * spectral_exp(-0.5 * zt1 * zt1) +
+    0.681 * spectral_exp(-0.5 * zt2 * zt2)
+  }
+
+  return(Vec3{
+    /std/math/max(0.0, x),
+    /std/math/max(0.0, y),
+    /std/math/max(0.0, z)
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Physical Spectral Illuminants
+// ---------------------------------------------------------------------------
+
+// Tabulated CIE Standard Illuminant D65 (360..830 nm at 10 nm spacing, normalized to 100 at 560 nm).
+[private return<f32> effects(none)]
+cie_d65_table_value([i32] idx) {
+  if(idx <= 0)  { return(46.6383) } // 360
+  if(idx == 1)  { return(52.0891) } // 370
+  if(idx == 2)  { return(49.9755) } // 380
+  if(idx == 3)  { return(54.6482) } // 390
+  if(idx == 4)  { return(82.7549) } // 400
+  if(idx == 5)  { return(91.4860) } // 410
+  if(idx == 6)  { return(93.4318) } // 420
+  if(idx == 7)  { return(86.6823) } // 430
+  if(idx == 8)  { return(104.8650) } // 440
+  if(idx == 9)  { return(117.0080) } // 450
+  if(idx == 10) { return(117.8120) } // 460
+  if(idx == 11) { return(114.8610) } // 470
+  if(idx == 12) { return(115.9230) } // 480
+  if(idx == 13) { return(108.8110) } // 490
+  if(idx == 14) { return(109.3540) } // 500
+  if(idx == 15) { return(107.8020) } // 510
+  if(idx == 16) { return(104.7900) } // 520
+  if(idx == 17) { return(107.6890) } // 530
+  if(idx == 18) { return(104.4050) } // 540
+  if(idx == 19) { return(104.0460) } // 550
+  if(idx == 20) { return(100.0000) } // 560
+  if(idx == 21) { return(96.3342) } // 570
+  if(idx == 22) { return(95.7880) } // 580
+  if(idx == 23) { return(88.6856) } // 590
+  if(idx == 24) { return(90.0062) } // 600
+  if(idx == 25) { return(89.5991) } // 610
+  if(idx == 26) { return(87.6987) } // 620
+  if(idx == 27) { return(83.2886) } // 630
+  if(idx == 28) { return(83.6992) } // 640
+  if(idx == 29) { return(80.0268) } // 650
+  if(idx == 30) { return(80.2146) } // 660
+  if(idx == 31) { return(82.2778) } // 670
+  if(idx == 32) { return(78.2842) } // 680
+  if(idx == 33) { return(69.7213) } // 690
+  if(idx == 34) { return(71.6091) } // 700
+  if(idx == 35) { return(74.3490) } // 710
+  if(idx == 36) { return(61.6040) } // 720
+  if(idx == 37) { return(69.8856) } // 730
+  if(idx == 38) { return(75.0870) } // 740
+  if(idx == 39) { return(63.5927) } // 750
+  if(idx == 40) { return(46.4182) } // 760
+  if(idx == 41) { return(66.8054) } // 770
+  if(idx == 42) { return(63.3828) } // 780
+  if(idx == 43) { return(64.3040) } // 790
+  if(idx == 44) { return(59.4519) } // 800
+  if(idx == 45) { return(51.9590) } // 810
+  if(idx == 46) { return(57.4406) } // 820
+  return(60.3125) // 830 (idx 47)
+}
+
+// Relative spectral power distribution of CIE D65 (linearly interpolated over 360..830 nm).
+[public return<f32> effects(none)]
+cie_d65_at_nm([f32] lambdaNm) {
+  if(lambdaNm < 360.0 || lambdaNm > 830.0) {
+    return(0.0)
+  }
+  [f32] pos{(lambdaNm - 360.0) * 0.1}
+  [i32] idx{convert<i32>(pos)}
+  if(idx >= 47) {
+    return(cie_d65_table_value(47))
+  }
+  [f32] t{pos - convert<f32>(idx)}
+  [f32] v0{cie_d65_table_value(idx)}
+  [f32] v1{cie_d65_table_value(idx + 1)}
+  return(v0 + (v1 - v0) * t)
+}
+
+// Computes the normalization integral sum(D65(lam) * yBar(lam) * dlam) so white under D65 has Y = 1.0.
+[public return<f32> effects(none)]
+cie_d65_y_norm() {
+  [f32 mut] sumY{0.0}
+  [f32] step{5.0}
+  for([i32 mut] i{0}; i < 94; ++i) {
+    [f32] lam{360.0 + (convert<f32>(i) + 0.5) * step}
+    [Vec3] cmf{cie_xyz_at_nm(lam)}
+    sumY = sumY + cie_d65_at_nm(lam) * cmf.y * step
+  }
+  return(sumY)
+}
+
+// Spectral radiance of a Planckian blackbody in W / (sr * m^2 * nm) at tempK (Kelvin).
+[public return<f32> effects(none)]
+blackbody_radiance_at_nm([f32] lambdaNm, [f32] tempK) {
+  if(lambdaNm <= 0.0 || tempK <= 0.0) {
+    return(0.0)
+  }
+  [f32] lamUm{lambdaNm * 0.001}
+  [f32] x{14387.7688 / (lamUm * tempK)}
+  if(x > 80.0) {
+    return(0.0)
+  }
+  [f32] denom{spectral_exp(x) - 1.0}
+  if(denom <= 0.0) {
+    return(0.0)
+  }
+  [f32] u2{lamUm * lamUm}
+  [f32] u5{u2 * u2 * lamUm}
+  // 2*h*c^2 / (1e-30 * 1e9) = 1.19104297e5 W / (sr * m^2 * nm) when wavelength is in micrometers.
+  return(1.19104297e5 / (u5 * denom))
+}
+
+// ---------------------------------------------------------------------------
+// Spectral Integration & Color Space Conversions
+// ---------------------------------------------------------------------------
+
+// Integrates a 4-lane spectral sample packet against CIE 1931 CMFs (unnormalized).
+[public return<Vec3> effects(none)]
+spectrum_to_xyz_unnormalized([HeroWavelengths] hw, [F32x4] values) {
+  [Vec3 mut] acc{Vec3{0.0, 0.0, 0.0}}
+  for([i32 mut] k{0}; k < 4; ++k) {
+    [f32] w{values.get(k) * hw.invPdf.get(k)}
+    if(w != 0.0) {
+      [Vec3] cmf{cie_xyz_at_nm(hw.lambdaNm.get(k))}
+      acc = acc.add(cmf.mulScalar(w))
+    }
+  }
+  return(acc.mulScalar(0.25))
+}
+
+// Integrates a 4-lane spectral sample packet normalized by the CIE D65 Y integral.
+[public return<Vec3> effects(none)]
+spectrum_to_xyz([HeroWavelengths] hw, [F32x4] values) {
+  [f32] invY{1.0 / cie_d65_y_norm()}
+  return(spectrum_to_xyz_unnormalized(hw, values).mulScalar(invY))
+}
+
+// CIE XYZ (D65) -> Linear sRGB (IEC 61966-2-1).
+[public return<Vec3> effects(none)]
+xyz_to_linear_srgb([Vec3] xyz) {
+  return(Vec3{
+     3.2404542 * xyz.x - 1.5371385 * xyz.y - 0.4985314 * xyz.z,
+    -0.9692660 * xyz.x + 1.8760108 * xyz.y + 0.0415560 * xyz.z,
+     0.0556434 * xyz.x - 0.2040259 * xyz.y + 1.0572252 * xyz.z
+  })
+}
+
+// Linear sRGB -> CIE XYZ (D65).
+[public return<Vec3> effects(none)]
+linear_srgb_to_xyz([Vec3] rgb) {
+  return(Vec3{
+    0.4124564 * rgb.x + 0.3575761 * rgb.y + 0.1804375 * rgb.z,
+    0.2126729 * rgb.x + 0.7151522 * rgb.y + 0.0721750 * rgb.z,
+    0.0193339 * rgb.x + 0.1191920 * rgb.y + 0.9503041 * rgb.z
+  })
+}
+
+// CIE XYZ (D65) -> ACEScg (AP1, Bradford-adapted D65 -> D60).
+[public return<Vec3> effects(none)]
+xyz_to_acescg([Vec3] xyz) {
+  return(Vec3{
+     1.6410234 * xyz.x - 0.3248033 * xyz.y - 0.2364247 * xyz.z,
+    -0.6636629 * xyz.x + 1.6153316 * xyz.y + 0.0167563 * xyz.z,
+     0.0117219 * xyz.x - 0.0082844 * xyz.y + 0.9883949 * xyz.z
+  })
+}
+
+// ACEScg (AP1) -> CIE XYZ (D65, Bradford-adapted D60 -> D65).
+[public return<Vec3> effects(none)]
+acescg_to_xyz([Vec3] rgb) {
+  return(Vec3{
+    0.6624542 * rgb.x + 0.1340042 * rgb.y + 0.1561877 * rgb.z,
+    0.2722287 * rgb.x + 0.6740818 * rgb.y + 0.0536895 * rgb.z,
+   -0.0055746 * rgb.x + 0.0040607 * rgb.y + 1.0103391 * rgb.z
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Jakob-Hanika RGB-to-Spectrum Upsampling
+// ---------------------------------------------------------------------------
+
+// Quadratic sigmoid polynomial coefficients:
+//   x = (c0 * lambdaNm + c1) * lambdaNm + c2
+//   S(lambdaNm) = 0.5 + x / (2 * sqrt(1 + x^2))
+[public struct]
+Rgb2SpecCoeffs() {
+  [public f32] c0{0.0}
+  [public f32] c1{0.0}
+  [public f32] c2{0.0}
+}
+
+[public return<f32> effects(none)]
+eval_jakob_hanika([Rgb2SpecCoeffs] c, [f32] lambdaNm) {
+  [f32] x{(c.c0 * lambdaNm + c.c1) * lambdaNm + c.c2}
+  if(x >= 1.0e4) {
+    return(1.0)
+  }
+  if(x <= -1.0e4) {
+    return(0.0)
+  }
+  [f32] s{0.5 + x / (2.0 * math_sqrt(1.0 + x * x))}
+  return(/std/math/clamp(s, 0.0, 1.0))
+}
+
+[public return<F32x4> effects(none)]
+eval_jakob_hanika_f32x4([Rgb2SpecCoeffs] c, [F32x4] lambdaNm) {
+  return(F32x4{
+    eval_jakob_hanika(c, lambdaNm.x),
+    eval_jakob_hanika(c, lambdaNm.y),
+    eval_jakob_hanika(c, lambdaNm.z),
+    eval_jakob_hanika(c, lambdaNm.w)
+  })
+}
+
+// Evaluates the linear sRGB color produced by integrating a Jakob-Hanika spectrum
+// under CIE D65 over [360, 830] nm using a 47-bin midpoint rule (10 nm spacing).
+[private return<Vec3> effects(none)]
+jh_eval_linear_srgb([Rgb2SpecCoeffs] c, [f32] invNormY) {
+  [Vec3 mut] xyz{Vec3{0.0, 0.0, 0.0}}
+  [f32] step{10.0}
+  for([i32 mut] i{0}; i < 47; ++i) {
+    [f32] lam{365.0 + convert<f32>(i) * step}
+    [f32] ref{eval_jakob_hanika(c, lam)}
+    [f32] d65{cie_d65_at_nm(lam)}
+    [Vec3] cmf{cie_xyz_at_nm(lam)}
+    xyz = xyz.add(cmf.mulScalar(ref * d65 * step * invNormY))
+  }
+  return(xyz_to_linear_srgb(xyz))
+}
+
+// Solves a 3x3 linear system A * x = b via Gaussian elimination with partial pivoting.
+[private return<Vec3> effects(none)]
+solve_3x3([f32] a00, [f32] a01, [f32] a02,
+          [f32] a10, [f32] a11, [f32] a12,
+          [f32] a20, [f32] a21, [f32] a22,
+          [f32] b0,  [f32] b1,  [f32] b2) {
+  [f32 mut] m00{a00} [f32 mut] m01{a01} [f32 mut] m02{a02} [f32 mut] r0{b0}
+  [f32 mut] m10{a10} [f32 mut] m11{a11} [f32 mut] m12{a12} [f32 mut] r1{b1}
+  [f32 mut] m20{a20} [f32 mut] m21{a21} [f32 mut] m22{a22} [f32 mut] r2{b2}
+
+  // Pivot row 0
+  if(/std/math/abs(m10) > /std/math/abs(m00) && /std/math/abs(m10) >= /std/math/abs(m20)) {
+    [f32] t0{m00} [f32] t1{m01} [f32] t2{m02} [f32] tr{r0}
+    m00 = m10 m01 = m11 m02 = m12 r0 = r1
+    m10 = t0  m11 = t1  m12 = t2  r1 = tr
+  } else {
+    if(/std/math/abs(m20) > /std/math/abs(m00)) {
+      [f32] t0{m00} [f32] t1{m01} [f32] t2{m02} [f32] tr{r0}
+      m00 = m20 m01 = m21 m02 = m22 r0 = r2
+      m20 = t0  m21 = t1  m22 = t2  r2 = tr
+    }
+  }
+  if(/std/math/abs(m00) < 1.0e-12) {
+    return(Vec3{0.0, 0.0, 0.0})
+  }
+  [f32] f10{m10 / m00}
+  m11 = m11 - f10 * m01
+  m12 = m12 - f10 * m02
+  r1 = r1 - f10 * r0
+  [f32] f20{m20 / m00}
+  m21 = m21 - f20 * m01
+  m22 = m22 - f20 * m02
+  r2 = r2 - f20 * r0
+
+  // Pivot row 1
+  if(/std/math/abs(m21) > /std/math/abs(m11)) {
+    [f32] t1{m11} [f32] t2{m12} [f32] tr{r1}
+    m11 = m21 m12 = m22 r1 = r2
+    m21 = t1  m22 = t2  r2 = tr
+  }
+  if(/std/math/abs(m11) < 1.0e-12) {
+    return(Vec3{0.0, 0.0, 0.0})
+  }
+  [f32] f21{m21 / m11}
+  m22 = m22 - f21 * m12
+  r2 = r2 - f21 * r1
+  if(/std/math/abs(m22) < 1.0e-12) {
+    return(Vec3{0.0, 0.0, 0.0})
+  }
+
+  [f32] x2{r2 / m22}
+  [f32] x1{(r1 - m12 * x2) / m11}
+  [f32] x0{(r0 - m01 * x1 - m02 * x2) / m00}
+  return(Vec3{x0, x1, x2})
+}
+
+// Converts a linear sRGB reflectance color in [0, 1]^3 to smooth Jakob-Hanika
+// sigmoid-polynomial coefficients whose D65 spectral integral matches linearRgb.
+// Uses normalized wavelength u = (lam - 550) / 100 during Levenberg-Marquardt
+// optimization for excellent conditioning, then transforms back to lambdaNm.
+[public return<Rgb2SpecCoeffs> effects(none)]
+rgb_to_spec_coeffs([Vec3] linearRgb) {
+  [f32] tr{/std/math/clamp(linearRgb.x, 0.0, 1.0)}
+  [f32] tg{/std/math/clamp(linearRgb.y, 0.0, 1.0)}
+  [f32] tb{/std/math/clamp(linearRgb.z, 0.0, 1.0)}
+  [Vec3] target{Vec3{tr, tg, tb}}
+
+  // Fast exact analytic solution for achromatic neutrals.
+  if(/std/math/abs(tr - tg) < 1.0e-6 && /std/math/abs(tg - tb) < 1.0e-6) {
+    if(tr <= 1.0e-6) {
+      return(Rgb2SpecCoeffs{0.0, 0.0, -1.0e4})
+    }
+    if(tr >= 1.0 - 1.0e-6) {
+      return(Rgb2SpecCoeffs{0.0, 0.0, 1.0e4})
+    }
+    [f32] z{(2.0 * tr - 1.0) / (2.0 * math_sqrt(tr * (1.0 - tr)))}
+    return(Rgb2SpecCoeffs{0.0, 0.0, z})
+  }
+
+  // Work in shifted/scaled polynomial coordinates: x = a0 * u^2 + a1 * u + a2,
+  // where u = (lam - 550.0) * 0.01 (so [360..830] nm -> [-1.9..2.8]).
+  [f32] lum{0.2126729 * tr + 0.7151522 * tg + 0.0721750 * tb}
+  [f32] lumC{/std/math/clamp(lum, 0.01, 0.99)}
+  [f32 mut] a0{0.0}
+  [f32 mut] a1{0.0}
+  [f32 mut] a2{(2.0 * lumC - 1.0) / (2.0 * math_sqrt(lumC * (1.0 - lumC)))}
+
+  [f32] invNormY{1.0 / cie_d65_y_norm()}
+  [f32 mut] damping{1.0e-3}
+  [f32] step{10.0}
+
+  // Compute initial error.
+  [f32 mut] prevErr{1.0e9}
+  [Vec3 mut] rgbCur{Vec3{0.0, 0.0, 0.0}}
+  for([i32 mut] iter{0}; iter < 24; ++iter) {
+    // Accumulate spectral integral and analytic Jacobian d(rgb)/d(a0, a1, a2).
+    [Vec3 mut] xyz{Vec3{0.0, 0.0, 0.0}}
+    [Vec3 mut] dxyz0{Vec3{0.0, 0.0, 0.0}}
+    [Vec3 mut] dxyz1{Vec3{0.0, 0.0, 0.0}}
+    [Vec3 mut] dxyz2{Vec3{0.0, 0.0, 0.0}}
+
+    for([i32 mut] i{0}; i < 47; ++i) {
+      [f32] lam{365.0 + convert<f32>(i) * step}
+      [f32] u{(lam - 550.0) * 0.01}
+      [f32] u2{u * u}
+      [f32] x{(a0 * u + a1) * u + a2}
+      [f32 mut] s{0.5}
+      [f32 mut] ds{0.5}
+      if(x >= 1.0e4) {
+        s = 1.0
+        ds = 0.0
+      } else {
+        if(x <= -1.0e4) {
+          s = 0.0
+          ds = 0.0
+        } else {
+          [f32] onePlusX2{1.0 + x * x}
+          [f32] root{math_sqrt(onePlusX2)}
+          s = 0.5 + x / (2.0 * root)
+          ds = 0.5 / (onePlusX2 * root)
+        }
+      }
+      [f32] w{cie_d65_at_nm(lam) * step * invNormY}
+      [Vec3] cmf{cie_xyz_at_nm(lam)}
+      xyz = xyz.add(cmf.mulScalar(s * w))
+      [f32] dw{ds * w}
+      dxyz0 = dxyz0.add(cmf.mulScalar(dw * u2))
+      dxyz1 = dxyz1.add(cmf.mulScalar(dw * u))
+      dxyz2 = dxyz2.add(cmf.mulScalar(dw))
+    }
+
+    rgbCur = xyz_to_linear_srgb(xyz)
+    [Vec3] res{rgbCur.sub(target)}
+    [f32] err{res.x * res.x + res.y * res.y + res.z * res.z}
+    if(err < 1.0e-8) {
+      iter = 24
+    } else {
+      [Vec3] j0{xyz_to_linear_srgb(dxyz0)}
+      [Vec3] j1{xyz_to_linear_srgb(dxyz1)}
+      [Vec3] j2{xyz_to_linear_srgb(dxyz2)}
+
+      // Normal equations: (J^T J + damping * I) * delta = -J^T * res
+      [f32] h00{j0.dot(j0) + damping}
+      [f32] h01{j0.dot(j1)}
+      [f32] h02{j0.dot(j2)}
+      [f32] h11{j1.dot(j1) + damping}
+      [f32] h12{j1.dot(j2)}
+      [f32] h22{j2.dot(j2) + damping}
+      [f32] g0{-j0.dot(res)}
+      [f32] g1{-j1.dot(res)}
+      [f32] g2{-j2.dot(res)}
+
+      [Vec3] delta{solve_3x3(h00, h01, h02, h01, h11, h12, h02, h12, h22, g0, g1, g2)}
+      [f32] na0{a0 + delta.x}
+      [f32] na1{a1 + delta.y}
+      [f32] na2{a2 + delta.z}
+
+      // Evaluate trial step.
+      [f32] c0T{na0 * 0.0001}
+      [f32] c1T{(na1 - 11.0 * na0) * 0.01}
+      [f32] c2T{na2 - 5.5 * na1 + 30.25 * na0}
+      [Vec3] trialRgb{jh_eval_linear_srgb(Rgb2SpecCoeffs{c0T, c1T, c2T}, invNormY)}
+      [Vec3] trialRes{trialRgb.sub(target)}
+      [f32] trialErr{trialRes.x * trialRes.x + trialRes.y * trialRes.y + trialRes.z * trialRes.z}
+
+      if(trialErr < err) {
+        a0 = /std/math/clamp(na0, -50.0, 50.0)
+        a1 = /std/math/clamp(na1, -50.0, 50.0)
+        a2 = /std/math/clamp(na2, -80.0, 80.0)
+        prevErr = trialErr
+        damping = /std/math/max(1.0e-7, damping * 0.35)
+      } else {
+        prevErr = err
+        damping = /std/math/min(1.0e4, damping * 4.0)
+      }
+      if(prevErr < 1.0e-8) {
+        iter = 24
+      }
+    }
+  }
+
+  // Convert polynomial from u = (lam - 550) * 0.01 back to lam in nm:
+  //   a0 * (lam - 550)^2 * 1e-4 + a1 * (lam - 550) * 1e-2 + a2
+  //   = (a0 * 1e-4) * lam^2 + ((a1 - 11 * a0) * 1e-2) * lam + (a2 - 5.5 * a1 + 30.25 * a0)
+  return(Rgb2SpecCoeffs{
+    [c0] a0 * 0.0001,
+    [c1] (a1 - 11.0 * a0) * 0.01,
+    [c2] a2 - 5.5 * a1 + 30.25 * a0
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Sellmeier / Cauchy Optical Glass Dispersion Catalog
+// ---------------------------------------------------------------------------
+
+[public enum]
+GlassPreset() {
+  bk7 = 0i32
+  sf11
+  fusedSilica
+  diamond
+  water
+  crown
+  flint
+}
+
+[private return<f32> effects(none)]
+sellmeier_n([f32] lamUm, [f32] b1, [f32] c1, [f32] b2, [f32] c2, [f32] b3, [f32] c3) {
+  [f32] l2{lamUm * lamUm}
+  [f32 mut] n2{1.0}
+  if(b1 != 0.0) { n2 = n2 + (b1 * l2) / (l2 - c1) }
+  if(b2 != 0.0) { n2 = n2 + (b2 * l2) / (l2 - c2) }
+  if(b3 != 0.0) { n2 = n2 + (b3 * l2) / (l2 - c3) }
+  return(math_sqrt(/std/math/max(1.0, n2)))
+}
+
+// Refractive index n(lambdaNm) for the given optical material preset.
+[public return<f32> effects(none)]
+glass_ior_at_nm([GlassPreset] g, [f32] lambdaNm) {
+  [f32] lamNm{/std/math/clamp(lambdaNm, 300.0, 2000.0)}
+  [f32] u{lamNm * 0.001}
+  if(g == GlassPreset.bk7) {
+    // Schott N-BK7 (n_d ≈ 1.5168, V_d ≈ 64.17)
+    return(sellmeier_n(u, 1.03961212, 0.00600069867, 0.231792344, 0.0200179144, 1.01046945, 103.560653))
+  }
+  if(g == GlassPreset.sf11) {
+    // Schott SF11 dense flint (n_d ≈ 1.7847, V_d ≈ 25.76)
+    return(sellmeier_n(u, 1.73759695, 0.013188707, 0.313747346, 0.0623068142, 1.89878101, 155.23629))
+  }
+  if(g == GlassPreset.fusedSilica) {
+    // Fused silica, Malitson 1965 (n_d ≈ 1.4585, V_d ≈ 67.82)
+    return(sellmeier_n(u, 0.6961663, 0.00467914826, 0.4079426, 0.0135120631, 0.8974794, 97.9340025))
+  }
+  if(g == GlassPreset.diamond) {
+    // Diamond, Peter 1923 (n_d ≈ 2.4175, V_d ≈ 55.3)
+    return(sellmeier_n(u, 0.3306, 0.030625, 4.3356, 0.011236, 0.0, 0.0))
+  }
+  if(g == GlassPreset.water) {
+    // Liquid water at 20 C, Cauchy fit (n_d ≈ 1.3330)
+    [f32] l2{u * u}
+    return(1.3242 + 0.003046 / l2)
+  }
+  if(g == GlassPreset.crown) {
+    // Schott K5 crown glass (n_d ≈ 1.5190)
+    return(sellmeier_n(u, 1.15226755, 0.0072719164, 0.123523285, 0.0246007016, 0.903819937, 102.775313))
+  }
+  // GlassPreset.flint — Schott F2 flint glass (n_d ≈ 1.6200, V_d ≈ 36.37)
+  return(sellmeier_n(u, 1.34533359, 0.00997743871, 0.209073176, 0.0470450767, 0.937357162, 111.886764))
+}
+
+[public return<F32x4> effects(none)]
+glass_ior_f32x4([GlassPreset] g, [F32x4] lambdaNm) {
+  return(F32x4{
+    glass_ior_at_nm(g, lambdaNm.x),
+    glass_ior_at_nm(g, lambdaNm.y),
+    glass_ior_at_nm(g, lambdaNm.z),
+    glass_ior_at_nm(g, lambdaNm.w)
+  })
+}

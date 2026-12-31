@@ -1,0 +1,55 @@
+// VM unit tests for PRISM bidirectional spectral caustic dispersion & Newton glass prism.
+import /std/collections/*
+import /std/math/*
+import /std/simd/*
+import /std/test/*
+import<"../../src/math/mat4.prime">
+import<"../../src/render/spectrum.prime">
+import<"../../src/render/film_color.prime">
+import<"../../src/render/integrator_wavefront.prime">
+import<"../../src/render/prism_caustics.prime">
+
+[test effects(heap_alloc)]
+newton_prism_disperses_spectrum_on_screen() {
+  [RenderScene] sc{build_newton_prism_scene()}
+  [CollimatedBeam] beam{newton_prism_default_beam()}
+  [RenderFilm mut] film{film_new(48, 32)}
+  // Seed unit pixel weights so additive caustic splats normalize cleanly.
+  for([i32 mut] i{0}; i < 48 * 32; ++i) {
+    film.weightSum[i] = 1.0
+  }
+  [i32] hits{trace_spectral_caustic_beam(sc, beam, film, 2000, 42u64)}
+  // Significant fraction of collimated beam rays must refract cleanly through BOTH faces
+  // of the SF11 prism and hit the projection screen without TIR trap!
+  check(hits > 200)
+
+  // Verify the dispersed spectrum spans chromatic red, green, and blue peaks at distinct positions!
+  [f32 mut] maxR{0.0} [f32 mut] maxG{0.0} [f32 mut] maxB{0.0}
+  [f32 mut] sumRx{0.0} [f32 mut] sumRw{0.0}
+  [f32 mut] sumBx{0.0} [f32 mut] sumBw{0.0}
+  for([i32 mut] y{0}; y < 32; ++y) {
+    for([i32 mut] x{0}; x < 48; ++x) {
+      [i32] idx{y * 48 + x}
+      [f32] r{film.causticR[idx]}
+      [f32] g{film.causticG[idx]}
+      [f32] b{film.causticB[idx]}
+      if(r > maxR) { maxR = r }
+      if(g > maxG) { maxG = g }
+      if(b > maxB) { maxB = b }
+      // Focus on pure red-dominant vs blue-dominant pixels on the right-hand screen (x >= 26)
+      if(x >= 26) {
+        if(r > b * 1.4 && r > 0.01) { sumRx = sumRx + convert<f32>(x) * r; sumRw = sumRw + r }
+        if(b > r * 1.4 && b > 0.01) { sumBx = sumBx + convert<f32>(x) * b; sumBw = sumBw + b }
+      }
+    }
+  }
+  check(maxR > 0.05)
+  check(maxG > 0.05)
+  check(maxB > 0.05)
+  check(sumRw > 0.0)
+  check(sumBw > 0.0)
+  // Blue bends more sharply than red in SF11 flint glass -> distinct spatial centroids on screen!
+  [f32] redCentroidX{sumRx / sumRw}
+  [f32] blueCentroidX{sumBx / sumBw}
+  check(/std/math/abs(redCentroidX - blueCentroidX) > 1.5)
+}

@@ -1,0 +1,160 @@
+// Unit tests for src/render/wave_ray.prime
+// (PRISM Wave-Optical Rays, Free-Space Diffraction & Structural Iridescence).
+import /std/test/*
+import /std/math/*
+import /std/simd/*
+import<"../../src/render/wave_ray.prime">
+
+[private return<bool> effects(none)]
+near([f32] a, [f32] b, [f32] eps) {
+  return(/std/math/abs(a - b) <= eps)
+}
+
+[test effects(none)]
+wave_ray_paraxial_propagation() {
+  [WaveRayPacket] r0{wave_ray_make(
+    Vec3{0.0, 0.0, 0.0},
+    Vec3{0.0, 0.0, 1.0},
+    0.0, 100.0, 0.0,
+    1.0e-5, // 10 um coherence radius
+    0.0     // collimated (flat wavefront)
+  )}
+  [WaveRayPacket] r1{wave_ray_propagate(r0, 1.0)}
+  check(near(r1.origin.z, 1.0, 1.0e-5))
+  check(near(r1.opticalPathLen, 1.0, 1.0e-5))
+  // Diffraction spreads spatial coherence radius under propagation.
+  check(r1.coherenceRadius > r0.coherenceRadius)
+
+  // Diverging spherical wave curvature decays as 1 / (R + d).
+  [WaveRayPacket] sph0{wave_ray_make(
+    Vec3{0.0, 0.0, 0.0},
+    Vec3{0.0, 0.0, 1.0},
+    0.0, 100.0, 0.0,
+    1.0e-3,
+    0.5 // R = 2.0
+  )}
+  [WaveRayPacket] sph1{wave_ray_propagate(sph0, 2.0)}
+  // R' = 2.0 + 2.0 = 4.0 => kappa' = 0.25
+  check(near(sph1.phaseCurvature, 0.25, 1.0e-5))
+  check(sph1.coherenceRadius > sph0.coherenceRadius)
+}
+
+[test effects(none)]
+fraunhofer_slit_and_airy_disk_validation() {
+  [f32] pi{3.14159265359}
+  [f32] slitWidthUm{2.0}
+  [f32] lamNm{550.0}
+  [f32] lamUm{lamNm * 0.001}
+
+  // Peak at sinTheta == 0.
+  check(near(fraunhofer_slit_intensity(0.0, slitWidthUm, lamNm), 1.0, 1.0e-5))
+
+  // Single-slit first zero occurs at sinTheta = lambda / w (within 1e-3).
+  [f32] sinZeroSlit{lamUm / slitWidthUm}
+  check(near(fraunhofer_slit_intensity(sinZeroSlit, slitWidthUm, lamNm), 0.0, 1.0e-3))
+
+  // Airy disk peak at sinTheta == 0.
+  [f32] diamUm{4.0}
+  check(near(fraunhofer_airy_intensity(0.0, diamUm, lamNm), 1.0, 1.0e-5))
+
+  // Airy disk first zero occurs at x = pi * D * sinTheta / lambda ~ 3.8317 (J1 root).
+  [f32] xRoot{3.83170597}
+  [f32] sinZeroAiry{xRoot * lamUm / (pi * diamUm)}
+  check(near(fraunhofer_airy_intensity(sinZeroAiry, diamUm, lamNm), 0.0, 1.0e-3))
+  // Verify Bessel J1 itself is near zero at the root.
+  check(near(bessel_j1(xRoot), 0.0, 1.0e-3))
+
+  // Shorter wavelengths diffract narrower than longer wavelengths across 450/550/650 nm.
+  [f32] sinTest{0.12}
+  [f32] slit450{fraunhofer_slit_intensity(sinTest, slitWidthUm, 450.0)}
+  [f32] slit550{fraunhofer_slit_intensity(sinTest, slitWidthUm, 550.0)}
+  [f32] slit650{fraunhofer_slit_intensity(sinTest, slitWidthUm, 650.0)}
+  check(slit450 < slit550)
+  check(slit550 < slit650)
+
+  [f32] airy450{fraunhofer_airy_intensity(0.08, diamUm, 450.0)}
+  [f32] airy550{fraunhofer_airy_intensity(0.08, diamUm, 550.0)}
+  [f32] airy650{fraunhofer_airy_intensity(0.08, diamUm, 650.0)}
+  check(airy450 < airy550)
+  check(airy550 < airy650)
+}
+
+[test effects(none)]
+exact_abeles_bragg_mirror_validation() {
+  [f32] lam0{550.0}
+  [f32] nH{2.3}
+  [f32] nL{1.45}
+  [f32] dH{lam0 / (4.0 * nH)}
+  [f32] dL{lam0 / (4.0 * nL)}
+  [i32] pairs{6}
+
+  // Quarter-wave Bragg stack achieves peak reflectance > 0.98 at 550 nm.
+  [BraggResult] center{eval_bragg_stack_scalar(1.0, nH, nL, dH, dL, pairs, lam0, 1.0, 1.0)}
+  check(center.reflectAvg > 0.98)
+  check(near(center.reflectS + center.transmitS, 1.0, 1.0e-4))
+  check(near(center.reflectP + center.transmitP, 1.0, 1.0e-4))
+  check(near(center.reflectAvg + center.transmitAvg, 1.0, 1.0e-4))
+
+  // Check energy conservation R + T = 1.0000 +/- 1e-4 across angles and wavelengths.
+  [BraggResult] oblique{eval_bragg_stack_scalar(0.6, nH, nL, dH, dL, pairs, 480.0, 1.0, 1.0)}
+  check(near(oblique.reflectS + oblique.transmitS, 1.0, 1.0e-4))
+  check(near(oblique.reflectP + oblique.transmitP, 1.0, 1.0e-4))
+  check(near(oblique.reflectAvg + oblique.transmitAvg, 1.0, 1.0e-4))
+
+  // F32x4 lane check matches scalar evaluation.
+  [F32x4] lams{F32x4{450.0, 500.0, 550.0, 650.0}}
+  [F32x4] rVec{eval_bragg_stack_reflectance_f32x4(1.0, nH, nL, dH, dL, pairs, lams)}
+  check(near(rVec.z, center.reflectAvg, 1.0e-5))
+  check(rVec.z > 0.98)
+
+  // Iridescent blueshift: at oblique incidence (cosThetaI = 0.5), shorter
+  // wavelength (~470 nm) reflects more strongly than the original normal-incidence
+  // peak (550 nm) or red (650 nm).
+  [F32x4] rOblique{eval_bragg_stack_reflectance_f32x4(0.5, nH, nL, dH, dL, pairs, F32x4{450.0, 485.0, 550.0, 650.0})}
+  // At 60 deg (cosI = 0.5), peak shifts blueward below 550 nm.
+  check(rOblique.y > rOblique.w)
+  // Red (650 nm) drops well below the normal-incidence stopband peak.
+  check(rOblique.w < center.reflectAvg)
+  check(rOblique.y > 0.90)
+}
+
+[test effects(none)]
+fsd_edge_diffraction_and_correlated_scatterers() {
+  [Vec3] wi{Vec3{0.0, 0.0, 1.0}}
+  [Vec3] edgeT{Vec3{0.0, 1.0, 0.0}}
+  [f32] coh{8.0}
+
+  // FSD intensity peaks along forward shadow boundary (wo == wi, clearance == 0).
+  [f32] onAxis0{eval_fsd_edge_diffraction(wi, wi, edgeT, 0.0, 550.0, coh)}
+  [f32] onAxisFar{eval_fsd_edge_diffraction(wi, wi, edgeT, 5.0, 550.0, coh)}
+  [Vec3] offAngle{vec3_normalize(Vec3{0.2, 0.0, 1.0})}
+  [f32] offVal{eval_fsd_edge_diffraction(wi, offAngle, edgeT, 0.0, 550.0, coh)}
+  check(onAxis0 > onAxisFar)
+  check(onAxis0 > offVal)
+  check(offVal > 0.0)
+
+  // Sampled FSD ray stays in forward hemisphere with positive PDF and value.
+  [FsdEdgeSample] samp{sample_fsd_edge_diffraction(wi, edgeT, 0.5, 550.0, coh, 0.65, 0.4)}
+  check(samp.dir.dot(wi) > 0.0)
+  check(samp.pdf > 0.0)
+  check(samp.value > 0.0)
+
+  // Correlated scatterer structure factor S(q) -> 1 at large |q|.
+  [f32] radiusUm{1.5}
+  [f32] sLargeQ{structure_factor_percus_yevick_2d(200.0, radiusUm, 0.45)}
+  check(near(sLargeQ, 1.0, 0.05))
+
+  // Zero packing density yields uncorrelated S(q) == 1.0.
+  check(near(structure_factor_percus_yevick_2d(0.0, radiusUm, 0.0), 1.0, 1.0e-5))
+
+  // Higher packing density suppresses forward small-angle scattering (q ~ 0).
+  [f32] sLowPack{structure_factor_percus_yevick_2d(0.0, radiusUm, 0.1)}
+  [f32] sHighPack{structure_factor_percus_yevick_2d(0.0, radiusUm, 0.45)}
+  check(sHighPack < sLowPack)
+  check(sLowPack < 1.0)
+
+  // Full BSDF evaluation is positive and finite above surface.
+  [Vec3] n{Vec3{0.0, 0.0, 1.0}}
+  [f32] bsdfVal{eval_correlated_scatterer_bsdf(Vec3{0.0, 0.0, -1.0}, Vec3{0.1, 0.0, 1.0}, n, 0.5, 0.3, 550.0)}
+  check(bsdfVal > 0.0)
+}

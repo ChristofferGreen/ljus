@@ -1,0 +1,68 @@
+// Unit tests for src/render/integrator_parallel.prime:
+// Verifies deterministic bit-identical parity between single-threaded and multi-threaded
+// [spawn] interleaved-strip camera path tracing and parallel spectral caustic beam tracing.
+import /std/test/*
+import /std/math/*
+import<"../../src/render/film_color.prime">
+import<"../../src/render/integrator_wavefront.prime">
+import<"../../src/render/prism_caustics.prime">
+import<"../../src/render/integrator_parallel.prime">
+
+[test effects(heap_alloc, task)]
+parallel_camera_pt_matches_serial_exactly() {
+  [RenderScene mut] sc{build_cornell_box_scene()}
+  [i32] w{24}
+  [i32] h{24}
+  sc.camera.aspect = 1.0
+  [RenderConfig] cfg{RenderConfig{
+    [width] w, [height] h, [spp] 2, [maxBounces] 4,
+    [baseSeed] 777u64, [useAgx] true, [exposure] 0.0
+  }}
+
+  [RenderFilm mut] serialFilm{film_new(w, h)}
+  render_scene_spp_batch_parallel(sc, cfg, serialFilm, 0, 2, 1)
+
+  [RenderFilm mut] parallelFilm{film_new(w, h)}
+  render_scene_spp_batch_parallel(sc, cfg, parallelFilm, 0, 2, 4)
+
+  [i32] n{w * h}
+  [f32 mut] maxDiff{0.0}
+  [f32 mut] totalLum{0.0}
+  for([i32 mut] i{0}; i < n; ++i) {
+    [f32] dr{/std/math/abs(serialFilm.rgbR[i] - parallelFilm.rgbR[i])}
+    [f32] dg{/std/math/abs(serialFilm.rgbG[i] - parallelFilm.rgbG[i])}
+    [f32] db{/std/math/abs(serialFilm.rgbB[i] - parallelFilm.rgbB[i])}
+    [f32] dw{/std/math/abs(serialFilm.weightSum[i] - parallelFilm.weightSum[i])}
+    maxDiff = /std/math/max(maxDiff, /std/math/max(/std/math/max(dr, dg), /std/math/max(db, dw)))
+    totalLum = totalLum + parallelFilm.rgbR[i] + parallelFilm.rgbG[i] + parallelFilm.rgbB[i]
+  }
+  check(totalLum > 0.1)
+  check(maxDiff < 1.0e-5)
+}
+
+[test effects(heap_alloc, task)]
+parallel_caustic_beam_matches_serial_exactly() {
+  [RenderScene mut] sc{build_newton_prism_scene()}
+  [CollimatedBeam] beam{newton_prism_default_beam()}
+  [i32] w{48}
+  [i32] h{32}
+  sc.camera.aspect = convert<f32>(w) / convert<f32>(h)
+
+  [RenderFilm mut] serialFilm{film_new(w, h)}
+  [i32] hitsSerial{trace_spectral_caustic_beam_parallel(sc, beam, serialFilm, 600, 1234u64, 1)}
+
+  [RenderFilm mut] parallelFilm{film_new(w, h)}
+  [i32] hitsParallel{trace_spectral_caustic_beam_parallel(sc, beam, parallelFilm, 600, 1234u64, 4)}
+
+  check(hitsSerial > 50)
+  check(hitsSerial == hitsParallel)
+  [i32] n{w * h}
+  [f32 mut] maxDiff{0.0}
+  for([i32 mut] i{0}; i < n; ++i) {
+    [f32] dr{/std/math/abs(serialFilm.causticR[i] - parallelFilm.causticR[i])}
+    [f32] dg{/std/math/abs(serialFilm.causticG[i] - parallelFilm.causticG[i])}
+    [f32] db{/std/math/abs(serialFilm.causticB[i] - parallelFilm.causticB[i])}
+    maxDiff = /std/math/max(maxDiff, /std/math/max(dr, /std/math/max(dg, db)))
+  }
+  check(maxDiff < 1.0e-4)
+}

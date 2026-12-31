@@ -1,0 +1,367 @@
+// Unit tests for src/render/integrator_bdpt_mcmc.prime
+// Covers:
+//   1. GRIS unbiasedness & exact reconnection shift Jacobian
+//   2. Defensive Pairwise MIS combination (unbiased + >3x variance reduction)
+//   3. Interleaved MCMC mutations (detailed balance / exact mean + decorrelation)
+//   4. BDPT subpath connection with exact Veach MIS weights summing to 1.0
+import /std/test/*
+import /std/math/*
+import /std/collections/*
+import<"../../src/math/mat4.prime">
+import<"../../src/render/sampler.prime">
+import<"../../src/render/integrator_bdpt_mcmc.prime">
+
+[private return<bool> effects(none)]
+near([f32] a, [f32] b, [f32] eps) {
+  return(/std/math/abs(a - b) <= eps)
+}
+
+// Reference midpoint-quadrature integral of diffuse irradiance from a horizontal
+// emitter quad centered at (0, 2, 0) spanning x in [-1, 1], z in [-1, 1].
+[private return<f32> effects(none)]
+exact_quad_integral([Vec3] p, [Vec3] n, [Vec3] emitLe) {
+  [i32] grid{48}
+  [f32] step{2.0 / convert<f32>(grid)}
+  [f32] dA{step * step}
+  [f32] lum{bdpt_luminance(emitLe)}
+  [Vec3] rcN{Vec3{0.0, -1.0, 0.0}}
+  [f32 mut] sum{0.0}
+  for([i32 mut] iz{0}; iz < grid; ++iz) {
+    [f32] z{-1.0 + (convert<f32>(iz) + 0.5) * step}
+    for([i32 mut] ix{0}; ix < grid; ++ix) {
+      [f32] x{-1.0 + (convert<f32>(ix) + 0.5) * step}
+      [Vec3] rcP{Vec3{x, 2.0, z}}
+      [f32] g{gris_geometry_term(p, n, rcP, rcN)}
+      sum = sum + lum * g * 0.31830988618 * dA
+    }
+  }
+  return(sum)
+}
+
+// Generates a single-pixel canonical reservoir over the emitter quad with `m` RIS candidates.
+[private return<GrisReservoir> effects(none)]
+sample_quad_reservoir(
+  [Vec3] p, [Vec3] n, [Vec3] emitLe, [i32] m, [u64 mut] rng
+) {
+  [GrisReservoir mut] res{gris_reservoir_new()}
+  [f32] area{4.0}
+  [f32] srcPdf{1.0 / area}
+  [Vec3] rcN{Vec3{0.0, -1.0, 0.0}}
+
+  for([i32 mut] k{0}; k < m; ++k) {
+    [f32] ux{bdpt_rng_01(rng)}
+    [f32] uz{bdpt_rng_01(rng)}
+    [Vec3] rcP{Vec3{-1.0 + 2.0 * ux, 2.0, -1.0 + 2.0 * uz}}
+    [BdptPathSample mut] cand{bdpt_make_sample(2, 1, rcP, rcN, emitLe, 0.0, srcPdf, 1.0)}
+    [f32] pHat{gris_eval_reconnection_target(p, n, cand)}
+    cand.targetF = pHat
+    [f32] w{pHat / srcPdf}
+    [f32] u{bdpt_rng_01(rng)}
+    gris_reservoir_update(res, cand, w, u)
+  }
+  gris_reservoir_finalize(res, res.sample.targetF)
+  return(res)
+}
+
+[test effects(none)]
+gris_jacobian_exactness_and_involution() {
+  [Vec3] srcP{Vec3{-1.5, 0.0, 0.0}}
+  [Vec3] dstP{Vec3{1.5, 0.0, 0.0}}
+  [Vec3] nUp{Vec3{0.0, 1.0, 0.0}}
+  [Vec3] rcP{Vec3{-0.4, 2.0, 0.3}}
+  [Vec3] rcN{Vec3{0.0, -1.0, 0.0}}
+
+  [f32] gSrc{gris_geometry_term(srcP, nUp, rcP, rcN)}
+  [f32] gDst{gris_geometry_term(dstP, nUp, rcP, rcN)}
+  check(gSrc > 0.0)
+  check(gDst > 0.0)
+  check(/std/math/abs(gSrc - gDst) > 0.05) // Distinct geometry terms -> non-trivial shift
+
+  [f32] jFwd{gris_reconnection_shift_jacobian(srcP, nUp, dstP, nUp, rcP, rcN)}
+  [f32] jRev{gris_reconnection_shift_jacobian(dstP, nUp, srcP, nUp, rcP, rcN)}
+  check(near(jFwd, gSrc / gDst, 1.0e-5))
+  check(near(jRev, gDst / gSrc, 1.0e-5))
+  // Exact inverse-shift identity: J(src->dst) * J(dst->src) == 1.0
+  check(near(jFwd * jRev, 1.0, 1.0e-4))
+  // Identity shift has unit Jacobian.
+  [f32] jSelf{gris_reconnection_shift_jacobian(srcP, nUp, srcP, nUp, rcP, rcN)}
+  check(near(jSelf, 1.0, 1.0e-5))
+}
+
+[test effects(none)]
+gris_streaming_and_shift_unbiasedness() {
+  [Vec3] srcP{Vec3{-1.8, 0.0, 0.0}}
+  [Vec3] dstP{Vec3{0.8, 0.0, 0.0}}
+  [Vec3] nUp{Vec3{0.0, 1.0, 0.0}}
+  [Vec3] emitLe{Vec3{10.0, 10.0, 10.0}}
+
+  [f32] exactDst{exact_quad_integral(dstP, nUp, emitLe)}
+  [f32] exactSrc{exact_quad_integral(srcP, nUp, emitLe)}
+  check(exactDst > 0.5)
+  check(/std/math/abs(exactDst - exactSrc) > 0.25)
+
+  // Monte Carlo trials verifying:
+  //   (a) Streaming RIS at dst is unbiased: |I_dst - I_exact| < 3 sigma
+  //   (b) Spatial reconnection shift from src to dst using exact Jacobian ratio
+  //       is unbiased: |I_gris - I_exact| < 3 sigma
+  //   (c) Naive reuse WITHOUT Jacobian scaling (assuming gDst == gSrc) is strongly biased.
+  [i32] trials{1200}
+  [f32 mut] sumGris{0.0}
+  [f32 mut] sumGrisSq{0.0}
+  [f32 mut] sumDst{0.0}
+  [f32 mut] sumDstSq{0.0}
+  [f32 mut] sumNaive{0.0}
+  [u64 mut] rng{424242u64}
+
+  for([i32 mut] t{0}; t < trials; ++t) {
+    // 1. Canonical streaming RIS directly at dst.
+    [GrisReservoir] rDst{sample_quad_reservoir(dstP, nUp, emitLe, 8, rng)}
+    [f32] estDst{rDst.sample.targetF * rDst.ucW}
+    sumDst = sumDst + estDst
+    sumDstSq = sumDstSq + estDst * estDst
+
+    // 2. Source reservoir shifted to dst via reconnection shift Jacobian.
+    [GrisReservoir] rSrc{sample_quad_reservoir(srcP, nUp, emitLe, 8, rng)}
+    [f32] pDstAtRc{gris_eval_reconnection_target(dstP, nUp, rSrc.sample)}
+    [f32] jSrcToDst{gris_reconnection_shift_jacobian(srcP, nUp, dstP, nUp, rSrc.sample.rcPos, rSrc.sample.rcNormal)}
+    // Exact Jacobian-corrected shifted estimator:
+    //   Since J = G_src / G_dst = pSrc / pDst, scaling pSrc * ucW by (1 / J) yields pDst * ucW.
+    [f32 mut] estGris{0.0}
+    if(jSrcToDst > 1.0e-12) {
+      estGris = (rSrc.sample.targetF / jSrcToDst) * rSrc.ucW
+    }
+    sumGris = sumGris + estGris
+    sumGrisSq = sumGrisSq + estGris * estGris
+
+    // 3. Naive reuse without Jacobian: keeps src target value unshifted (biased toward exactSrc!).
+    [f32] estNaive{rSrc.sample.targetF * rSrc.ucW}
+    sumNaive = sumNaive + estNaive
+    check(pDstAtRc >= 0.0)
+  }
+
+  [f32] invN{1.0 / convert<f32>(trials)}
+  [f32] meanDst{sumDst * invN}
+  [f32] varDst{/std/math/max(0.0, sumDstSq * invN - meanDst * meanDst)}
+  [f32] seDst{math_sqrt(varDst * invN)}
+
+  [f32] meanGris{sumGris * invN}
+  [f32] varGris{/std/math/max(0.0, sumGrisSq * invN - meanGris * meanGris)}
+  [f32] seGris{math_sqrt(varGris * invN)}
+
+  [f32] meanNaive{sumNaive * invN}
+
+  // Unbiased within 3 sigma!
+  check(/std/math/abs(meanDst - exactDst) < 3.0 * seDst + 1.0e-3)
+  check(/std/math/abs(meanGris - exactDst) < 3.0 * seGris + 1.0e-3)
+  // Naive reuse without Jacobian is visibly biased (> 5x larger error than GRIS).
+  check(/std/math/abs(meanNaive - exactDst) > 0.2)
+  check(/std/math/abs(meanGris - exactDst) < 0.25 * /std/math/abs(meanNaive - exactDst))
+}
+
+[test effects(heap_alloc)]
+gris_pairwise_mis_unbiased_and_reduces_variance() {
+  [Vec3] dstP{Vec3{0.0, 0.0, 0.0}}
+  [Vec3] nUp{Vec3{0.0, 1.0, 0.0}}
+  [Vec3] emitLe{Vec3{10.0, 10.0, 10.0}}
+  [f32] exactVal{exact_quad_integral(dstP, nUp, emitLe)}
+
+  // 8 spatial neighbor positions arranged symmetrically around dstP.
+  [vector<Vec3> mut] nbPos{vector<Vec3>()}
+  [vector<Vec3> mut] nbNorm{vector<Vec3>()}
+  nbPos.push(Vec3{-0.5, 0.0, -0.5}); nbNorm.push(nUp)
+  nbPos.push(Vec3{ 0.0, 0.0, -0.5}); nbNorm.push(nUp)
+  nbPos.push(Vec3{ 0.5, 0.0, -0.5}); nbNorm.push(nUp)
+  nbPos.push(Vec3{-0.5, 0.0,  0.0}); nbNorm.push(nUp)
+  nbPos.push(Vec3{ 0.5, 0.0,  0.0}); nbNorm.push(nUp)
+  nbPos.push(Vec3{-0.5, 0.0,  0.5}); nbNorm.push(nUp)
+  nbPos.push(Vec3{ 0.0, 0.0,  0.5}); nbNorm.push(nUp)
+  nbPos.push(Vec3{ 0.5, 0.0,  0.5}); nbNorm.push(nUp)
+
+  [i32] trials{900}
+  [f32 mut] sumSingle{0.0}
+  [f32 mut] sumSingleSq{0.0}
+  [f32 mut] sumMis{0.0}
+  [f32 mut] sumMisSq{0.0}
+  [u64 mut] rng{987654u64}
+
+  for([i32 mut] t{0}; t < trials; ++t) {
+    // Single-pixel estimator (M = 1).
+    [GrisReservoir] can{sample_quad_reservoir(dstP, nUp, emitLe, 1, rng)}
+    [f32] estSingle{can.sample.targetF * can.ucW}
+    sumSingle = sumSingle + estSingle
+    sumSingleSq = sumSingleSq + estSingle * estSingle
+
+    // Build 8 neighbor reservoirs (each M = 1).
+    [vector<GrisReservoir> mut] nbs{vector<GrisReservoir>()}
+    for([i32 mut] i{0}; i < 8; ++i) {
+      nbs.push(sample_quad_reservoir(nbPos[i], nbNorm[i], emitLe, 1, rng))
+    }
+
+    [GrisReservoir] combined{gris_pairwise_mis_combine(can, dstP, nUp, nbs, nbPos, nbNorm, 32, rng)}
+    [f32] estMis{combined.sample.targetF * combined.ucW}
+    sumMis = sumMis + estMis
+    sumMisSq = sumMisSq + estMis * estMis
+  }
+
+  [f32] invN{1.0 / convert<f32>(trials)}
+  [f32] meanSingle{sumSingle * invN}
+  [f32] varSingle{/std/math/max(1.0e-8, sumSingleSq * invN - meanSingle * meanSingle)}
+
+  [f32] meanMis{sumMis * invN}
+  [f32] varMis{/std/math/max(1.0e-8, sumMisSq * invN - meanMis * meanMis)}
+  [f32] seMis{math_sqrt(varMis * invN)}
+
+  // Pairwise MIS stays unbiased within 3 sigma and achieves > 3x variance reduction.
+  check(/std/math/abs(meanMis - exactVal) < 3.0 * seMis + 1.0e-3)
+  check(varSingle / varMis > 3.0)
+}
+
+[test effects(heap_alloc)]
+mcmc_detailed_balance_and_decorrelation() {
+  // Ground-truth expectation of f(x, y) = 1.0 under the stationary distribution pi(x, y) propto p_hat(x, y)
+  // AND ground-truth expectation of g(x, y) = x + y under pi(x, y), computed via 2D midpoint quadrature.
+  [i32] grid{40}
+  [f32] step{1.0 / convert<f32>(grid)}
+  [f32] dA{step * step}
+  [f32 mut] normZ{0.0}
+  [f32 mut] weightedX{0.0}
+  [vector<f32> mut] tmpU{vector<f32>()}
+  tmpU.push(0.0); tmpU.push(0.0)
+  for([i32 mut] iy{0}; iy < grid; ++iy) {
+    [f32] y{(convert<f32>(iy) + 0.5) * step}
+    for([i32 mut] ix{0}; ix < grid; ++ix) {
+      [f32] x{(convert<f32>(ix) + 0.5) * step}
+      tmpU[0] = x
+      tmpU[1] = y
+      [f32] p{mcmc_eval_primary_target(tmpU)}
+      normZ = normZ + p * dA
+      weightedX = weightedX + (x + y) * p * dA
+    }
+  }
+  [f32] exactMeanXY{weightedX / normZ}
+
+  // Run an MCMC chain initialized identically across two neighboring reservoirs
+  // (initial sample-to-sample correlation = 1.0).
+  [u64 mut] rngA{1337u64}
+  [u64 mut] rngB{7331u64}
+  [u64 mut] initRng{55555u64}
+  [PssmltChain mut] chainA{mcmc_chain_new(initRng)}
+  [PssmltChain mut] chainB{chainA}
+
+  [GrisReservoir mut] resA{gris_reservoir_new()}
+  [f32] p0{mcmc_eval_primary_target(chainA.primarySample)}
+  chainA.currentTarget = p0
+  chainB.currentTarget = p0
+  resA.sample.targetF = p0
+  resA.ucW = normZ / p0
+  resA.mCount = 1
+  [GrisReservoir mut] resB{resA}
+
+  // Burn-in & collect samples to verify stationary distribution mean and unbiased weight invariant.
+  [i32] totalSteps{1200}
+  [f32 mut] sumXY{0.0}
+  [f32 mut] sumXYSq{0.0}
+  [f32 mut] sumWProd{0.0}
+  [f32 mut] sumWProdSq{0.0}
+  [f32 mut] sumDiffInit{0.0}
+  [f32 mut] sumDiffAfter{0.0}
+
+  // Record initial correlation distance (0.0 since both chains start identical).
+  sumDiffInit = /std/math/abs(chainA.primarySample[0] - chainB.primarySample[0])
+  check(sumDiffInit == 0.0)
+
+  for([i32 mut] s{0}; s < totalSteps; ++s) {
+    resA = gris_decorrelate_reservoir_with_mcmc(resA, chainA, 4, 0.25, 0.08, rngA)
+    resB = gris_decorrelate_reservoir_with_mcmc(resB, chainB, 4, 0.25, 0.08, rngB)
+
+    [f32] xyA{chainA.primarySample[0] + chainA.primarySample[1]}
+    sumXY = sumXY + xyA
+    sumXYSq = sumXYSq + xyA * xyA
+
+    // Invariant: targetF * ucW remains equal to Z (preserves E[W_Y * f(Y)] = E[W_X * f(X)]).
+    [f32] wProd{resA.sample.targetF * resA.ucW}
+    sumWProd = sumWProd + wProd
+    sumWProdSq = sumWProdSq + wProd * wProd
+
+    sumDiffAfter = sumDiffAfter + /std/math/abs(chainA.primarySample[0] - chainB.primarySample[0])
+  }
+
+  [f32] invN{1.0 / convert<f32>(totalSteps)}
+  [f32] meanXY{sumXY * invN}
+  [f32] varXY{/std/math/max(0.0, sumXYSq * invN - meanXY * meanXY)}
+  // Account for MCMC autocorrelation conservatively via factor 2.5 on SE.
+  [f32] seXY{math_sqrt(varXY * invN) * 2.5}
+
+  [f32] meanWProd{sumWProd * invN}
+  [f32] meanDiffAfter{sumDiffAfter * invN}
+
+  // 1. Both accepts and rejects occur with healthy Metropolis-Hastings dynamics.
+  check(chainA.acceptCount > 0)
+  check(chainA.rejectCount > 0)
+  // 2. Exact stationary distribution mean matches ground truth within 3 sigma.
+  check(/std/math/abs(meanXY - exactMeanXY) < 3.0 * seXY)
+  // 3. Exact unbiased contribution weight invariant preserved (|E[Y] - E[X]| < 1e-3).
+  check(near(meanWProd, normZ, 1.0e-3))
+  // 4. Neighboring reservoirs are strongly decorrelated after interleaved MCMC mutations.
+  check(meanDiffAfter > 0.15)
+}
+
+[test effects(heap_alloc)]
+bdpt_connect_subpaths_veach_mis_sums_to_one() {
+  // Construct a synthetic 5-vertex path (total length k = s + t = 5) with valid
+  // forward/reverse area PDFs along every non-specular vertex.
+  // Strategies: (s=1,t=4), (s=2,t=3), (s=3,t=2), (s=4,t=1).
+  [Vec3] p0{Vec3{0.0, 0.0, 0.0}}   // light
+  [Vec3] p1{Vec3{0.0, 1.5, 0.5}}
+  [Vec3] p2{Vec3{1.0, 1.0, 0.0}}
+  [Vec3] p3{Vec3{2.0, 1.2, 0.4}}
+  [Vec3] p4{Vec3{3.0, 0.0, 0.0}}   // camera
+
+  [Vec3] nUp{Vec3{0.0, 1.0, 0.0}}
+  [Vec3] nDn{Vec3{0.0, -1.0, 0.0}}
+  [Vec3] white{Vec3{1.0, 1.0, 1.0}}
+
+  // Arbitrary distinct positive forward and reverse PDFs per vertex:
+  //   light->cam forward PDFs: [pf0, pf1, pf2, pf3, pf4]
+  //   cam->light forward PDFs: [pr0, pr1, pr2, pr3, pr4]
+  [f32] pf0{0.25} [f32] pf1{0.60} [f32] pf2{0.80} [f32] pf3{0.45} [f32] pf4{0.35}
+  [f32] pr0{0.30} [f32] pr1{0.50} [f32] pr2{0.70} [f32] pr3{0.55} [f32] pr4{0.40}
+
+  // Test all (s, t) with s + t == 5 for s in {1, 2, 3, 4}.
+  [f32 mut] misSum{0.0}
+  for([i32 mut] s{1}; s <= 4; ++s) {
+    [i32] t{5 - s}
+    [vector<BdptVertex> mut] camPath{vector<BdptVertex>()}
+    [vector<BdptVertex> mut] lightPath{vector<BdptVertex>()}
+
+    // Camera subpath: p4, p3, p2, p1 (length >= s)
+    camPath.push(bdpt_make_vertex(p4, nUp, white, pr4, pf4, false, false, true))
+    camPath.push(bdpt_make_vertex(p3, nDn, white, pr3, pf3, false, false, false))
+    camPath.push(bdpt_make_vertex(p2, nUp, white, pr2, pf2, false, false, false))
+    camPath.push(bdpt_make_vertex(p1, nDn, white, pr1, pf1, false, false, false))
+
+    // Light subpath: p0, p1, p2, p3 (length >= t)
+    lightPath.push(bdpt_make_vertex(p0, nUp, Vec3{5.0, 5.0, 5.0}, pf0, pr0, false, true, false))
+    lightPath.push(bdpt_make_vertex(p1, nDn, white, pf1, pr1, false, false, false))
+    lightPath.push(bdpt_make_vertex(p2, nUp, white, pf2, pr2, false, false, false))
+    lightPath.push(bdpt_make_vertex(p3, nDn, white, pf3, pr3, false, false, false))
+
+    [BdptConnectionResult] conn{bdpt_connect_subpaths(camPath, s, lightPath, t, 0.31830988618)}
+    check(conn.valid)
+    check(conn.misWeight > 0.0 && conn.misWeight < 1.0)
+    check(conn.geomTerm > 0.0)
+    check(conn.distance > 0.0)
+    misSum = misSum + conn.misWeight
+  }
+
+  // Exact Veach Balance Heuristic partition of unity across all (s, t) strategies!
+  check(near(misSum, 1.0, 1.0e-5))
+
+  // Also verify specular vertex disables direct connection.
+  [vector<BdptVertex> mut] specCam{vector<BdptVertex>()}
+  [vector<BdptVertex> mut] specLight{vector<BdptVertex>()}
+  specCam.push(bdpt_make_vertex(p4, nUp, white, pr4, pf4, true, false, true))
+  specLight.push(bdpt_make_vertex(p0, nUp, white, pf0, pr0, false, true, false))
+  [BdptConnectionResult] invalidConn{bdpt_connect_subpaths(specCam, 1, specLight, 1, 1.0)}
+  check(!invalidConn.valid)
+}

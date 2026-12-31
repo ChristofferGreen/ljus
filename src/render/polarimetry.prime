@@ -1,0 +1,738 @@
+// PRISM 4x4 Mueller-Stokes Polarimetry & Bispectral Fluorescence.
+//
+// Implements 4-hero-wavelength SIMD Stokes vectors, row-packed 4x4 Mueller matrices,
+// meridian frame rotation along curved/multi-bounce paths, exact polarized Fresnel
+// matrices (dielectric reflection with Brewster flip and TIR phase retardance,
+// dielectric transmission, and complex conductor reflection), linear polarizers,
+// wave-plate retarders, polarimetric AOV extractors (DoLP, AoLP, DoCP), and
+// energy-conserving Stokes-shift bispectral fluorescence reradiation.
+//
+// Convention:
+//   Right-handed basis (s, p, d) with d = ray propagation direction, s perp d,
+//   and p = d x s. Stokes vector S = (I, Q, U, V)^T where:
+//     I = <|E_s|^2 + |E_p|^2>
+//     Q = <|E_s|^2 - |E_p|^2>
+//     U =  2 Re<E_s E_p*>
+//     V =  2 Im<E_s E_p*>
+//
+// Pure domain module (zero /std/ui/* or FFI imports) so primec --test runs on the VM.
+import /std/math/*
+import /std/simd/*
+import<"../math/mat4.prime">
+import<"spectrum.prime">
+
+// ---------------------------------------------------------------------------
+// Componentwise F32x4 Helpers (VM-safe, deterministic math_sqrt)
+// ---------------------------------------------------------------------------
+
+[private return<F32x4> effects(none)]
+p4_add([F32x4] a, [F32x4] b) {
+  return(F32x4{a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w})
+}
+
+[private return<F32x4> effects(none)]
+p4_sub([F32x4] a, [F32x4] b) {
+  return(F32x4{a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w})
+}
+
+[private return<F32x4> effects(none)]
+p4_mul([F32x4] a, [F32x4] b) {
+  return(F32x4{a.x * b.x, a.y * b.y, a.z * b.z, a.w * b.w})
+}
+
+[private return<F32x4> effects(none)]
+p4_scale([F32x4] a, [f32] s) {
+  return(F32x4{a.x * s, a.y * s, a.z * s, a.w * s})
+}
+
+[private return<F32x4> effects(none)]
+p4_div_safe([F32x4] num, [F32x4] den) {
+  [f32] rx{if(/std/math/abs(den.x) > 1.0e-12) { num.x / den.x } else { 0.0 }}
+  [f32] ry{if(/std/math/abs(den.y) > 1.0e-12) { num.y / den.y } else { 0.0 }}
+  [f32] rz{if(/std/math/abs(den.z) > 1.0e-12) { num.z / den.z } else { 0.0 }}
+  [f32] rw{if(/std/math/abs(den.w) > 1.0e-12) { num.w / den.w } else { 0.0 }}
+  return(F32x4{rx, ry, rz, rw})
+}
+
+[private return<F32x4> effects(none)]
+p4_abs([F32x4] a) {
+  return(F32x4{
+    /std/math/abs(a.x),
+    /std/math/abs(a.y),
+    /std/math/abs(a.z),
+    /std/math/abs(a.w)
+  })
+}
+
+[private return<F32x4> effects(none)]
+p4_sqrt([F32x4] a) {
+  return(F32x4{
+    math_sqrt(a.x),
+    math_sqrt(a.y),
+    math_sqrt(a.z),
+    math_sqrt(a.w)
+  })
+}
+
+[private return<f32> effects(none)]
+polar_pi() { return(3.14159265359) }
+
+[private return<f32> effects(none)]
+polar_sqrt_2pi() { return(2.50662827463) }
+
+// Exact range-reduced sin(x) for f32 (error < 3e-8; immune to VM libm quirks).
+[public return<f32> effects(none)]
+polar_sin([f32] x) {
+  [f32] pi{3.14159265359}
+  [f32] twoPi{6.28318530718}
+  [f32] invTwoPi{0.15915494309}
+  [f32] kRaw{x * invTwoPi}
+  [i32 mut] k{0}
+  if(kRaw >= 0.0) {
+    k = convert<i32>(kRaw + 0.5)
+  } else {
+    k = convert<i32>(kRaw - 0.5)
+  }
+  [f32 mut] r{x - convert<f32>(k) * twoPi}
+  if(r > pi * 0.5) {
+    r = pi - r
+  } else {
+    if(r < 0.0 - pi * 0.5) {
+      r = (0.0 - pi) - r
+    }
+  }
+  [f32] r2{r * r}
+  [f32] poly{1.0 - r2 * (0.166666667 - r2 * (0.00833333333 - r2 * (0.000198412698 - r2 * (0.00000275573192 - r2 * 0.0000000250521084))))}
+  return(r * poly)
+}
+
+// Exact range-reduced cos(x) for f32 (error < 3e-8; immune to VM libm quirks).
+[public return<f32> effects(none)]
+polar_cos([f32] x) {
+  [f32] pi{3.14159265359}
+  [f32] twoPi{6.28318530718}
+  [f32] invTwoPi{0.15915494309}
+  [f32] kRaw{x * invTwoPi}
+  [i32 mut] k{0}
+  if(kRaw >= 0.0) {
+    k = convert<i32>(kRaw + 0.5)
+  } else {
+    k = convert<i32>(kRaw - 0.5)
+  }
+  [f32 mut] r{x - convert<f32>(k) * twoPi}
+  [f32 mut] sign{1.0}
+  if(r > pi * 0.5) {
+    r = pi - r
+    sign = -1.0
+  } else {
+    if(r < 0.0 - pi * 0.5) {
+      r = (0.0 - pi) - r
+      sign = -1.0
+    }
+  }
+  [f32] r2{r * r}
+  [f32] poly{1.0 - r2 * (0.5 - r2 * (0.0416666667 - r2 * (0.00138888889 - r2 * (0.0000248015873 - r2 * 0.000000275573192))))}
+  return(sign * poly)
+}
+
+// Exact range-reduced atan(x) for f32 (error < 1e-7; immune to VM libm quirks).
+[public return<f32> effects(none)]
+polar_atan([f32] x) {
+  [f32] piHalf{1.57079632679}
+  [f32] piSixth{0.523598775598}
+  [f32] sqrt3Half{0.866025403784}
+  [f32 mut] sign{1.0}
+  [f32 mut] v{x}
+  if(v < 0.0) {
+    sign = -1.0
+    v = -v
+  }
+  [bool mut] complement{false}
+  if(v > 1.0) {
+    v = 1.0 / v
+    complement = true
+  }
+  [bool mut] shifted{false}
+  if(v > 0.267949192431) {
+    v = (v * sqrt3Half - 0.5) / (0.5 * v + sqrt3Half)
+    shifted = true
+  }
+  [f32] v2{v * v}
+  [f32 mut] res{v * (1.0 - v2 * (0.333333333 - v2 * (0.2 - v2 * (0.142857143 - v2 * 0.111111111))))}
+  if(shifted) {
+    res = res + piSixth
+  }
+  if(complement) {
+    res = piHalf - res
+  }
+  return(sign * res)
+}
+
+// Exact scalar atan2(y, x) in [-pi, pi].
+[public return<f32> effects(none)]
+polar_atan2([f32] y, [f32] x) {
+  [f32] pi{polar_pi()}
+  if(x > 0.0) {
+    return(polar_atan(y / x))
+  }
+  if(x < 0.0) {
+    if(y >= 0.0) {
+      return(polar_atan(y / x) + pi)
+    }
+    return(polar_atan(y / x) - pi)
+  }
+  if(y > 0.0) { return(pi * 0.5) }
+  if(y < 0.0) { return(0.0 - pi * 0.5) }
+  return(0.0)
+}
+
+// ---------------------------------------------------------------------------
+// Stokes Vector (4 hero wavelengths in parallel)
+// ---------------------------------------------------------------------------
+
+// Polarized spectral radiance carrying 4 hero wavelengths per Stokes parameter,
+// the local reference basis vector refS (orthogonal to ray direction), and a
+// polarized fast-path flag that automatically promotes when interacting with a
+// polarizing or birefringent operator.
+[public struct]
+StokesSpectrum() {
+  [public F32x4] stokesI{F32x4{}}
+  [public F32x4] stokesQ{F32x4{}}
+  [public F32x4] stokesU{F32x4{}}
+  [public F32x4] stokesV{F32x4{}}
+  [public Vec3] refS{Vec3{1.0, 0.0, 0.0}}
+  [public bool] polarized{false}
+}
+
+[public return<StokesSpectrum> effects(none)]
+stokes_unpolarized([F32x4] intensity, [Vec3] refS) {
+  [F32x4] z{f32x4_splat(0.0)}
+  return(StokesSpectrum{
+    [stokesI] intensity,
+    [stokesQ] z,
+    [stokesU] z,
+    [stokesV] z,
+    [refS] vec3_normalize(refS),
+    [polarized] false
+  })
+}
+
+[public return<StokesSpectrum> effects(none)]
+stokes_make([F32x4] i, [F32x4] q, [F32x4] u, [F32x4] v, [Vec3] refS) {
+  [bool] isPol{
+    q.x != 0.0 || q.y != 0.0 || q.z != 0.0 || q.w != 0.0 ||
+    u.x != 0.0 || u.y != 0.0 || u.z != 0.0 || u.w != 0.0 ||
+    v.x != 0.0 || v.y != 0.0 || v.z != 0.0 || v.w != 0.0
+  }
+  return(StokesSpectrum{
+    [stokesI] i,
+    [stokesQ] q,
+    [stokesU] u,
+    [stokesV] v,
+    [refS] vec3_normalize(refS),
+    [polarized] isPol
+  })
+}
+
+// Constructs a unit-polarized Stokes vector with linear polarization at angleRad
+// measured from refS toward p = d x refS.
+[public return<StokesSpectrum> effects(none)]
+stokes_linear([F32x4] intensity, [f32] angleRad, [Vec3] refS) {
+  [f32] c{polar_cos(2.0 * angleRad)}
+  [f32] s{polar_sin(2.0 * angleRad)}
+  return(StokesSpectrum{
+    [stokesI] intensity,
+    [stokesQ] p4_scale(intensity, c),
+    [stokesU] p4_scale(intensity, s),
+    [stokesV] f32x4_splat(0.0),
+    [refS] vec3_normalize(refS),
+    [polarized] true
+  })
+}
+
+// Checks whether any hero lane has non-zero Q, U, or V component.
+[private return<bool> effects(none)]
+any_lane_nonzero([F32x4] a) {
+  return(
+    /std/math/abs(a.x) > 1.0e-12 ||
+    /std/math/abs(a.y) > 1.0e-12 ||
+    /std/math/abs(a.z) > 1.0e-12 ||
+    /std/math/abs(a.w) > 1.0e-12
+  )
+}
+
+// ---------------------------------------------------------------------------
+// 4x4 Mueller Matrix (4 hero wavelengths in parallel)
+// ---------------------------------------------------------------------------
+
+// Row-major 4x4 Mueller matrix with 4 hero wavelength lanes per entry.
+[public struct]
+Mueller4x4() {
+  [public F32x4] m00{F32x4{}}
+  [public F32x4] m01{F32x4{}}
+  [public F32x4] m02{F32x4{}}
+  [public F32x4] m03{F32x4{}}
+  [public F32x4] m10{F32x4{}}
+  [public F32x4] m11{F32x4{}}
+  [public F32x4] m12{F32x4{}}
+  [public F32x4] m13{F32x4{}}
+  [public F32x4] m20{F32x4{}}
+  [public F32x4] m21{F32x4{}}
+  [public F32x4] m22{F32x4{}}
+  [public F32x4] m23{F32x4{}}
+  [public F32x4] m30{F32x4{}}
+  [public F32x4] m31{F32x4{}}
+  [public F32x4] m32{F32x4{}}
+  [public F32x4] m33{F32x4{}}
+}
+
+[public return<Mueller4x4> effects(none)]
+mueller_zero() {
+  [F32x4] z{f32x4_splat(0.0)}
+  return(Mueller4x4{
+    z, z, z, z,
+    z, z, z, z,
+    z, z, z, z,
+    z, z, z, z
+  })
+}
+
+[public return<Mueller4x4> effects(none)]
+mueller_identity() {
+  [F32x4] o{f32x4_splat(1.0)}
+  [F32x4] z{f32x4_splat(0.0)}
+  return(Mueller4x4{
+    o, z, z, z,
+    z, o, z, z,
+    z, z, o, z,
+    z, z, z, o
+  })
+}
+
+// Builds a Mueller matrix from scalar f32 entries splatted across all 4 hero lanes.
+[public return<Mueller4x4> effects(none)]
+mueller_from_scalars(
+  [f32] e00, [f32] e01, [f32] e02, [f32] e03,
+  [f32] e10, [f32] e11, [f32] e12, [f32] e13,
+  [f32] e20, [f32] e21, [f32] e22, [f32] e23,
+  [f32] e30, [f32] e31, [f32] e32, [f32] e33
+) {
+  return(Mueller4x4{
+    f32x4_splat(e00), f32x4_splat(e01), f32x4_splat(e02), f32x4_splat(e03),
+    f32x4_splat(e10), f32x4_splat(e11), f32x4_splat(e12), f32x4_splat(e13),
+    f32x4_splat(e20), f32x4_splat(e21), f32x4_splat(e22), f32x4_splat(e23),
+    f32x4_splat(e30), f32x4_splat(e31), f32x4_splat(e32), f32x4_splat(e33)
+  })
+}
+
+// Multiplies a 4x4 Mueller matrix by a StokesSpectrum.
+// Uses the unpolarized fast path when !s.polarized and automatically promotes
+// to polarized if the Mueller operator induces non-zero Q, U, or V.
+[public return<StokesSpectrum> effects(none)]
+mueller_mul_stokes([Mueller4x4] m, [StokesSpectrum] s) {
+  if(!s.polarized) {
+    [F32x4] oi{p4_mul(m.m00, s.stokesI)}
+    [F32x4] oq{p4_mul(m.m10, s.stokesI)}
+    [F32x4] ou{p4_mul(m.m20, s.stokesI)}
+    [F32x4] ov{p4_mul(m.m30, s.stokesI)}
+    [bool] promoted{any_lane_nonzero(oq) || any_lane_nonzero(ou) || any_lane_nonzero(ov)}
+    return(StokesSpectrum{
+      [stokesI] oi,
+      [stokesQ] oq,
+      [stokesU] ou,
+      [stokesV] ov,
+      [refS] s.refS,
+      [polarized] promoted
+    })
+  }
+  [F32x4] oi{p4_add(p4_add(p4_mul(m.m00, s.stokesI), p4_mul(m.m01, s.stokesQ)),
+                    p4_add(p4_mul(m.m02, s.stokesU), p4_mul(m.m03, s.stokesV)))}
+  [F32x4] oq{p4_add(p4_add(p4_mul(m.m10, s.stokesI), p4_mul(m.m11, s.stokesQ)),
+                    p4_add(p4_mul(m.m12, s.stokesU), p4_mul(m.m13, s.stokesV)))}
+  [F32x4] ou{p4_add(p4_add(p4_mul(m.m20, s.stokesI), p4_mul(m.m21, s.stokesQ)),
+                    p4_add(p4_mul(m.m22, s.stokesU), p4_mul(m.m23, s.stokesV)))}
+  [F32x4] ov{p4_add(p4_add(p4_mul(m.m30, s.stokesI), p4_mul(m.m31, s.stokesQ)),
+                    p4_add(p4_mul(m.m32, s.stokesU), p4_mul(m.m33, s.stokesV)))}
+  [bool] staysPol{any_lane_nonzero(oq) || any_lane_nonzero(ou) || any_lane_nonzero(ov)}
+  return(StokesSpectrum{
+    [stokesI] oi,
+    [stokesQ] oq,
+    [stokesU] ou,
+    [stokesV] ov,
+    [refS] s.refS,
+    [polarized] staysPol
+  })
+}
+
+[private return<F32x4> effects(none)]
+row_col_dot(
+  [F32x4] a0, [F32x4] a1, [F32x4] a2, [F32x4] a3,
+  [F32x4] b0, [F32x4] b1, [F32x4] b2, [F32x4] b3
+) {
+  return(p4_add(p4_add(p4_mul(a0, b0), p4_mul(a1, b1)),
+                p4_add(p4_mul(a2, b2), p4_mul(a3, b3))))
+}
+
+// Matrix product A * B across all 4 hero wavelength lanes.
+[public return<Mueller4x4> effects(none)]
+mueller_mul_mueller([Mueller4x4] a, [Mueller4x4] b) {
+  return(Mueller4x4{
+    row_col_dot(a.m00, a.m01, a.m02, a.m03, b.m00, b.m10, b.m20, b.m30),
+    row_col_dot(a.m00, a.m01, a.m02, a.m03, b.m01, b.m11, b.m21, b.m31),
+    row_col_dot(a.m00, a.m01, a.m02, a.m03, b.m02, b.m12, b.m22, b.m32),
+    row_col_dot(a.m00, a.m01, a.m02, a.m03, b.m03, b.m13, b.m23, b.m33),
+
+    row_col_dot(a.m10, a.m11, a.m12, a.m13, b.m00, b.m10, b.m20, b.m30),
+    row_col_dot(a.m10, a.m11, a.m12, a.m13, b.m01, b.m11, b.m21, b.m31),
+    row_col_dot(a.m10, a.m11, a.m12, a.m13, b.m02, b.m12, b.m22, b.m32),
+    row_col_dot(a.m10, a.m11, a.m12, a.m13, b.m03, b.m13, b.m23, b.m33),
+
+    row_col_dot(a.m20, a.m21, a.m22, a.m23, b.m00, b.m10, b.m20, b.m30),
+    row_col_dot(a.m20, a.m21, a.m22, a.m23, b.m01, b.m11, b.m21, b.m31),
+    row_col_dot(a.m20, a.m21, a.m22, a.m23, b.m02, b.m12, b.m22, b.m32),
+    row_col_dot(a.m20, a.m21, a.m22, a.m23, b.m03, b.m13, b.m23, b.m33),
+
+    row_col_dot(a.m30, a.m31, a.m32, a.m33, b.m00, b.m10, b.m20, b.m30),
+    row_col_dot(a.m30, a.m31, a.m32, a.m33, b.m01, b.m11, b.m21, b.m31),
+    row_col_dot(a.m30, a.m31, a.m32, a.m33, b.m02, b.m12, b.m22, b.m32),
+    row_col_dot(a.m30, a.m31, a.m32, a.m33, b.m03, b.m13, b.m23, b.m33)
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Meridian Frame Rotation
+// ---------------------------------------------------------------------------
+
+// Rotates a Stokes reference basis by phiRad from s toward p = d x s:
+//   Q' =  cos(2*phi) Q + sin(2*phi) U
+//   U' = -sin(2*phi) Q + cos(2*phi) U
+[public return<Mueller4x4> effects(none)]
+mueller_rotator([f32] phiRad) {
+  [f32] c{polar_cos(2.0 * phiRad)}
+  [f32] s{polar_sin(2.0 * phiRad)}
+  return(mueller_from_scalars(
+    1.0, 0.0,  0.0, 0.0,
+    0.0,   c,    s, 0.0,
+    0.0,  -s,    c, 0.0,
+    0.0, 0.0,  0.0, 1.0
+  ))
+}
+
+// Transforms a StokesSpectrum from its current reference vector s.refS to
+// targetRefS around propagation direction rayDir using exact double-angle math.
+[public return<StokesSpectrum> effects(none)]
+stokes_rotate_basis([StokesSpectrum] st, [Vec3] rayDir, [Vec3] targetRefS) {
+  [Vec3] d{vec3_normalize(rayDir)}
+  [Vec3] s1Raw{targetRefS.sub(d.mulScalar(targetRefS.dot(d)))}
+  [f32] len1{vec3_length(s1Raw)}
+  if(len1 <= 1.0e-7) {
+    return(st)
+  }
+  [Vec3] s1{s1Raw.mulScalar(1.0 / len1)}
+  if(!st.polarized) {
+    return(StokesSpectrum{
+      [stokesI] st.stokesI,
+      [stokesQ] st.stokesQ,
+      [stokesU] st.stokesU,
+      [stokesV] st.stokesV,
+      [refS] s1,
+      [polarized] false
+    })
+  }
+  [Vec3] s0Raw{st.refS.sub(d.mulScalar(st.refS.dot(d)))}
+  [f32] len0{vec3_length(s0Raw)}
+  if(len0 <= 1.0e-7) {
+    return(StokesSpectrum{
+      [stokesI] st.stokesI,
+      [stokesQ] st.stokesQ,
+      [stokesU] st.stokesU,
+      [stokesV] st.stokesV,
+      [refS] s1,
+      [polarized] st.polarized
+    })
+  }
+  [Vec3] s0{s0Raw.mulScalar(1.0 / len0)}
+  [Vec3] p0{d.cross(s0)}
+  [f32] cosPhi{s0.dot(s1)}
+  [f32] sinPhi{p0.dot(s1)}
+  [f32] cos2{cosPhi * cosPhi - sinPhi * sinPhi}
+  [f32] sin2{2.0 * sinPhi * cosPhi}
+  [F32x4] nq{p4_add(p4_scale(st.stokesQ, cos2), p4_scale(st.stokesU, sin2))}
+  [F32x4] nu{p4_add(p4_scale(st.stokesQ, -sin2), p4_scale(st.stokesU, cos2))}
+  return(StokesSpectrum{
+    [stokesI] st.stokesI,
+    [stokesQ] nq,
+    [stokesU] nu,
+    [stokesV] st.stokesV,
+    [refS] s1,
+    [polarized] true
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Complex Scalar Helpers for Exact Polarized Fresnel
+// ---------------------------------------------------------------------------
+
+[private struct]
+ComplexF32() {
+  [public f32] re{0.0}
+  [public f32] im{0.0}
+}
+
+[private return<ComplexF32> effects(none)]
+c_add([ComplexF32] a, [ComplexF32] b) {
+  return(ComplexF32{a.re + b.re, a.im + b.im})
+}
+
+[private return<ComplexF32> effects(none)]
+c_sub([ComplexF32] a, [ComplexF32] b) {
+  return(ComplexF32{a.re - b.re, a.im - b.im})
+}
+
+[private return<ComplexF32> effects(none)]
+c_mul([ComplexF32] a, [ComplexF32] b) {
+  return(ComplexF32{a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re})
+}
+
+[private return<ComplexF32> effects(none)]
+c_div([ComplexF32] a, [ComplexF32] b) {
+  [f32] den{b.re * b.re + b.im * b.im}
+  if(den <= 1.0e-20) {
+    return(ComplexF32{0.0, 0.0})
+  }
+  [f32] inv{1.0 / den}
+  return(ComplexF32{(a.re * b.re + a.im * b.im) * inv, (a.im * b.re - a.re * b.im) * inv})
+}
+
+[private return<f32> effects(none)]
+c_norm_sq([ComplexF32] a) {
+  return(a.re * a.re + a.im * a.im)
+}
+
+// Principal square root with non-negative real part.
+[private return<ComplexF32> effects(none)]
+c_sqrt([ComplexF32] z) {
+  [f32] mag{math_sqrt(z.re * z.re + z.im * z.im)}
+  if(mag <= 1.0e-20) {
+    return(ComplexF32{0.0, 0.0})
+  }
+  [f32] re{math_sqrt(/std/math/max(0.0, 0.5 * (mag + z.re)))}
+  [f32] imMag{math_sqrt(/std/math/max(0.0, 0.5 * (mag - z.re)))}
+  [f32] im{if(z.im >= 0.0) { imMag } else { -imMag }}
+  return(ComplexF32{re, im})
+}
+
+// Builds the exact Mueller matrix for a diagonal Jones matrix diag(a_s, a_p).
+[private return<Mueller4x4> effects(none)]
+mueller_from_diagonal_jones([ComplexF32] aS, [ComplexF32] aP) {
+  [f32] absS2{c_norm_sq(aS)}
+  [f32] absP2{c_norm_sq(aP)}
+  [f32] a{0.5 * (absS2 + absP2)}
+  [f32] b{0.5 * (absS2 - absP2)}
+  // a_s * conj(a_p) = (sr*pr + si*pi) + i*(si*pr - sr*pi)
+  [f32] c{aS.re * aP.re + aS.im * aP.im}
+  [f32] s{aS.im * aP.re - aS.re * aP.im}
+  return(mueller_from_scalars(
+    a, b, 0.0, 0.0,
+    b, a, 0.0, 0.0,
+    0.0, 0.0,  c,  s,
+    0.0, 0.0, -s,  c
+  ))
+}
+
+// ---------------------------------------------------------------------------
+// Exact Polarized Fresnel Mueller Matrices
+// ---------------------------------------------------------------------------
+
+// Exact dielectric Fresnel reflection Mueller matrix for relative IOR eta = n_t / n_i.
+// Includes the p-wave phase flip at Brewster's angle (tan(theta_B) = eta) and
+// exact complex phase retardance under Total Internal Reflection (sin^2(theta_t) >= 1).
+[public return<Mueller4x4> effects(none)]
+mueller_fresnel_dielectric_reflect([f32] cosThetaI, [f32] eta) {
+  [f32] cosI{/std/math/clamp(/std/math/abs(cosThetaI), 0.0, 1.0)}
+  if(eta <= 1.0e-6) {
+    return(mueller_identity())
+  }
+  [f32] sin2I{/std/math/max(0.0, 1.0 - cosI * cosI)}
+  [f32] sin2T{sin2I / (eta * eta)}
+  if(sin2T >= 1.0) {
+    // Total Internal Reflection: cosT = i * sqrt(sin2T - 1)
+    [f32] imagT{math_sqrt(sin2T - 1.0)}
+    [ComplexF32] rsNum{ComplexF32{cosI, -eta * imagT}}
+    [ComplexF32] rsDen{ComplexF32{cosI,  eta * imagT}}
+    [ComplexF32] rpNum{ComplexF32{eta * cosI, -imagT}}
+    [ComplexF32] rpDen{ComplexF32{eta * cosI,  imagT}}
+    return(mueller_from_diagonal_jones(c_div(rsNum, rsDen), c_div(rpNum, rpDen)))
+  }
+  [f32] cosT{math_sqrt(1.0 - sin2T)}
+  [f32] rs{(cosI - eta * cosT) / (cosI + eta * cosT)}
+  [f32] rp{(eta * cosI - cosT) / (eta * cosI + cosT)}
+  return(mueller_from_diagonal_jones(ComplexF32{rs, 0.0}, ComplexF32{rp, 0.0}))
+}
+
+// Exact dielectric Fresnel transmission Mueller matrix (power transmittance) for
+// relative IOR eta = n_t / n_i. Returns zero matrix under Total Internal Reflection.
+// Satisfies energy conservation: R[0,0] + T[0,0] == 1.0.
+[public return<Mueller4x4> effects(none)]
+mueller_fresnel_dielectric_transmit([f32] cosThetaI, [f32] eta) {
+  [f32] cosI{/std/math/clamp(/std/math/abs(cosThetaI), 0.0, 1.0)}
+  if(cosI <= 1.0e-7 || eta <= 1.0e-6) {
+    return(mueller_zero())
+  }
+  [f32] sin2I{/std/math/max(0.0, 1.0 - cosI * cosI)}
+  [f32] sin2T{sin2I / (eta * eta)}
+  if(sin2T >= 1.0) {
+    return(mueller_zero())
+  }
+  [f32] cosT{math_sqrt(1.0 - sin2T)}
+  [f32] ts{(2.0 * cosI) / (cosI + eta * cosT)}
+  [f32] tp{(2.0 * cosI) / (eta * cosI + cosT)}
+  [f32] ampFactor{math_sqrt((eta * cosT) / cosI)}
+  return(mueller_from_diagonal_jones(
+    ComplexF32{ampFactor * ts, 0.0},
+    ComplexF32{ampFactor * tp, 0.0}
+  ))
+}
+
+// Exact conductor Fresnel reflection Mueller matrix for complex relative refractive
+// index n = eta + i * k. Induces elliptical/circular polarization via phase shift.
+[public return<Mueller4x4> effects(none)]
+mueller_fresnel_conductor([f32] cosThetaI, [f32] eta, [f32] k) {
+  [f32] cosI{/std/math/clamp(/std/math/abs(cosThetaI), 0.0, 1.0)}
+  [f32] sin2I{/std/math/max(0.0, 1.0 - cosI * cosI)}
+  [ComplexF32] n{ComplexF32{eta, k}}
+  [ComplexF32] n2{c_mul(n, n)}
+  [ComplexF32] nCosT{c_sqrt(ComplexF32{n2.re - sin2I, n2.im})}
+  [ComplexF32] cI{ComplexF32{cosI, 0.0}}
+  [ComplexF32] n2CosI{ComplexF32{n2.re * cosI, n2.im * cosI}}
+  [ComplexF32] rs{c_div(c_sub(cI, nCosT), c_add(cI, nCosT))}
+  [ComplexF32] rp{c_div(c_sub(n2CosI, nCosT), c_add(n2CosI, nCosT))}
+  return(mueller_from_diagonal_jones(rs, rp))
+}
+
+// ---------------------------------------------------------------------------
+// Optical Polarizers & Wave-Plate Retarders
+// ---------------------------------------------------------------------------
+
+// Ideal linear polarizer whose transmission axis lies at angleRad from s toward p.
+[public return<Mueller4x4> effects(none)]
+mueller_linear_polarizer([f32] angleRad) {
+  [f32] c{polar_cos(2.0 * angleRad)}
+  [f32] s{polar_sin(2.0 * angleRad)}
+  return(mueller_from_scalars(
+    0.5,        0.5 * c,     0.5 * s,     0.0,
+    0.5 * c,    0.5 * c * c, 0.5 * c * s, 0.0,
+    0.5 * s,    0.5 * c * s, 0.5 * s * s, 0.0,
+    0.0,        0.0,         0.0,         0.0
+  ))
+}
+
+// Linear wave-plate retarder with phase retardance phaseDeltaRad (pi/2 = quarter-wave,
+// pi = half-wave) and fast axis oriented at fastAxisRad from s toward p.
+[public return<Mueller4x4> effects(none)]
+mueller_retarder([f32] phaseDeltaRad, [f32] fastAxisRad) {
+  [f32] cd{polar_cos(phaseDeltaRad)}
+  [f32] sd{polar_sin(phaseDeltaRad)}
+  [Mueller4x4] base{mueller_from_scalars(
+    1.0, 0.0,  0.0, 0.0,
+    0.0, 1.0,  0.0, 0.0,
+    0.0, 0.0,   cd,  sd,
+    0.0, 0.0,  -sd,  cd
+  )}
+  if(/std/math/abs(fastAxisRad) <= 1.0e-12) {
+    return(base)
+  }
+  [Mueller4x4] rPos{mueller_rotator(fastAxisRad)}
+  [Mueller4x4] rNeg{mueller_rotator(-fastAxisRad)}
+  return(mueller_mul_mueller(rNeg, mueller_mul_mueller(base, rPos)))
+}
+
+// ---------------------------------------------------------------------------
+// Polarimetric AOV Extractors (per-hero-wavelength F32x4)
+// ---------------------------------------------------------------------------
+
+// Degree of Linear Polarization: DoLP = sqrt(Q^2 + U^2) / I in [0, 1].
+[public return<F32x4> effects(none)]
+stokes_dolp([StokesSpectrum] st) {
+  [F32x4] linMag{p4_sqrt(p4_add(p4_mul(st.stokesQ, st.stokesQ), p4_mul(st.stokesU, st.stokesU)))}
+  return(p4_div_safe(linMag, st.stokesI))
+}
+
+// Angle of Linear Polarization: AoLP = 0.5 * atan2(U, Q) in [-pi/2, pi/2].
+[public return<F32x4> effects(none)]
+stokes_aolp([StokesSpectrum] st) {
+  return(F32x4{
+    0.5 * polar_atan2(st.stokesU.x, st.stokesQ.x),
+    0.5 * polar_atan2(st.stokesU.y, st.stokesQ.y),
+    0.5 * polar_atan2(st.stokesU.z, st.stokesQ.z),
+    0.5 * polar_atan2(st.stokesU.w, st.stokesQ.w)
+  })
+}
+
+// Degree of Circular Polarization: DoCP = |V| / I in [0, 1].
+[public return<F32x4> effects(none)]
+stokes_docp([StokesSpectrum] st) {
+  return(p4_div_safe(p4_abs(st.stokesV), st.stokesI))
+}
+
+// ---------------------------------------------------------------------------
+// Bispectral Fluorescence (Energy-Conserving Stokes-Shift Reradiation)
+// ---------------------------------------------------------------------------
+
+// Parametric Gaussian fluorescence pigment model.
+[public struct]
+FluorescentPigment() {
+  [public f32] excitationPeakNm{400.0}
+  [public f32] excitationWidthNm{30.0}
+  [public f32] emissionPeakNm{520.0}
+  [public f32] emissionWidthNm{35.0}
+  [public f32] quantumYield{0.8}
+}
+
+// Sampled reradiation wavelength for hero-wavelength cross-band transport.
+[public struct]
+FluorescentSample() {
+  [public f32] lamOutNm{520.0}
+  [public f32] pdf{0.0}
+  [public f32] reradiation{0.0}
+}
+
+// Evaluates the energy-conserving bispectral reradiation kernel F(lamIn -> lamOut) [1/nm].
+// Strictly zero for anti-Stokes transitions (lamOut < lamIn).
+// Guarantees integral over lamOut >= lamIn is <= quantumYield <= 1.0.
+[public return<f32> effects(none)]
+eval_fluorescence_reradiation([FluorescentPigment] pig, [f32] lamIn, [f32] lamOut) {
+  if(lamOut < lamIn || lamIn <= 0.0 || lamOut <= 0.0) {
+    return(0.0)
+  }
+  if(pig.excitationWidthNm <= 1.0e-5 || pig.emissionWidthNm <= 1.0e-5) {
+    return(0.0)
+  }
+  [f32] qy{/std/math/clamp(pig.quantumYield, 0.0, 1.0)}
+  if(qy <= 0.0) {
+    return(0.0)
+  }
+  [f32] dx{(lamIn - pig.excitationPeakNm) / pig.excitationWidthNm}
+  [f32] excitation{spectral_exp(-0.5 * dx * dx)}
+  [f32] dy{(lamOut - pig.emissionPeakNm) / pig.emissionWidthNm}
+  [f32] emissionPdf{spectral_exp(-0.5 * dy * dy) / (polar_sqrt_2pi() * pig.emissionWidthNm)}
+  [f32] stokesEnergyRatio{lamIn / lamOut}
+  return(qy * excitation * emissionPdf * stokesEnergyRatio)
+}
+
+// Draws a Stokes-shifted emission wavelength lamOut >= lamIn using a uniform
+// distribution over [max(lamIn, lambdaMin), lambdaMax] for unbiased hero-wavelength
+// cross-band reradiation sampling.
+[public return<FluorescentSample> effects(none)]
+sample_fluorescent_wavelength([FluorescentPigment] pig, [f32] lamIn, [f32] u) {
+  [f32] lo{/std/math/max(lamIn, spectral_lambda_min())}
+  [f32] hi{spectral_lambda_max()}
+  if(hi <= lo) {
+    return(FluorescentSample{[lamOutNm] hi, [pdf] 0.0, [reradiation] 0.0})
+  }
+  [f32] uc{/std/math/clamp(u, 0.0, 1.0)}
+  [f32] lamOut{lo + uc * (hi - lo)}
+  [f32] pdf{1.0 / (hi - lo)}
+  [f32] rerad{eval_fluorescence_reradiation(pig, lamIn, lamOut)}
+  return(FluorescentSample{[lamOutNm] lamOut, [pdf] pdf, [reradiation] rerad})
+}

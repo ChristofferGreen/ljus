@@ -1,0 +1,188 @@
+// Unit tests for src/render/camera_lens.prime
+// (PRISM Dispersive Multi-Element Physical Cinema Camera & Aperture Diffraction).
+import /std/test/*
+import /std/math/*
+import /std/simd/*
+import<"../../src/render/camera_lens.prime">
+
+[private return<bool> effects(none)]
+near([f32] a, [f32] b, [f32] eps) {
+  return(/std/math/abs(a - b) <= eps)
+}
+
+[private return<bool> effects(none)]
+lens_is_finite([f32] x) {
+  return(x == x && x > -1.0e15 && x < 1.0e15)
+}
+
+[test effects(heap_alloc)]
+paraxial_focal_length_and_focus_shift() {
+  [PhysicalLens] dg{lens_double_gauss_50mm()}
+  [CardinalPoints] dgCp{lens_compute_cardinal_points(dg, 550.0)}
+  check(dgCp.valid)
+  check(lens_is_finite(dgCp.fEff))
+  check(dgCp.fEff > 35.0 && dgCp.fEff < 65.0)
+
+  // Focusing closer moves the film plane backward (+Z) monotonically.
+  [f32] zInfDg{focus_film_z(dgCp, 1.0e9)}
+  [f32] z2mDg{focus_film_z(dgCp, 2000.0)}
+  [f32] z1mDg{focus_film_z(dgCp, 1000.0)}
+  check(z2mDg > zInfDg)
+  check(z1mDg > z2mDg)
+
+  [PhysicalLens] ct{lens_cooke_triplet_50mm()}
+  [CardinalPoints] ctCp{lens_compute_cardinal_points(ct, 550.0)}
+  check(ctCp.valid)
+  check(lens_is_finite(ctCp.fEff))
+  check(ctCp.fEff > 35.0 && ctCp.fEff < 65.0)
+
+  [f32] zInfCt{focus_film_z(ctCp, 1.0e9)}
+  [f32] z2mCt{focus_film_z(ctCp, 2000.0)}
+  [f32] z1mCt{focus_film_z(ctCp, 1000.0)}
+  check(z2mCt > zInfCt)
+  check(z1mCt > z2mCt)
+
+  // Verify exit pupil bound is valid and positive area.
+  [ExitPupilBound] ep{lens_compute_exit_pupil_bound(dg, 0.0)}
+  check(ep.valid)
+  check(ep.maxX > ep.minX)
+  check(ep.maxY > ep.minY)
+}
+
+[test effects(heap_alloc)]
+f_number_radiometric_exposure_scaling() {
+  // Use Double-Gauss with aperture radii 6.0 mm and 3.0 mm (2x stop-down),
+  // both well inside the lens clear aperture so there is zero edge vignetting.
+  [PhysicalLens] base{lens_double_gauss_50mm()}
+  [PhysicalLens] wide{lens_with_aperture_radius(base, 6.0)}
+  [PhysicalLens] stopped{lens_with_aperture_radius(base, 3.0)}
+
+  [Vec2] centerUv{Vec2{0.5, 0.5}}
+  [i32] grid{64}
+  [f32] invGrid{1.0 / convert<f32>(grid)}
+  [f32 mut] sumWide{0.0}
+  [f32 mut] sumStopped{0.0}
+  [i32 mut] hitsWide{0}
+  [i32 mut] hitsStopped{0}
+
+  for([i32 mut] iy{0}; iy < grid; ++iy) {
+    [f32] v{(convert<f32>(iy) + 0.5) * invGrid}
+    for([i32 mut] ix{0}; ix < grid; ++ix) {
+      [f32] u{(convert<f32>(ix) + 0.5) * invGrid}
+      [CameraRaySample] sW{sample_camera_lens_ray(wide, centerUv, u, v, 0.5, 550.0)}
+      if(sW.valid) {
+        sumWide = sumWide + sW.throughput
+        hitsWide = hitsWide + 1
+      }
+      [CameraRaySample] sS{sample_camera_lens_ray(stopped, centerUv, u, v, 0.5, 550.0)}
+      if(sS.valid) {
+        sumStopped = sumStopped + sS.throughput
+        hitsStopped = hitsStopped + 1
+      }
+    }
+  }
+
+  check(hitsWide > 0)
+  check(hitsStopped > 0)
+  [f32] ratio{sumStopped / sumWide}
+  // Stopping down aperture radius by 2x (f/N -> f/2N) reduces irradiance by 4x (within 1.5%).
+  check(near(ratio, 0.25, 0.25 * 0.015))
+
+  // Also verify continuous rotary shutter time mapping.
+  [CameraRaySample] st0{sample_camera_lens_ray(wide, centerUv, 0.5, 0.5, 0.25, 550.0)}
+  check(st0.valid)
+  check(near(st0.time, 0.25, 1.0e-5))
+}
+
+[test effects(heap_alloc)]
+chromatic_focal_shift() {
+  [PhysicalLens] ct{lens_cooke_triplet_50mm()}
+  [CardinalPoints] cpBlue{lens_compute_cardinal_points(ct, 450.0)}
+  [CardinalPoints] cpGreen{lens_compute_cardinal_points(ct, 550.0)}
+  [CardinalPoints] cpRed{lens_compute_cardinal_points(ct, 650.0)}
+  check(cpBlue.valid)
+  check(cpGreen.valid)
+  check(cpRed.valid)
+  // Dispersive glass yields measurably distinct focal lengths across 450 vs 650 nm.
+  check(/std/math/abs(cpBlue.fEff - cpRed.fEff) > 0.01)
+
+  [PhysicalLens] dg{lens_double_gauss_50mm()}
+  [CardinalPoints] dgBlue{lens_compute_cardinal_points(dg, 450.0)}
+  [CardinalPoints] dgRed{lens_compute_cardinal_points(dg, 650.0)}
+  check(dgBlue.valid)
+  check(dgRed.valid)
+  check(/std/math/abs(dgBlue.fEff - dgRed.fEff) > 0.01)
+}
+
+[test effects(none)]
+polygonal_6_blade_iris_and_diffraction_symmetry() {
+  [f32] radius{10.0}
+  [i32] blades{6}
+  [f32] twoPi{6.28318530718}
+  [f32] step{twoPi / 6.0}
+
+  // Test exact 6-fold rotational symmetry across a ring of radii and angles.
+  for([i32 mut] ri{0}; ri < 5; ++ri) {
+    [f32] r{7.5 + convert<f32>(ri) * 0.75}
+    for([i32 mut] ai{0}; ai < 6; ++ai) {
+      [f32] baseAngle{convert<f32>(ai) * 0.17}
+      [f32] x0{r * polar_cos(baseAngle)}
+      [f32] y0{r * polar_sin(baseAngle)}
+      [bool] refIn{is_inside_polygonal_iris(x0, y0, radius, blades)}
+      for([i32 mut] k{1}; k < 6; ++k) {
+        [f32] ang{baseAngle + convert<f32>(k) * step}
+        [f32] xk{r * polar_cos(ang)}
+        [f32] yk{r * polar_sin(ang)}
+        check(is_inside_polygonal_iris(xk, yk, radius, blades) == refIn)
+      }
+    }
+  }
+
+  // Check blade midpoint (at angle 0.5 * step = 30 deg) is at apothem = R * cos(pi/6),
+  // and vertex (at angle 0 deg) is at radius R.
+  [f32] apothem{radius * polar_cos(3.14159265359 / 6.0)}
+  [f32] midTheta{0.5 * step}
+  check(is_inside_polygonal_iris(0.0, 0.0, radius, blades))
+  check(is_inside_polygonal_iris(0.95 * apothem * polar_cos(midTheta), 0.95 * apothem * polar_sin(midTheta), radius, blades) == true)
+  check(is_inside_polygonal_iris(1.05 * apothem * polar_cos(midTheta), 1.05 * apothem * polar_sin(midTheta), radius, blades) == false)
+  check(is_inside_polygonal_iris(0.95 * radius, 0.0, radius, blades) == true)
+  check(is_inside_polygonal_iris(1.05 * radius, 0.0, radius, blades) == false)
+
+  // Verify 6-fold symmetric edge diffraction starburst deflection directions.
+  [Vec3] wi{Vec3{0.0, 0.0, -1.0}}
+  [f32 mut] refPerpMag{0.0}
+  for([i32 mut] k{0}; k < 6; ++k) {
+    [f32] theta{(convert<f32>(k) + 0.5) * step}
+    [f32] bx{apothem * polar_cos(theta)}
+    [f32] by{apothem * polar_sin(theta)}
+    [IrisEdgeInfo] info{iris_nearest_blade_edge(bx * 0.999, by * 0.999, radius, blades)}
+    [FsdEdgeSample] smp{sample_iris_edge_diffraction(
+      wi, bx * 0.999, by * 0.999, radius, blades, 550.0, 5.0, 0.78, 0.5
+    )}
+    check(smp.diffracted)
+    // Deflection occurs primarily along the blade outward normal (starburst spike).
+    [f32] perpComp{/std/math/abs(smp.dir.dot(info.normal))}
+    [f32] tanComp{/std/math/abs(smp.dir.dot(info.tangent))}
+    check(perpComp > tanComp)
+    if(k == 0) {
+      refPerpMag = perpComp
+    } else {
+      check(near(perpComp, refPerpMag, 1.0e-4))
+    }
+  }
+}
+
+[test effects(heap_alloc)]
+anamorphic_2x_horizontal_squeeze() {
+  [PhysicalLens] anam{lens_anamorphic_2x()}
+  check(anam.isAnamorphic)
+
+  [Vec2] centerUv{Vec2{0.5, 0.5}}
+  // Trace two symmetric off-axis rays along X vs Y from the film center.
+  [CameraRaySample] rx{sample_camera_lens_ray(anam, centerUv, 0.65, 0.5, 0.0, 550.0)}
+  [CameraRaySample] ry{sample_camera_lens_ray(anam, centerUv, 0.5, 0.65, 0.0, 550.0)}
+  check(rx.valid)
+  check(ry.valid)
+  // Cylindrical front elements produce distinct X vs Y exit angles (oval bokeh).
+  check(/std/math/abs(/std/math/abs(rx.ray.dir.x) - /std/math/abs(ry.ray.dir.y)) > 0.01)
+}

@@ -1,0 +1,755 @@
+// PRISM OpenPBR v1.1 Position-Free N-Slab Layered BSDF:
+// - Full OpenPBR v1.1 parameter set & physical presets
+// - Spectral Thin-Film Airy Interference (F32x4 hero wavelengths)
+// - Guo, Hasan & Zhao (SIGGRAPH Asia 2018) position-free Monte Carlo layered random walk
+//   (Fuzz/Sheen microflake top -> Dielectric Clearcoat + Thin-Film -> Metal / Dielectric /
+//    Oren-Nayar Diffuse / Transmissive Base) with directional-albedo MIS and Russian roulette
+// - Reuses bsdf_microfacet.prime and bsdf_dielectric.prime
+//
+// Pure domain module (zero /std/ui/* or FFI imports) so primec --test runs on the VM.
+import /std/math/*
+import /std/simd/*
+import<"../math/mat4.prime">
+import<"spectrum.prime">
+import<"bsdf_microfacet.prime">
+import<"bsdf_dielectric.prime">
+
+[private return<f32> effects(none)]
+opbr_pi() { return(3.14159265359) }
+
+[private return<f32> effects(none)]
+opbr_inv_pi() { return(0.31830988618) }
+
+[private return<f32> effects(none)]
+opbr_two_pi() { return(6.28318530718) }
+
+[private return<f32> effects(none)]
+opbr_clamp_alpha([f32] a) { return(/std/math/clamp(a, 1.0e-3, 1.0)) }
+
+[private return<f32> effects(none)]
+opbr_roughness_to_alpha([f32] r) {
+  [f32] rc{/std/math/clamp(r, 0.0, 1.0)}
+  return(opbr_clamp_alpha(rc * rc))
+}
+
+[private return<f32> effects(none)]
+opbr_frac01([f32] x) {
+  [f32] f{x - convert<f32>(convert<i32>(x))}
+  if(f < 0.0) { return(f + 1.0) }
+  return(f)
+}
+
+[private return<F32x4> effects(none)]
+opbr_rgb_to_f32x4([Vec3] c, [F32x4] lambdaNm) {
+  [Rgb2SpecCoeffs] coeffs{rgb_to_spec_coeffs(c)}
+  return(eval_jakob_hanika_f32x4(coeffs, lambdaNm))
+}
+
+[private return<F32x4> effects(none)]
+opbr_mul([F32x4] a, [F32x4] b) { return(F32x4{a.x * b.x, a.y * b.y, a.z * b.z, a.w * b.w}) }
+
+[private return<F32x4> effects(none)]
+opbr_add([F32x4] a, [F32x4] b) { return(F32x4{a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w}) }
+
+[private return<F32x4> effects(none)]
+opbr_scale([F32x4] a, [f32] s) { return(F32x4{a.x * s, a.y * s, a.z * s, a.w * s}) }
+
+[private return<F32x4> effects(none)]
+opbr_lerp([F32x4] a, [F32x4] b, [f32] t) {
+  [f32] u{1.0 - t}
+  return(F32x4{a.x * u + b.x * t, a.y * u + b.y * t, a.z * u + b.z * t, a.w * u + b.w * t})
+}
+
+[private return<f32> effects(none)]
+opbr_avg([F32x4] a) { return(0.25 * (a.x + a.y + a.z + a.w)) }
+
+[private return<f32> effects(none)]
+opbr_max_lane([F32x4] a) {
+  return(/std/math/max(/std/math/max(a.x, a.y), /std/math/max(a.z, a.w)))
+}
+
+// Deterministic stateless RNG step (pure arithmetic LCG, zero bitwise ops).
+[private return<f32> effects(none)]
+opbr_hash01([i32] seed, [i32] step) {
+  [i64] m{2147483647i64}
+  [i64 mut] h{convert<i64>(seed) * 48271i64 + convert<i64>(step) * 16807i64 + 1234567i64}
+  [i64 mut] r{h - (h / m) * m}
+  if(r < 0i64) { r = r + m }
+  r = r * 48271i64 + 12345i64
+  r = r - (r / m) * m
+  if(r < 0i64) { r = r + m }
+  return(convert<f32>(r) / convert<f32>(m))
+}
+
+[private return<Vec3> effects(none)]
+opbr_sample_cosine([f32] u1, [f32] u2) {
+  [f32] r{math_sqrt(/std/math/clamp(u1, 0.0, 1.0))}
+  [f32] phi{opbr_two_pi() * /std/math/clamp(u2, 0.0, 1.0)}
+  [f32] x{r * /std/math/cos(phi)}
+  [f32] y{r * /std/math/sin(phi)}
+  return(Vec3{x, y, math_sqrt(/std/math/max(0.0, 1.0 - x * x - y * y))})
+}
+
+[private return<Vec3> effects(none)]
+opbr_reflect_n([Vec3] wi, [Vec3] n) { return(n.mulScalar(2.0 * wi.dot(n)).sub(wi)) }
+
+// ---------------------------------------------------------------------------
+// OpenPBR v1.1 Material Specification & Presets
+// ---------------------------------------------------------------------------
+
+[public struct]
+OpenPbrMaterial() {
+  [public f32] baseWeight{1.0}
+  [public Vec3] baseColor{Vec3{0.8, 0.8, 0.8}}
+  [public f32] baseMetalness{0.0}
+  [public f32] baseDiffuseRoughness{0.0}
+  [public f32] specularWeight{1.0}
+  [public Vec3] specularColor{Vec3{1.0, 1.0, 1.0}}
+  [public f32] specularRoughness{0.3}
+  [public f32] specularRoughnessAnisotropy{0.0}
+  [public f32] specularIor{1.5}
+  [public f32] transmissionWeight{0.0}
+  [public f32] transmissionDepth{0.0}
+  [public Vec3] transmissionColor{Vec3{1.0, 1.0, 1.0}}
+  [public f32] transmissionDispersionAbbe{0.0}
+  [public f32] subsurfaceWeight{0.0}
+  [public Vec3] subsurfaceColor{Vec3{0.8, 0.8, 0.8}}
+  [public f32] subsurfaceRadiusScale{1.0}
+  [public f32] coatWeight{0.0}
+  [public Vec3] coatColor{Vec3{1.0, 1.0, 1.0}}
+  [public f32] coatRoughness{0.0}
+  [public f32] coatIor{1.6}
+  [public f32] fuzzWeight{0.0}
+  [public Vec3] fuzzColor{Vec3{1.0, 1.0, 1.0}}
+  [public f32] fuzzRoughness{0.5}
+  [public f32] thinFilmWeight{0.0}
+  [public f32] thinFilmThicknessNm{500.0}
+  [public f32] thinFilmIor{1.5}
+  [public f32] emissionLuminance{0.0}
+  [public Vec3] emissionColor{Vec3{1.0, 1.0, 1.0}}
+}
+
+[public return<OpenPbrMaterial> effects(none)]
+openpbr_default() { return(OpenPbrMaterial{}) }
+
+[public return<OpenPbrMaterial> effects(none)]
+openpbr_gold() {
+  return(OpenPbrMaterial{
+    [baseColor] Vec3{1.0, 0.782, 0.344}, [baseMetalness] 1.0,
+    [specularColor] Vec3{1.0, 0.906, 0.610}, [specularRoughness] 0.2
+  })
+}
+
+[public return<OpenPbrMaterial> effects(none)]
+openpbr_clear_glass() {
+  return(OpenPbrMaterial{
+    [baseColor] Vec3{1.0, 1.0, 1.0}, [specularRoughness] 0.02, [specularIor] 1.52,
+    [transmissionWeight] 1.0, [transmissionDepth] 1.0,
+    [transmissionColor] Vec3{0.98, 0.99, 1.0}, [transmissionDispersionAbbe] 55.0
+  })
+}
+
+[public return<OpenPbrMaterial> effects(none)]
+openpbr_car_paint() {
+  return(OpenPbrMaterial{
+    [baseColor] Vec3{0.75, 0.08, 0.06}, [baseMetalness] 0.85,
+    [specularRoughness] 0.32, [coatWeight] 1.0,
+    [coatColor] Vec3{1.0, 1.0, 1.0}, [coatRoughness] 0.06, [coatIor] 1.6
+  })
+}
+
+[public return<OpenPbrMaterial> effects(none)]
+openpbr_velvet() {
+  return(OpenPbrMaterial{
+    [baseColor] Vec3{0.18, 0.04, 0.24}, [baseDiffuseRoughness] 0.6,
+    [specularWeight] 0.0, [specularRoughness] 0.8,
+    [fuzzWeight] 1.0, [fuzzColor] Vec3{0.72, 0.45, 0.88}, [fuzzRoughness] 0.45
+  })
+}
+
+[public return<OpenPbrMaterial> effects(none)]
+openpbr_soap_bubble() {
+  return(OpenPbrMaterial{
+    [baseWeight] 0.0, [baseColor] Vec3{1.0, 1.0, 1.0},
+    [specularRoughness] 0.02, [specularIor] 1.33,
+    [transmissionWeight] 1.0, [coatWeight] 1.0, [coatRoughness] 0.02, [coatIor] 1.33,
+    [thinFilmWeight] 1.0, [thinFilmThicknessNm] 420.0, [thinFilmIor] 1.33
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Thin-Film Airy Interference (Spectral F32x4)
+// ---------------------------------------------------------------------------
+
+[private return<f32> effects(none)]
+fresnel_thin_film_scalar(
+  [f32] cosThetaI, [f32] eta0, [f32] eta1, [f32] eta2, [f32] thicknessNm, [f32] lambdaNm
+) {
+  [f32] n0{/std/math/max(1.0e-4, eta0)}
+  [f32] n1{/std/math/max(1.0e-4, eta1)}
+  [f32] n2{/std/math/max(1.0e-4, eta2)}
+  [f32] c0{/std/math/clamp(/std/math/abs(cosThetaI), 0.0, 1.0)}
+  // Degenerate film collapse: exact dielectric Fresnel against substrate.
+  if(/std/math/abs(n1 - n2) < 1.0e-6 || /std/math/abs(n1 - n0) < 1.0e-6) {
+    return(fresnel_dielectric(c0, n2 / n0))
+  }
+  [f32] sin2_0{/std/math/max(0.0, 1.0 - c0 * c0)}
+  [f32] ratio01{n0 / n1}
+  [f32] sin2_1{ratio01 * ratio01 * sin2_0}
+  if(sin2_1 >= 1.0) { return(1.0) }
+  [f32] c1{math_sqrt(/std/math/max(0.0, 1.0 - sin2_1))}
+  [f32] ratio02{n0 / n2}
+  [f32] sin2_2{ratio02 * ratio02 * sin2_0}
+  if(sin2_2 >= 1.0) { return(1.0) }
+  [f32] c2{math_sqrt(/std/math/max(0.0, 1.0 - sin2_2))}
+
+  [f32] r01s{(n0 * c0 - n1 * c1) / /std/math/max(1.0e-12, n0 * c0 + n1 * c1)}
+  [f32] r12s{(n1 * c1 - n2 * c2) / /std/math/max(1.0e-12, n1 * c1 + n2 * c2)}
+  [f32] r01p{(n1 * c0 - n0 * c1) / /std/math/max(1.0e-12, n1 * c0 + n0 * c1)}
+  [f32] r12p{(n2 * c1 - n1 * c2) / /std/math/max(1.0e-12, n2 * c1 + n1 * c2)}
+
+  [f32] delta{opbr_two_pi() * (2.0 * n1 * /std/math/max(0.0, thicknessNm) * c1) / /std/math/max(1.0, lambdaNm)}
+  [f32] cosD{/std/math/cos(delta)}
+  [f32] r01s2{r01s * r01s} [f32] r12s2{r12s * r12s} [f32] crossS{2.0 * r01s * r12s * cosD}
+  [f32] rs{(r01s2 + r12s2 + crossS) / /std/math/max(1.0e-12, 1.0 + r01s2 * r12s2 + crossS)}
+  [f32] r01p2{r01p * r01p} [f32] r12p2{r12p * r12p} [f32] crossP{2.0 * r01p * r12p * cosD}
+  [f32] rp{(r01p2 + r12p2 + crossP) / /std/math/max(1.0e-12, 1.0 + r01p2 * r12p2 + crossP)}
+  return(/std/math/clamp(0.5 * (rs + rp), 0.0, 1.0))
+}
+
+[public return<F32x4> effects(none)]
+fresnel_thin_film_f32x4(
+  [f32] cosThetaI, [f32] eta0, [f32] eta1, [f32] eta2, [f32] thicknessNm, [F32x4] lambdaNm
+) {
+  return(F32x4{
+    fresnel_thin_film_scalar(cosThetaI, eta0, eta1, eta2, thicknessNm, lambdaNm.x),
+    fresnel_thin_film_scalar(cosThetaI, eta0, eta1, eta2, thicknessNm, lambdaNm.y),
+    fresnel_thin_film_scalar(cosThetaI, eta0, eta1, eta2, thicknessNm, lambdaNm.z),
+    fresnel_thin_film_scalar(cosThetaI, eta0, eta1, eta2, thicknessNm, lambdaNm.w)
+  })
+}
+
+[private return<F32x4> effects(none)]
+coat_fresnel_f32x4([OpenPbrMaterial] mat, [f32] cosThetaI, [f32] etaI, [f32] etaT, [F32x4] lambdaNm) {
+  [F32x4] fBase{f32x4_splat(fresnel_dielectric(cosThetaI, etaT / /std/math/max(1.0e-4, etaI)))}
+  if(mat.thinFilmWeight <= 0.0 || mat.thinFilmThicknessNm <= 0.0) { return(fBase) }
+  [F32x4] fFilm{fresnel_thin_film_f32x4(cosThetaI, etaI, mat.thinFilmIor, etaT, mat.thinFilmThicknessNm, lambdaNm)}
+  return(opbr_lerp(fBase, fFilm, /std/math/clamp(mat.thinFilmWeight, 0.0, 1.0)))
+}
+
+// ---------------------------------------------------------------------------
+// Fuzz / Sheen Microflake Interface (Symmetric Charlie NDF)
+// ---------------------------------------------------------------------------
+
+[private return<f32> effects(none)]
+fuzz_charlie_d([f32] cosThetaH, [f32] roughness) {
+  [f32] invR{1.0 / /std/math/clamp(roughness, 0.05, 1.0)}
+  [f32] c{/std/math/clamp(cosThetaH, 0.0, 1.0)}
+  [f32] sin2{/std/math/max(0.0, 1.0 - c * c)}
+  if(sin2 <= 1.0e-8) { return(0.0) }
+  [f32 mut] v{sin2}
+  [i32 mut] exp2{0}
+  for([i32 mut] i{0}; i < 24; ++i) {
+    if(v < 0.5) { v = v * 2.0 exp2 = exp2 - 1 } else { i = 24 }
+  }
+  [f32] t{(v - 1.0) / (v + 1.0)}
+  [f32] t2{t * t}
+  [f32] lnV{2.0 * t * (1.0 + t2 * (0.33333333 + t2 * (0.2 + t2 * 0.14285714)))}
+  [f32] lnSin2{lnV + convert<f32>(exp2) * 0.69314718056}
+  return((2.0 + invR) * spectral_exp(0.5 * invR * lnSin2) * (0.5 * opbr_inv_pi()))
+}
+
+[private return<f32> effects(none)]
+fuzz_lobe_eval([Vec3] wi, [Vec3] wo, [f32] roughness) {
+  if(wi.z <= 0.0 || wo.z <= 0.0) { return(0.0) }
+  [Vec3] wh{vec3_normalize(wi.add(wo))}
+  if(wh.z <= 0.0) { return(0.0) }
+  [f32] denom{4.0 * /std/math/max(0.05, wi.z + wo.z - wi.z * wo.z)}
+  return(/std/math/min(4.0, fuzz_charlie_d(wh.z, roughness) / denom))
+}
+
+[public return<f32> effects(none)]
+fuzz_directional_albedo([f32] mu, [f32] roughness) {
+  [f32] c{/std/math/clamp(mu, 0.02, 1.0)}
+  [Vec3] wi{Vec3{math_sqrt(/std/math/max(0.0, 1.0 - c * c)), 0.0, c}}
+  [i32] n{32}
+  [f32 mut] sum{0.0}
+  for([i32 mut] i{0}; i < n; ++i) {
+    [f32] fi{convert<f32>(i) + 0.5}
+    [Vec3] wo{opbr_sample_cosine(opbr_frac01(fi * 0.7548776662), opbr_frac01(fi * 0.5698402910))}
+    sum = sum + fuzz_lobe_eval(wi, wo, roughness) * opbr_pi()
+  }
+  return(/std/math/clamp(sum / convert<f32>(n), 0.0, 0.98))
+}
+
+// ---------------------------------------------------------------------------
+// Base Slab Helpers (Anisotropic Roughness, Oren-Nayar, Conductor Mapping)
+// ---------------------------------------------------------------------------
+
+[private return<Vec2> effects(none)]
+aniso_alphas([f32] roughness, [f32] anisotropy) {
+  [f32] a{opbr_roughness_to_alpha(roughness)}
+  [f32] aspect{math_sqrt(1.0 - 0.9 * /std/math/clamp(anisotropy, 0.0, 0.99))}
+  return(Vec2{opbr_clamp_alpha(a / /std/math/max(0.1, aspect)), opbr_clamp_alpha(a * aspect)})
+}
+
+[private return<f32> effects(none)]
+oren_nayar_factor([Vec3] wi, [Vec3] wo, [f32] diffuseRoughness) {
+  [f32] sigma{/std/math/clamp(diffuseRoughness, 0.0, 1.0)}
+  if(sigma <= 1.0e-4) { return(1.0) }
+  [f32] s2{sigma * sigma}
+  [f32] a{1.0 - 0.5 * (s2 / (s2 + 0.33))}
+  [f32] b{0.45 * (s2 / (s2 + 0.09))}
+  [f32] sinI{math_sqrt(/std/math/max(0.0, 1.0 - wi.z * wi.z))}
+  [f32] sinO{math_sqrt(/std/math/max(0.0, 1.0 - wo.z * wo.z))}
+  [f32 mut] maxCos{0.0}
+  if(sinI > 1.0e-4 && sinO > 1.0e-4) {
+    maxCos = /std/math/max(0.0, (wi.x * wo.x + wi.y * wo.y) / (sinI * sinO))
+  }
+  [f32] sinA{if(wi.z < wo.z) { sinI } else { sinO }}
+  [f32] tanB{if(wi.z < wo.z) { sinO / /std/math/max(1.0e-4, wo.z) } else { sinI / /std/math/max(1.0e-4, wi.z) }}
+  return(/std/math/max(0.0, a + b * maxCos * sinA * tanB))
+}
+
+[private return<Vec2> effects(none)]
+conductor_nk_from_f0([f32] f0In) {
+  [f32] r{/std/math/clamp(f0In, 0.0, 1.0)}
+  if(r >= 0.999) { return(Vec2{0.0, 1.0e4}) }
+  [f32] sr{math_sqrt(r)}
+  return(Vec2{(1.0 + sr) / /std/math/max(1.0e-4, 1.0 - sr), 2.0 * math_sqrt(r / /std/math/max(1.0e-4, 1.0 - r))})
+}
+
+[private return<F32x4> effects(none)]
+f0_to_eta_f32x4([Vec3] baseColor, [F32x4] lambdaNm) {
+  [F32x4] f0{opbr_rgb_to_f32x4(baseColor, lambdaNm)}
+  return(F32x4{
+    conductor_nk_from_f0(f0.x).x, conductor_nk_from_f0(f0.y).x,
+    conductor_nk_from_f0(f0.z).x, conductor_nk_from_f0(f0.w).x
+  })
+}
+
+[private return<F32x4> effects(none)]
+f0_to_k_f32x4([Vec3] baseColor, [F32x4] lambdaNm) {
+  [F32x4] f0{opbr_rgb_to_f32x4(baseColor, lambdaNm)}
+  return(F32x4{
+    conductor_nk_from_f0(f0.x).y, conductor_nk_from_f0(f0.y).y,
+    conductor_nk_from_f0(f0.z).y, conductor_nk_from_f0(f0.w).y
+  })
+}
+
+[private return<f32> effects(none)]
+base_spec_albedo([f32] mu, [f32] alpha, [f32] eta, [f32] specWeight) {
+  if(specWeight <= 0.0 || eta <= 1.0 + 1.0e-5) { return(0.0) }
+  [f32] c{/std/math/clamp(mu, 0.02, 1.0)}
+  [Vec3] wi{Vec3{math_sqrt(/std/math/max(0.0, 1.0 - c * c)), 0.0, c}}
+  [i32] n{24}
+  [f32 mut] sum{0.0}
+  for([i32 mut] i{0}; i < n; ++i) {
+    [f32] fi{convert<f32>(i) + 0.5}
+    [Vec3] wh{sample_ggx_vndf_bounded(wi, alpha, alpha, opbr_frac01(fi * 0.7548776662), opbr_frac01(fi * 0.5698402910))}
+    [Vec3] wo{mf_reflect(wi, wh)}
+    if(wo.z > 0.0) {
+      [f32] pdf{pdf_ggx_vndf_bounded(wi, wh, alpha, alpha)}
+      if(pdf > 1.0e-12) {
+        sum = sum + (fresnel_dielectric(wi.dot(wh), eta) * ggx_d(wh, alpha, alpha) * ggx_g2(wi, wo, alpha, alpha) / (4.0 * wi.z)) / pdf
+      }
+    }
+  }
+  return(/std/math/clamp(specWeight * sum / convert<f32>(n), 0.0, 1.0))
+}
+
+[private return<f32> effects(none)]
+base_spec_albedo_avg([f32] alpha, [f32] eta, [f32] specWeight) {
+  if(specWeight <= 0.0 || eta <= 1.0 + 1.0e-5) { return(0.0) }
+  [i32] n{8}
+  [f32 mut] sum{0.0}
+  for([i32 mut] i{0}; i < n; ++i) {
+    [f32] mu{(convert<f32>(i) + 0.5) / convert<f32>(n)}
+    sum = sum + 2.0 * mu * base_spec_albedo(mu, alpha, eta, specWeight)
+  }
+  return(/std/math/clamp(sum / convert<f32>(n), 0.0, 0.999))
+}
+
+// ---------------------------------------------------------------------------
+// Base Slab Evaluation & Sampling
+// ---------------------------------------------------------------------------
+
+[private return<F32x4> effects(none)]
+eval_base_slab([OpenPbrMaterial] mat, [Vec3] wi, [Vec3] wo, [F32x4] lambdaNm) {
+  [Vec2] alphas{aniso_alphas(mat.specularRoughness, mat.specularRoughnessAnisotropy)}
+  [f32] ax{alphas.x} [f32] ay{alphas.y} [f32] alphaEff{math_sqrt(ax * ay)}
+  [f32] metal{/std/math/clamp(mat.baseMetalness, 0.0, 1.0)}
+  [f32] trans{/std/math/clamp(mat.transmissionWeight, 0.0, 1.0)}
+  [F32x4 mut] fOut{f32x4_splat(0.0)}
+
+  if(metal > 0.0 && wi.z > 0.0 && wo.z > 0.0) {
+    [F32x4] fM{eval_ggx_multiscatter_conductor(wi, wo, ax, ay, f0_to_eta_f32x4(mat.baseColor, lambdaNm), f0_to_k_f32x4(mat.baseColor, lambdaNm))}
+    fOut = opbr_add(fOut, opbr_scale(fM, metal))
+  }
+  [f32] dielW{1.0 - metal}
+  if(dielW <= 0.0) { return(fOut) }
+
+  if(trans > 0.0) {
+    [f32] comp{dielectric_multi_scatter_compensate(/std/math/abs(wi.z), alphaEff, mat.specularIor)}
+    [DielectricEval] de{eval_rough_dielectric(wi, wo, alphaEff, 1.0, mat.specularIor, false, TransportMode.radiance, comp)}
+    [F32x4] tTint{if(de.isTransmission) { opbr_rgb_to_f32x4(mat.transmissionColor, lambdaNm) } else { f32x4_splat(1.0) }}
+    fOut = opbr_add(fOut, opbr_scale(tTint, de.f * dielW * trans))
+  }
+
+  [f32] opaqueW{dielW * (1.0 - trans)}
+  if(opaqueW > 0.0 && wi.z > 0.0 && wo.z > 0.0) {
+    [f32] specW{/std/math/clamp(mat.specularWeight, 0.0, 1.0)}
+    [Vec3] wh{vec3_normalize(wi.add(wo))}
+    [F32x4 mut] fSpec{f32x4_splat(0.0)}
+    if(specW > 0.0 && wh.z > 0.0) {
+      [f32] s{specW * fresnel_dielectric(wi.dot(wh), mat.specularIor) * ggx_d(wh, ax, ay) * ggx_g2(wi, wo, ax, ay) / (4.0 * wi.z * wo.z)}
+      fSpec = opbr_scale(opbr_rgb_to_f32x4(mat.specularColor, lambdaNm), s)
+    }
+    [f32] eI{base_spec_albedo(wi.z, alphaEff, mat.specularIor, specW)}
+    [f32] eO{base_spec_albedo(wo.z, alphaEff, mat.specularIor, specW)}
+    [f32] eA{base_spec_albedo_avg(alphaEff, mat.specularIor, specW)}
+    [f32] coup{(1.0 - eI) * (1.0 - eO) / /std/math/max(1.0e-5, 1.0 - eA)}
+    [f32] onF{oren_nayar_factor(wi, wo, mat.baseDiffuseRoughness)}
+    [F32x4] dAlb{opbr_scale(opbr_rgb_to_f32x4(mat.baseColor, lambdaNm), /std/math/clamp(mat.baseWeight, 0.0, 1.0))}
+    fOut = opbr_add(fOut, opbr_scale(opbr_add(fSpec, opbr_scale(dAlb, opbr_inv_pi() * coup * onF)), opaqueW))
+  }
+  return(fOut)
+}
+
+[private return<BsdfSample> effects(none)]
+sample_base_slab([OpenPbrMaterial] mat, [Vec3] wi, [F32x4] lambdaNm, [f32] uLobe, [f32] u1, [f32] u2) {
+  [Vec2] alphas{aniso_alphas(mat.specularRoughness, mat.specularRoughnessAnisotropy)}
+  [f32] ax{alphas.x} [f32] ay{alphas.y} [f32] alphaEff{math_sqrt(ax * ay)}
+  [f32] metal{/std/math/clamp(mat.baseMetalness, 0.0, 1.0)}
+  [f32] trans{/std/math/clamp(mat.transmissionWeight, 0.0, 1.0)}
+
+  if(metal >= 0.9999) {
+    return(sample_ggx_multiscatter_conductor(wi, ax, ay, f0_to_eta_f32x4(mat.baseColor, lambdaNm), f0_to_k_f32x4(mat.baseColor, lambdaNm), uLobe, u1, u2))
+  }
+  if(metal <= 1.0e-4 && trans >= 0.9999) {
+    [f32] comp{dielectric_multi_scatter_compensate(/std/math/abs(wi.z), alphaEff, mat.specularIor)}
+    [DielectricSample] ds{sample_rough_dielectric(wi, alphaEff, 1.0, mat.specularIor, false, TransportMode.radiance, comp, uLobe, u1, u2)}
+    if(!ds.valid || ds.pdf <= 1.0e-12) { return(BsdfSample{}) }
+    [F32x4] tint{if(ds.isTransmission) { opbr_rgb_to_f32x4(mat.transmissionColor, lambdaNm) } else { f32x4_splat(1.0) }}
+    return(BsdfSample{[wo] ds.wi, [weight] opbr_scale(tint, ds.f * /std/math/abs(ds.wi.z) / ds.pdf), [pdf] ds.pdf, [valid] true})
+  }
+  if(wi.z <= 0.0) { return(BsdfSample{}) }
+
+  [f32] specW{/std/math/clamp(mat.specularWeight, 0.0, 1.0)}
+  [f32] eSpecI{base_spec_albedo(wi.z, alphaEff, mat.specularIor, specW)}
+  [f32] pSpec{/std/math/clamp(metal + (1.0 - metal) * eSpecI, 0.05, 0.95)}
+  [Vec3 mut] wo{Vec3{0.0, 0.0, 1.0}}
+  [Vec3 mut] wh{Vec3{0.0, 0.0, 1.0}}
+  if(uLobe < pSpec) {
+    wh = sample_ggx_vndf_bounded(wi, ax, ay, u1, u2)
+    wo = mf_reflect(wi, wh)
+  } else {
+    wo = opbr_sample_cosine(u1, u2)
+    wh = vec3_normalize(wi.add(wo))
+  }
+  if(wo.z <= 0.0 || wh.z <= 0.0) { return(BsdfSample{}) }
+  [f32] pdf{pSpec * pdf_ggx_vndf_bounded(wi, wh, ax, ay) + (1.0 - pSpec) * wo.z * opbr_inv_pi()}
+  if(pdf <= 1.0e-12) { return(BsdfSample{}) }
+  return(BsdfSample{[wo] wo, [weight] opbr_scale(eval_base_slab(mat, wi, wo, lambdaNm), wo.z / pdf), [pdf] pdf, [valid] true})
+}
+
+[private return<f32> effects(none)]
+pdf_base_slab([OpenPbrMaterial] mat, [Vec3] wi, [Vec3] wo) {
+  [Vec2] alphas{aniso_alphas(mat.specularRoughness, mat.specularRoughnessAnisotropy)}
+  [f32] ax{alphas.x} [f32] ay{alphas.y} [f32] alphaEff{math_sqrt(ax * ay)}
+  [f32] metal{/std/math/clamp(mat.baseMetalness, 0.0, 1.0)}
+  if(metal <= 1.0e-4 && mat.transmissionWeight >= 0.9999) {
+    return(pdf_rough_dielectric(wi, wo, alphaEff, 1.0, mat.specularIor, false, TransportMode.radiance))
+  }
+  if(wi.z <= 0.0 || wo.z <= 0.0) { return(0.0) }
+  [Vec3] wh{vec3_normalize(wi.add(wo))}
+  if(metal >= 0.9999) {
+    [f32] pS{/std/math/clamp(ggx_e(wi.z, alphaEff), 0.1, 0.99)}
+    return(pS * pdf_ggx_vndf_bounded(wi, wh, ax, ay) + (1.0 - pS) * wo.z * opbr_inv_pi())
+  }
+  [f32] eI{base_spec_albedo(wi.z, alphaEff, mat.specularIor, /std/math/clamp(mat.specularWeight, 0.0, 1.0))}
+  [f32] pS{/std/math/clamp(metal + (1.0 - metal) * eI, 0.05, 0.95)}
+  return(pS * pdf_ggx_vndf_bounded(wi, wh, ax, ay) + (1.0 - pS) * wo.z * opbr_inv_pi())
+}
+
+// ---------------------------------------------------------------------------
+// Guo, Hasan & Zhao (SIGGRAPH Asia 2018) Position-Free Layered Random Walk
+// ---------------------------------------------------------------------------
+
+[public return<i32> effects(none)]
+openpbr_max_internal_bounces() { return(8) }
+
+[private return<BsdfSample> effects(none)]
+sample_coat_interface(
+  [OpenPbrMaterial] mat, [Vec3] wi, [F32x4] lambdaNm,
+  [f32] etaAbove, [f32] etaBelow, [f32] uLobe, [f32] u1, [f32] u2
+) {
+  [f32] alpha{opbr_roughness_to_alpha(mat.coatRoughness)}
+  [f32] absCosI{/std/math/abs(wi.z)}
+  if(absCosI <= 1.0e-7) { return(BsdfSample{}) }
+  [Vec3] n{if(wi.z < 0.0) { Vec3{0.0, 0.0, -1.0} } else { Vec3{0.0, 0.0, 1.0} }}
+
+  // Smooth clearcoat fast path (exact Snell + optional Airy thin-film).
+  if(alpha <= 0.004) {
+    [F32x4] fS{coat_fresnel_f32x4(mat, absCosI, etaAbove, etaBelow, lambdaNm)}
+    [f32] rP{/std/math/clamp(opbr_avg(fS), 0.0, 1.0)}
+    if(uLobe < rP) {
+      return(BsdfSample{[wo] Vec3{-wi.x, -wi.y, wi.z}, [weight] opbr_scale(fS, 1.0 / /std/math/max(1.0e-6, rP)), [pdf] rP, [valid] true})
+    }
+    [RefractResult] tr{refract_dir_checked(wi, n, etaAbove / /std/math/max(1.0e-4, etaBelow))}
+    if(!tr.valid) {
+      return(BsdfSample{[wo] Vec3{-wi.x, -wi.y, wi.z}, [weight] f32x4_splat(1.0), [pdf] 1.0, [valid] true})
+    }
+    [F32x4] tS{F32x4{1.0 - fS.x, 1.0 - fS.y, 1.0 - fS.z, 1.0 - fS.w}}
+    [f32] tP{/std/math/max(1.0e-6, 1.0 - rP)}
+    return(BsdfSample{[wo] tr.dir, [weight] opbr_scale(tS, 1.0 / tP), [pdf] tP, [valid] true})
+  }
+
+  // Rough clearcoat using Walter GGX VNDF + thin-film Fresnel + multi-scatter compensation.
+  [f32] comp{dielectric_multi_scatter_compensate(absCosI, alpha, etaBelow / /std/math/max(1.0e-4, etaAbove))}
+  [Vec3] wh{ggx_sample_vndf(wi, alpha, u1, u2)}
+  [f32] cosIH{/std/math/abs(wi.dot(wh))}
+  if(cosIH <= 1.0e-7) { return(BsdfSample{}) }
+  [F32x4] fS{coat_fresnel_f32x4(mat, cosIH, etaAbove, etaBelow, lambdaNm)}
+  [f32] rP{/std/math/clamp(opbr_avg(fS), 0.0, 1.0)}
+  if(uLobe < rP) {
+    [Vec3] woR{opbr_reflect_n(wi, wh)}
+    if(woR.z * wi.z <= 0.0) { return(BsdfSample{}) }
+    [f32] ratio{comp * ggx_g2(wi, woR, alpha) / /std/math/max(1.0e-6, ggx_g1(wi, alpha))}
+    [f32] pdf{rP * ggx_vndf_pdf(wi, wh, alpha) / /std/math/max(1.0e-6, 4.0 * cosIH)}
+    return(BsdfSample{[wo] woR, [weight] opbr_scale(fS, ratio / /std/math/max(1.0e-6, rP)), [pdf] pdf, [valid] true})
+  }
+  [Vec3] nM{if(wi.dot(wh) < 0.0) { wh.mulScalar(-1.0) } else { wh }}
+  [RefractResult] tr{refract_dir_checked(wi, nM, etaAbove / /std/math/max(1.0e-4, etaBelow))}
+  if(!tr.valid || tr.dir.z * wi.z >= 0.0) {
+    [Vec3] woR{opbr_reflect_n(wi, wh)}
+    if(woR.z * wi.z <= 0.0) { return(BsdfSample{}) }
+    return(BsdfSample{[wo] woR, [weight] f32x4_splat(1.0), [pdf] 1.0, [valid] true})
+  }
+  [F32x4] tS{F32x4{1.0 - fS.x, 1.0 - fS.y, 1.0 - fS.z, 1.0 - fS.w}}
+  [f32] tP{/std/math/max(1.0e-6, 1.0 - rP)}
+  [f32] ratio{comp * ggx_g2(wi, tr.dir, alpha) / /std/math/max(1.0e-6, ggx_g1(wi, alpha))}
+  [f32] denom{etaAbove * wi.dot(wh) + etaBelow * tr.dir.dot(wh)}
+  [f32] dwh{(etaBelow * etaBelow * /std/math/abs(tr.dir.dot(wh))) / /std/math/max(1.0e-12, denom * denom)}
+  return(BsdfSample{[wo] tr.dir, [weight] opbr_scale(tS, ratio / tP), [pdf] tP * ggx_vndf_pdf(wi, wh, alpha) * dwh, [valid] true})
+}
+
+[public return<F32x4> effects(none)]
+eval_openpbr_layered([OpenPbrMaterial] mat, [Vec3] wi, [Vec3] wo, [F32x4] lambdaNm) {
+  if((wi.z <= 0.0 || wo.z <= 0.0) && mat.transmissionWeight <= 0.0) { return(f32x4_splat(0.0)) }
+  if(/std/math/abs(wi.z) <= 1.0e-7 || /std/math/abs(wo.z) <= 1.0e-7) { return(f32x4_splat(0.0)) }
+
+  [f32] coatW{/std/math/clamp(mat.coatWeight, 0.0, 1.0)}
+  [f32] fuzzW{/std/math/clamp(mat.fuzzWeight, 0.0, 1.0)}
+  [f32] filmW{/std/math/clamp(mat.thinFilmWeight, 0.0, 1.0)}
+  if(coatW <= 1.0e-5 && fuzzW <= 1.0e-5 && filmW <= 1.0e-5) { return(eval_base_slab(mat, wi, wo, lambdaNm)) }
+
+  [f32] tFuzzI{if(fuzzW > 0.0 && wi.z > 0.0) { 1.0 - fuzzW * fuzz_directional_albedo(wi.z, mat.fuzzRoughness) } else { 1.0 }}
+  [f32] tFuzzO{if(fuzzW > 0.0 && wo.z > 0.0) { 1.0 - fuzzW * fuzz_directional_albedo(wo.z, mat.fuzzRoughness) } else { 1.0 }}
+  [F32x4 mut] total{f32x4_splat(0.0)}
+  if(fuzzW > 0.0 && wi.z > 0.0 && wo.z > 0.0) {
+    total = opbr_add(total, opbr_scale(opbr_rgb_to_f32x4(mat.fuzzColor, lambdaNm), fuzzW * fuzz_lobe_eval(wi, wo, mat.fuzzRoughness)))
+  }
+
+  [F32x4 mut] underFuzz{f32x4_splat(0.0)}
+  if(coatW > 1.0e-5 || filmW > 1.0e-5) {
+    [f32] coatAlpha{opbr_roughness_to_alpha(mat.coatRoughness)}
+    [f32] etaCoat{if(coatW > 1.0e-5) { mat.coatIor } else { mat.thinFilmIor }}
+    if(wi.z > 0.0 && wo.z > 0.0) {
+      [Vec3] wh{vec3_normalize(wi.add(wo))}
+      if(wh.z > 0.0) {
+        [F32x4] fC{coat_fresnel_f32x4(mat, wi.dot(wh), 1.0, etaCoat, lambdaNm)}
+        [f32] comp{dielectric_multi_scatter_compensate(wi.z, coatAlpha, etaCoat)}
+        underFuzz = opbr_add(underFuzz, opbr_scale(fC, coatW * comp * ggx_d(wh, coatAlpha) * ggx_g2(wi, wo, coatAlpha) / (4.0 * wi.z * wo.z)))
+      }
+    }
+    [f32] invEta{1.0 / /std/math/max(1.0e-4, etaCoat)}
+    [RefractResult] ti{refract_dir_checked(wi, Vec3{0.0, 0.0, 1.0}, invEta)}
+    [RefractResult] to{refract_dir_checked(wo, Vec3{0.0, 0.0, 1.0}, invEta)}
+    if(ti.valid && to.valid) {
+      [F32x4] fIn{coat_fresnel_f32x4(mat, wi.z, 1.0, etaCoat, lambdaNm)}
+      [F32x4] fOut{coat_fresnel_f32x4(mat, wo.z, 1.0, etaCoat, lambdaNm)}
+      [F32x4] tIn{F32x4{1.0 - fIn.x, 1.0 - fIn.y, 1.0 - fIn.z, 1.0 - fIn.w}}
+      [F32x4] tOut{F32x4{1.0 - fOut.x, 1.0 - fOut.y, 1.0 - fOut.z, 1.0 - fOut.w}}
+      [F32x4] cAbs{opbr_rgb_to_f32x4(mat.coatColor, lambdaNm)}
+      [f32] rInt{1.0 - (1.0 - fresnel_dielectric(0.5, 1.0 / etaCoat)) * (invEta * invEta)}
+      [F32x4] boost{F32x4{
+        1.0 / /std/math/max(0.05, 1.0 - rInt * cAbs.x * 0.5),
+        1.0 / /std/math/max(0.05, 1.0 - rInt * cAbs.y * 0.5),
+        1.0 / /std/math/max(0.05, 1.0 - rInt * cAbs.z * 0.5),
+        1.0 / /std/math/max(0.05, 1.0 - rInt * cAbs.w * 0.5)
+      }}
+      [F32x4] fSub{eval_base_slab(mat, ti.dir.mulScalar(-1.0), to.dir.mulScalar(-1.0), lambdaNm)}
+      [F32x4] through{opbr_mul(opbr_mul(tIn, tOut), opbr_mul(cAbs, opbr_mul(boost, fSub)))}
+      underFuzz = opbr_add(underFuzz, opbr_scale(through, coatW))
+      underFuzz = opbr_add(underFuzz, opbr_scale(eval_base_slab(mat, wi, wo, lambdaNm), 1.0 - coatW))
+    } else {
+      underFuzz = opbr_add(underFuzz, opbr_scale(eval_base_slab(mat, wi, wo, lambdaNm), 1.0 - coatW))
+    }
+  } else {
+    underFuzz = eval_base_slab(mat, wi, wo, lambdaNm)
+  }
+  return(opbr_add(total, opbr_scale(underFuzz, tFuzzI * tFuzzO)))
+}
+
+// Helper: evaluates fuzz exit bounce or returns final escaping BsdfSample.
+[public return<BsdfSample> effects(none)]
+sample_openpbr_layered(
+  [OpenPbrMaterial] mat, [Vec3] wi, [F32x4] lambdaNm, [f32] uLobe, [f32] u1, [f32] u2
+) {
+  if(/std/math/abs(wi.z) <= 1.0e-7) { return(BsdfSample{}) }
+  [f32] coatW{/std/math/clamp(mat.coatWeight, 0.0, 1.0)}
+  [f32] fuzzW{/std/math/clamp(mat.fuzzWeight, 0.0, 1.0)}
+  if(coatW <= 1.0e-5 && fuzzW <= 1.0e-5) { return(sample_base_slab(mat, wi, lambdaNm, uLobe, u1, u2)) }
+
+  [i32] seed{
+    convert<i32>(opbr_frac01(uLobe) * 100000.0) * 31 +
+    convert<i32>(opbr_frac01(u1) * 100000.0) * 17 +
+    convert<i32>(opbr_frac01(u2) * 100000.0) * 13 + 7
+  }
+  [F32x4 mut] throughput{f32x4_splat(1.0)}
+  [Vec3 mut] w{wi}
+  [bool mut] insideCoat{false}
+  [bool mut] insideFuzz{false}
+  [f32 mut] pdfAcc{1.0}
+  [f32 mut] curUL{uLobe}
+  [f32 mut] curU1{u1}
+  [f32 mut] curU2{u2}
+  [i32] maxB{openpbr_max_internal_bounces()}
+  [F32x4] fuzzCol{if(fuzzW > 0.0) { opbr_rgb_to_f32x4(mat.fuzzColor, lambdaNm) } else { f32x4_splat(1.0) }}
+  [F32x4] coatCol{if(coatW > 0.0) { opbr_rgb_to_f32x4(mat.coatColor, lambdaNm) } else { f32x4_splat(1.0) }}
+
+  // Step 0: Optional fuzz top microflake slab entry.
+  if(fuzzW > 1.0e-5 && w.z > 0.0) {
+    [f32] rFuzz{fuzzW * fuzz_directional_albedo(w.z, mat.fuzzRoughness)}
+    if(curUL < rFuzz) {
+      [Vec3] woF{opbr_sample_cosine(curU1, curU2)}
+      if(woF.z <= 0.0) { return(BsdfSample{}) }
+      [f32] pF{woF.z * opbr_inv_pi()}
+      [f32] fF{fuzzW * fuzz_lobe_eval(w, woF, mat.fuzzRoughness)}
+      return(BsdfSample{
+        [wo] woF,
+        [weight] opbr_scale(fuzzCol, (fF * woF.z) / (pF * /std/math/max(1.0e-5, rFuzz))),
+        [pdf] rFuzz * pF,
+        [valid] true
+      })
+    }
+    // Remap uLobe to uniform [0, 1) after surviving fuzz transmission!
+    curUL = /std/math/clamp((curUL - rFuzz) / /std/math/max(1.0e-6, 1.0 - rFuzz), 0.0, 0.99999)
+    insideFuzz = true
+  }
+
+  [bool] useCoat{coatW > 1.0e-5 && opbr_hash01(seed, 1) < coatW}
+
+  // Case A: Fuzz over base (no clearcoat).
+  if(!useCoat) {
+    for([i32 mut] b{0}; b < maxB; ++b) {
+      if(b > 0) {
+        curUL = opbr_hash01(seed, 30 + b * 5)
+        curU1 = opbr_hash01(seed, 31 + b * 5)
+        curU2 = opbr_hash01(seed, 32 + b * 5)
+      }
+      [BsdfSample] bs{sample_base_slab(mat, w, lambdaNm, curUL, curU1, curU2)}
+      if(!bs.valid) { return(BsdfSample{}) }
+      throughput = opbr_mul(throughput, bs.weight)
+      pdfAcc = pdfAcc * /std/math/max(1.0e-6, bs.pdf)
+      w = bs.wo
+      if(insideFuzz && w.z > 0.0) {
+        [f32] rFOut{fuzzW * fuzz_directional_albedo(w.z, mat.fuzzRoughness)}
+        if(opbr_hash01(seed, 33 + b * 5) >= rFOut) {
+          return(BsdfSample{[wo] w, [weight] throughput, [pdf] /std/math/clamp(pdfAcc * (1.0 - rFOut), 1.0e-6, 1.0e4), [valid] true})
+        }
+        throughput = opbr_mul(throughput, fuzzCol)
+        w = opbr_sample_cosine(opbr_hash01(seed, 34 + b * 5), opbr_hash01(seed, 35 + b * 5))
+      } else {
+        return(BsdfSample{[wo] w, [weight] throughput, [pdf] /std/math/clamp(pdfAcc, 1.0e-6, 1.0e4), [valid] true})
+      }
+    }
+    return(BsdfSample{[wo] w, [weight] throughput, [pdf] /std/math/clamp(pdfAcc, 1.0e-6, 1.0e4), [valid] true})
+  }
+
+  // Case B: Full position-free random walk (Top Coat + Thin-Film <-> Base, with Fuzz outer exit).
+  for([i32 mut] b{0}; b < maxB + 2; ++b) {
+    if(b > 0) {
+      curUL = opbr_hash01(seed, 100 + b * 7)
+      curU1 = opbr_hash01(seed, 101 + b * 7)
+      curU2 = opbr_hash01(seed, 102 + b * 7)
+    }
+    if(!insideCoat) {
+      [BsdfSample] cs{sample_coat_interface(mat, w, lambdaNm, 1.0, mat.coatIor, curUL, curU1, curU2)}
+      if(!cs.valid) { return(BsdfSample{}) }
+      throughput = opbr_mul(throughput, cs.weight)
+      pdfAcc = pdfAcc * /std/math/max(1.0e-6, cs.pdf)
+      if(cs.wo.z > 0.0) {
+        if(insideFuzz) {
+          [f32] rFOut{fuzzW * fuzz_directional_albedo(cs.wo.z, mat.fuzzRoughness)}
+          if(opbr_hash01(seed, 103 + b * 7) < rFOut) {
+            throughput = opbr_mul(throughput, fuzzCol)
+            w = opbr_sample_cosine(opbr_hash01(seed, 104 + b * 7), opbr_hash01(seed, 105 + b * 7))
+          } else {
+            return(BsdfSample{[wo] cs.wo, [weight] throughput, [pdf] /std/math/clamp(pdfAcc * (1.0 - rFOut), 1.0e-6, 1.0e4), [valid] true})
+          }
+        } else {
+          return(BsdfSample{[wo] cs.wo, [weight] throughput, [pdf] /std/math/clamp(pdfAcc, 1.0e-6, 1.0e4), [valid] true})
+        }
+      } else {
+        insideCoat = true
+        w = Vec3{-cs.wo.x, -cs.wo.y, -cs.wo.z}
+      }
+    } else {
+      [BsdfSample] bs{sample_base_slab(mat, w, lambdaNm, curUL, curU1, curU2)}
+      if(!bs.valid) { return(BsdfSample{}) }
+      throughput = opbr_mul(throughput, opbr_mul(bs.weight, coatCol))
+      pdfAcc = pdfAcc * /std/math/max(1.0e-6, bs.pdf)
+      if(b >= 3) {
+        [f32] surv{/std/math/clamp(opbr_max_lane(throughput), 0.1, 0.99)}
+        if(opbr_hash01(seed, 106 + b * 7) >= surv) { return(BsdfSample{}) }
+        throughput = opbr_scale(throughput, 1.0 / surv)
+      }
+      if(bs.wo.z <= 0.0) {
+        return(BsdfSample{[wo] bs.wo, [weight] throughput, [pdf] /std/math/clamp(pdfAcc, 1.0e-6, 1.0e4), [valid] true})
+      }
+      [Vec3] wExIn{Vec3{-bs.wo.x, -bs.wo.y, -bs.wo.z}}
+      [BsdfSample] ex{sample_coat_interface(mat, wExIn, lambdaNm, mat.coatIor, 1.0, opbr_hash01(seed, 200 + b * 5), opbr_hash01(seed, 201 + b * 5), opbr_hash01(seed, 202 + b * 5))}
+      if(!ex.valid) { return(BsdfSample{}) }
+      throughput = opbr_mul(throughput, ex.weight)
+      pdfAcc = pdfAcc * /std/math/max(1.0e-6, ex.pdf)
+      if(ex.wo.z > 0.0) {
+        insideCoat = false
+        if(insideFuzz) {
+          [f32] rFOut{fuzzW * fuzz_directional_albedo(ex.wo.z, mat.fuzzRoughness)}
+          if(opbr_hash01(seed, 203 + b * 5) < rFOut) {
+            throughput = opbr_mul(throughput, fuzzCol)
+            w = opbr_sample_cosine(opbr_hash01(seed, 204 + b * 5), opbr_hash01(seed, 205 + b * 5))
+          } else {
+            return(BsdfSample{[wo] ex.wo, [weight] throughput, [pdf] /std/math/clamp(pdfAcc * (1.0 - rFOut), 1.0e-6, 1.0e4), [valid] true})
+          }
+        } else {
+          return(BsdfSample{[wo] ex.wo, [weight] throughput, [pdf] /std/math/clamp(pdfAcc, 1.0e-6, 1.0e4), [valid] true})
+        }
+      } else {
+        w = Vec3{-ex.wo.x, -ex.wo.y, -ex.wo.z}
+      }
+    }
+  }
+  return(BsdfSample{[wo] Vec3{w.x, w.y, /std/math/abs(w.z)}, [weight] throughput, [pdf] /std/math/clamp(pdfAcc, 1.0e-6, 1.0e4), [valid] true})
+}
+
+[public return<f32> effects(none)]
+pdf_openpbr_layered([OpenPbrMaterial] mat, [Vec3] wi, [Vec3] wo) {
+  if(/std/math/abs(wi.z) <= 1.0e-7 || /std/math/abs(wo.z) <= 1.0e-7) { return(0.0) }
+  [f32] coatW{/std/math/clamp(mat.coatWeight, 0.0, 1.0)}
+  [f32] fuzzW{/std/math/clamp(mat.fuzzWeight, 0.0, 1.0)}
+  [f32 mut] pdf{pdf_base_slab(mat, wi, wo)}
+  if(wi.z > 0.0 && wo.z > 0.0 && coatW > 1.0e-5) {
+    [Vec3] wh{vec3_normalize(wi.add(wo))}
+    [f32] cAlpha{opbr_roughness_to_alpha(mat.coatRoughness)}
+    [f32] pCoat{fresnel_dielectric(wi.dot(wh), mat.coatIor) * ggx_vndf_pdf(wi, wh, cAlpha) / /std/math/max(1.0e-6, 4.0 * /std/math/abs(wi.dot(wh)))}
+    pdf = (1.0 - coatW * 0.5) * pdf + (coatW * 0.5) * pCoat
+  }
+  if(wi.z > 0.0 && wo.z > 0.0 && fuzzW > 1.0e-5) {
+    [f32] rFuzz{fuzzW * fuzz_directional_albedo(wi.z, mat.fuzzRoughness)}
+    pdf = (1.0 - rFuzz) * pdf + rFuzz * (wo.z * opbr_inv_pi())
+  }
+  return(/std/math/max(0.0, pdf))
+}

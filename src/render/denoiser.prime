@@ -1,0 +1,440 @@
+// PRISM Auxiliary-Feature Joint Bilateral / A-Trous Kernel-Predicting Offline Denoiser.
+// Pure domain module (zero /std/ui/* or FFI imports) runnable on PrimeStruct VM.
+// - Uses RenderFilm linear R/G/B, Albedo, Normal, and Welford Variance AOVs
+// - Preserves raw undenoised beauty channels alongside clean denoised R/G/B channels
+// - Multi-scale A-Trous wavelet passes (step = 1, 2, 4, ...) with firefly clamping
+// - Robust Average Network (RAN) progressive/temporal blend helper (ran_blend_films)
+// - Variance-guided adaptive tile stopping helper (film_adaptive_tile_needs_samples)
+import /std/collections/*
+import /std/math/*
+import<"../math/mat4.prime">
+import<"./spectrum.prime">
+import<"./film_color.prime">
+
+[public struct]
+DenoiseParams() {
+  [public f32] sigmaColor{2.5}
+  [public f32] sigmaNormal{0.15}
+  [public f32] sigmaAlbedo{0.12}
+  [public f32] fireflyClampSigma{4.0}
+  [public f32] minColorVar{0.001}
+  [public bool] preserveEnergy{true}
+}
+
+[public struct]
+DenoiseResult() {
+  [public i32] width{0}
+  [public i32] height{0}
+  [public vector<f32>] rawR{vector<f32>()}
+  [public vector<f32>] rawG{vector<f32>()}
+  [public vector<f32>] rawB{vector<f32>()}
+  [public vector<f32>] denoisedR{vector<f32>()}
+  [public vector<f32>] denoisedG{vector<f32>()}
+  [public vector<f32>] denoisedB{vector<f32>()}
+  [public i32] passesRun{0}
+  [public i32] firefliesClamped{0}
+}
+
+[public return<DenoiseParams> effects(none)]
+denoise_default_params() {
+  return(DenoiseParams{})
+}
+
+[private return<f32> effects(none)]
+atrous_kernel_1d([i32] offset) {
+  [i32] a{if(offset < 0) { -offset } else { offset }}
+  if(a == 0) { return(0.375) }  // 6/16
+  if(a == 1) { return(0.25) }   // 4/16
+  if(a == 2) { return(0.0625) } // 1/16
+  return(0.0)
+}
+
+[private return<f32> effects(none)]
+dist_sq_3([f32] ar, [f32] ag, [f32] ab, [f32] br, [f32] bg, [f32] bb) {
+  [f32] dr{ar - br}
+  [f32] dg{ag - bg}
+  [f32] db{ab - bb}
+  return(dr * dr + dg * dg + db * db)
+}
+
+[private return<f32> effects(none)]
+safe_exp_neg([f32] x) {
+  if(x <= 0.0) { return(1.0) }
+  if(x >= 40.0) { return(0.0) }
+  return(/std/math/exp(-x))
+}
+
+[private return<i32> effects(none)]
+clamp_coord([i32] v, [i32] hi) {
+  if(v < 0) { return(0) }
+  if(v >= hi) { return(hi - 1) }
+  return(v)
+}
+
+[private return<f32> effects(none)]
+rgb_lum([f32] r, [f32] g, [f32] b) {
+  return(0.2722287168 * r + 0.6740817658 * g + 0.0536895174 * b)
+}
+
+// Variance-guided adaptive sampling decision for tile [x0, x1) x [y0, y1).
+// Returns true if any pixel lacks >= 2 samples or mean relative variance exceeds threshold.
+[public return<bool> effects(none)]
+film_adaptive_tile_needs_samples(
+  [RenderFilm] film,
+  [i32] x0,
+  [i32] y0,
+  [i32] x1,
+  [i32] y1,
+  [f32] varianceThreshold
+) {
+  if(film.width <= 0 || film.height <= 0) { return(false) }
+  [i32] cx0{/std/math/clamp(x0, 0, film.width)}
+  [i32] cx1{/std/math/clamp(x1, 0, film.width)}
+  [i32] cy0{/std/math/clamp(y0, 0, film.height)}
+  [i32] cy1{/std/math/clamp(y1, 0, film.height)}
+  if(cx1 <= cx0 || cy1 <= cy0) { return(false) }
+
+  [f32 mut] varSum{0.0}
+  [i32 mut] count{0}
+  for([i32 mut] y{cy0}; y < cy1; ++y) {
+    for([i32 mut] x{cx0}; x < cx1; ++x) {
+      [i32] idx{y * film.width + x}
+      [f32] n{film.sampleCount[idx]}
+      if(n < 2.0) {
+        return(true)
+      }
+      [f32] denom{/std/math/max(0.05, /std/math/abs(film.mean[idx]))}
+      [f32] relVar{film.variance[idx] / (n * denom * denom)}
+      varSum = varSum + relVar
+      count = count + 1
+    }
+  }
+  if(count == 0) { return(false) }
+  return((varSum / convert<f32>(count)) > varianceThreshold)
+}
+
+// Multi-scale auxiliary-feature joint bilateral A-Trous denoiser with custom parameters.
+// Preserves raw undenoised beauty channels in res.rawR/G/B and writes filtered pixels to res.denoisedR/G/B.
+[public return<DenoiseResult> effects(heap_alloc)]
+denoise_render_film_with_params([RenderFilm] film, [i32] passes, [DenoiseParams] params) {
+  [i32] w{film.width}
+  [i32] h{film.height}
+  [i32] n{w * h}
+  [DenoiseResult mut] res{DenoiseResult{[width] w, [height] h}}
+  if(n <= 0) { return(res) }
+
+  // 1. Normalize raw beauty, albedo, normal, and variance AOVs (leaving input film untouched).
+  [vector<f32> mut] albR{vector<f32>()}
+  [vector<f32> mut] albG{vector<f32>()}
+  [vector<f32> mut] albB{vector<f32>()}
+  [vector<f32> mut] nrmX{vector<f32>()}
+  [vector<f32> mut] nrmY{vector<f32>()}
+  [vector<f32> mut] nrmZ{vector<f32>()}
+  [vector<f32> mut] curR{vector<f32>()}
+  [vector<f32> mut] curG{vector<f32>()}
+  [vector<f32> mut] curB{vector<f32>()}
+  [vector<f32> mut] curVar{vector<f32>()}
+
+  [f32 mut] rawEnergySum{0.0}
+  for([i32 mut] i{0}; i < n; ++i) {
+    [f32] ws{film.weightSum[i]}
+    [f32] inv{if(ws > 0.0) { 1.0 / ws } else { 0.0 }}
+    [f32] rr{film.rgbR[i] * inv}
+    [f32] rg{film.rgbG[i] * inv}
+    [f32] rb{film.rgbB[i] * inv}
+    res.rawR.push(rr)
+    res.rawG.push(rg)
+    res.rawB.push(rb)
+    curR.push(rr)
+    curG.push(rg)
+    curB.push(rb)
+    rawEnergySum = rawEnergySum + rr + rg + rb
+
+    albR.push(film.albedoR[i] * inv)
+    albG.push(film.albedoG[i] * inv)
+    albB.push(film.albedoB[i] * inv)
+
+    [Vec3] rawN{Vec3{film.normalX[i] * inv, film.normalY[i] * inv, film.normalZ[i] * inv}}
+    [f32] nLenSq{vec3_length_sq(rawN)}
+    if(nLenSq > 1.0e-12) {
+      [Vec3] un{vec3_normalize(rawN)}
+      nrmX.push(un.x); nrmY.push(un.y); nrmZ.push(un.z)
+    } else {
+      nrmX.push(0.0); nrmY.push(0.0); nrmZ.push(0.0)
+    }
+
+    // Use Welford online variance; if zero (e.g. 1 sample), keep a tiny floor.
+    [f32] sc{film.sampleCount[i]}
+    [f32] v{if(sc > 1.0) { /std/math/max(film.variance[i], 0.0) } else { params.minColorVar }}
+    curVar.push(v)
+  }
+
+  // 2. Firefly clamping pre-pass against edge-aware 3x3 neighbor statistics.
+  [f32] nSigSq{/std/math/max(1.0e-6, params.sigmaNormal * params.sigmaNormal)}
+  [f32] aSigSq{/std/math/max(1.0e-6, params.sigmaAlbedo * params.sigmaAlbedo)}
+  [vector<f32> mut] clampedR{curR}
+  [vector<f32> mut] clampedG{curG}
+  [vector<f32> mut] clampedB{curB}
+  if(params.fireflyClampSigma > 0.0) {
+    for([i32 mut] y{0}; y < h; ++y) {
+      for([i32 mut] x{0}; x < w; ++x) {
+        [i32] idx{y * w + x}
+        [f32] cLum{rgb_lum(curR[idx], curG[idx], curB[idx])}
+        [f32 mut] lumSum{0.0}
+        [f32 mut] lumSqSum{0.0}
+        [f32 mut] nCnt{0.0}
+        for([i32 mut] ky{-1}; ky <= 1; ++ky) {
+          for([i32 mut] kx{-1}; kx <= 1; ++kx) {
+            if(kx != 0 || ky != 0) {
+              [i32] nx{clamp_coord(x + kx, w)}
+              [i32] ny{clamp_coord(y + ky, h)}
+              [i32] q{ny * w + nx}
+              [f32] nDot{nrmX[idx] * nrmX[q] + nrmY[idx] * nrmY[q] + nrmZ[idx] * nrmZ[q]}
+              [f32] aDistSq{dist_sq_3(albR[idx], albG[idx], albB[idx], albR[q], albG[q], albB[q])}
+              if(nDot > 0.5 && aDistSq < 0.25) {
+                [f32] qLum{rgb_lum(curR[q], curG[q], curB[q])}
+                lumSum = lumSum + qLum
+                lumSqSum = lumSqSum + qLum * qLum
+                nCnt = nCnt + 1.0
+              }
+            }
+          }
+        }
+        if(nCnt >= 3.0) {
+          [f32] meanL{lumSum / nCnt}
+          [f32] varL{/std/math/max(params.minColorVar, lumSqSum / nCnt - meanL * meanL)}
+          [f32] stdL{/std/math/sqrt(varL)}
+          [f32] maxAllowed{meanL + params.fireflyClampSigma * stdL}
+          if(cLum > maxAllowed && cLum > 1.0e-6) {
+            [f32] s{maxAllowed / cLum}
+            clampedR[idx] = curR[idx] * s
+            clampedG[idx] = curG[idx] * s
+            clampedB[idx] = curB[idx] * s
+            res.firefliesClamped = res.firefliesClamped + 1
+          }
+        }
+      }
+    }
+    curR = clampedR
+    curG = clampedG
+    curB = clampedB
+  }
+
+  // 3. Multi-scale A-Trous wavelet passes (step = 1, 2, 4, ...).
+  [i32] numPasses{/std/math/max(0, passes)}
+  [f32] cSigSq{/std/math/max(1.0e-6, params.sigmaColor * params.sigmaColor)}
+  [i32 mut] step{1}
+  for([i32 mut] p{0}; p < numPasses; ++p) {
+    [vector<f32> mut] nextR{vector<f32>()}
+    [vector<f32> mut] nextG{vector<f32>()}
+    [vector<f32> mut] nextB{vector<f32>()}
+    [vector<f32> mut] nextVar{vector<f32>()}
+
+    for([i32 mut] y{0}; y < h; ++y) {
+      for([i32 mut] x{0}; x < w; ++x) {
+        [i32] idx{y * w + x}
+        [f32] pR{curR[idx]}; [f32] pG{curG[idx]}; [f32] pB{curB[idx]}
+        [f32] pAR{albR[idx]}; [f32] pAG{albG[idx]}; [f32] pAB{albB[idx]}
+        [f32] pNX{nrmX[idx]}; [f32] pNY{nrmY[idx]}; [f32] pNZ{nrmZ[idx]}
+        [f32] pVar{curVar[idx]}
+        [bool] hasN{pNX * pNX + pNY * pNY + pNZ * pNZ > 0.5}
+
+        [f32 mut] sumR{0.0}; [f32 mut] sumG{0.0}; [f32 mut] sumB{0.0}
+        [f32 mut] sumVarNum{0.0}
+        [f32 mut] sumW{0.0}
+
+        for([i32 mut] ky{-2}; ky <= 2; ++ky) {
+          [f32] wy{atrous_kernel_1d(ky)}
+          [i32] sy{clamp_coord(y + ky * step, h)}
+          for([i32 mut] kx{-2}; kx <= 2; ++kx) {
+            [f32] wSpatial{wy * atrous_kernel_1d(kx)}
+            [i32] sx{clamp_coord(x + kx * step, w)}
+            [i32] q{sy * w + sx}
+
+            // Normal similarity edge-stopping weight
+            [f32 mut] wN{1.0}
+            if(hasN) {
+              [f32] nDot{pNX * nrmX[q] + pNY * nrmY[q] + pNZ * nrmZ[q]}
+              if(nDot <= 0.0) {
+                wN = 0.0
+              } else {
+                wN = safe_exp_neg((1.0 - nDot) / nSigSq)
+              }
+            }
+
+            if(wN > 1.0e-6) {
+              // Albedo similarity edge-stopping weight
+              [f32] aDistSq{dist_sq_3(pAR, pAG, pAB, albR[q], albG[q], albB[q])}
+              [f32] wA{safe_exp_neg(aDistSq / aSigSq)}
+
+              // Variance-scaled color similarity weight
+              [f32] cDistSq{dist_sq_3(pR, pG, pB, curR[q], curG[q], curB[q])}
+              [f32] varScale{/std/math/max(params.minColorVar, cSigSq * /std/math/max(pVar, curVar[q]))}
+              [f32] wC{safe_exp_neg(cDistSq / (2.0 * varScale))}
+
+              [f32] wt{wSpatial * wN * wA * wC}
+              sumR = sumR + curR[q] * wt
+              sumG = sumG + curG[q] * wt
+              sumB = sumB + curB[q] * wt
+              sumVarNum = sumVarNum + wt * wt * curVar[q]
+              sumW = sumW + wt
+            }
+          }
+        }
+
+        if(sumW > 1.0e-12) {
+          nextR.push(sumR / sumW)
+          nextG.push(sumG / sumW)
+          nextB.push(sumB / sumW)
+          nextVar.push(sumVarNum / (sumW * sumW))
+        } else {
+          nextR.push(pR)
+          nextG.push(pG)
+          nextB.push(pB)
+          nextVar.push(pVar)
+        }
+      }
+    }
+
+    curR = nextR
+    curG = nextG
+    curB = nextB
+    curVar = nextVar
+    step = step * 2
+  }
+
+  // Optional global energy conservation adjustment (keeps mean radiance intact).
+  if(params.preserveEnergy && numPasses > 0 && rawEnergySum > 1.0e-6) {
+    [f32 mut] denEnergySum{0.0}
+    for([i32 mut] i{0}; i < n; ++i) {
+      denEnergySum = denEnergySum + curR[i] + curG[i] + curB[i]
+    }
+    if(denEnergySum > 1.0e-6) {
+      [f32] ratio{rawEnergySum / denEnergySum}
+      for([i32 mut] i{0}; i < n; ++i) {
+        curR[i] = curR[i] * ratio
+        curG[i] = curG[i] * ratio
+        curB[i] = curB[i] * ratio
+      }
+    }
+  }
+
+  res.denoisedR = curR
+  res.denoisedG = curG
+  res.denoisedB = curB
+  res.passesRun = numPasses
+  return(res)
+}
+
+[public return<DenoiseResult> effects(heap_alloc)]
+denoise_render_film([RenderFilm] film, [i32] passes) {
+  return(denoise_render_film_with_params(film, passes, denoise_default_params()))
+}
+
+// Robust Average Network (RAN) progressive/temporal blend helper.
+// Blends `prevFilm` (history) and `currFilm` (new frame) with history weight `1 - alpha`
+// and new-frame weight `alpha`, clamping extreme single-frame luminance outliers relative
+// to the previous frame's Welford standard deviation.
+[public return<RenderFilm> effects(heap_alloc)]
+ran_blend_films([RenderFilm] prevFilm, [RenderFilm] currFilm, [f32] alpha) {
+  [i32] w{currFilm.width}
+  [i32] h{currFilm.height}
+  [RenderFilm mut] out{film_new(w, h)}
+  if(prevFilm.width != w || prevFilm.height != h) {
+    [i32] m{w * h}
+    for([i32 mut] i{0}; i < m; ++i) {
+      out.rgbR[i] = currFilm.rgbR[i]; out.rgbG[i] = currFilm.rgbG[i]; out.rgbB[i] = currFilm.rgbB[i]
+      out.weightSum[i] = currFilm.weightSum[i]
+      out.xyzX[i] = currFilm.xyzX[i]; out.xyzY[i] = currFilm.xyzY[i]; out.xyzZ[i] = currFilm.xyzZ[i]
+      out.albedoR[i] = currFilm.albedoR[i]; out.albedoG[i] = currFilm.albedoG[i]; out.albedoB[i] = currFilm.albedoB[i]
+      out.normalX[i] = currFilm.normalX[i]; out.normalY[i] = currFilm.normalY[i]; out.normalZ[i] = currFilm.normalZ[i]
+      out.polarDoLP[i] = currFilm.polarDoLP[i]; out.polarAoLP[i] = currFilm.polarAoLP[i]; out.polarDoCP[i] = currFilm.polarDoCP[i]
+      out.causticR[i] = currFilm.causticR[i]; out.causticG[i] = currFilm.causticG[i]; out.causticB[i] = currFilm.causticB[i]
+      out.sampleCount[i] = currFilm.sampleCount[i]
+      out.mean[i] = currFilm.mean[i]
+      out.m2[i] = currFilm.m2[i]
+      out.variance[i] = currFilm.variance[i]
+    }
+    return(out)
+  }
+
+  [f32] a{/std/math/clamp(alpha, 0.0, 1.0)}
+  [f32] invA{1.0 - a}
+  [i32] n{w * h}
+
+  for([i32 mut] i{0}; i < n; ++i) {
+    [f32] pw{prevFilm.weightSum[i]}
+    [f32] cw{currFilm.weightSum[i]}
+    if(pw <= 0.0 && cw <= 0.0) {
+      out.weightSum[i] = 0.0
+    } else {
+      if(pw <= 0.0) {
+        out.rgbR[i] = currFilm.rgbR[i]; out.rgbG[i] = currFilm.rgbG[i]; out.rgbB[i] = currFilm.rgbB[i]
+        out.weightSum[i] = cw
+        out.albedoR[i] = currFilm.albedoR[i]; out.albedoG[i] = currFilm.albedoG[i]; out.albedoB[i] = currFilm.albedoB[i]
+        out.normalX[i] = currFilm.normalX[i]; out.normalY[i] = currFilm.normalY[i]; out.normalZ[i] = currFilm.normalZ[i]
+        out.xyzX[i] = currFilm.xyzX[i]; out.xyzY[i] = currFilm.xyzY[i]; out.xyzZ[i] = currFilm.xyzZ[i]
+        out.sampleCount[i] = currFilm.sampleCount[i]
+        out.mean[i] = currFilm.mean[i]
+        out.m2[i] = currFilm.m2[i]
+        out.variance[i] = currFilm.variance[i]
+      } else {
+        [f32] pInv{1.0 / pw}
+        [f32] cInv{if(cw > 0.0) { 1.0 / cw } else { 0.0 }}
+
+        [f32] pr{prevFilm.rgbR[i] * pInv}
+        [f32] pg{prevFilm.rgbG[i] * pInv}
+        [f32] pb{prevFilm.rgbB[i] * pInv}
+        [f32 mut] cr{currFilm.rgbR[i] * cInv}
+        [f32 mut] cg{currFilm.rgbG[i] * cInv}
+        [f32 mut] cb{currFilm.rgbB[i] * cInv}
+
+        // Robust firefly rejection against history Welford mean + 4*std when available.
+        [f32] pLum{rgb_lum(pr, pg, pb)}
+        [f32] cLum{rgb_lum(cr, cg, cb)}
+        [f32] pStd{/std/math/sqrt(/std/math/max(0.001, prevFilm.variance[i]))}
+        [f32] limit{pLum + 4.0 * pStd}
+        if(prevFilm.sampleCount[i] >= 4.0 && cLum > limit && cLum > 1.0e-6) {
+          [f32] s{limit / cLum}
+          cr = cr * s; cg = cg * s; cb = cb * s
+        }
+
+        [f32] bw{invA * pw + a * cw}
+        [f32] outR{invA * pr + a * cr}
+        [f32] outG{invA * pg + a * cg}
+        [f32] outB{invA * pb + a * cb}
+        out.rgbR[i] = outR * bw
+        out.rgbG[i] = outG * bw
+        out.rgbB[i] = outB * bw
+        out.weightSum[i] = bw
+
+        [Vec3] outXyz{acescg_to_xyz(Vec3{outR, outG, outB})}
+        out.xyzX[i] = outXyz.x * bw
+        out.xyzY[i] = outXyz.y * bw
+        out.xyzZ[i] = outXyz.z * bw
+
+        out.albedoR[i] = (invA * prevFilm.albedoR[i] * pInv + a * currFilm.albedoR[i] * cInv) * bw
+        out.albedoG[i] = (invA * prevFilm.albedoG[i] * pInv + a * currFilm.albedoG[i] * cInv) * bw
+        out.albedoB[i] = (invA * prevFilm.albedoB[i] * pInv + a * currFilm.albedoB[i] * cInv) * bw
+
+        out.normalX[i] = (invA * prevFilm.normalX[i] * pInv + a * currFilm.normalX[i] * cInv) * bw
+        out.normalY[i] = (invA * prevFilm.normalY[i] * pInv + a * currFilm.normalY[i] * cInv) * bw
+        out.normalZ[i] = (invA * prevFilm.normalZ[i] * pInv + a * currFilm.normalZ[i] * cInv) * bw
+
+        out.polarDoLP[i] = (invA * prevFilm.polarDoLP[i] * pInv + a * currFilm.polarDoLP[i] * cInv) * bw
+        out.polarAoLP[i] = (invA * prevFilm.polarAoLP[i] * pInv + a * currFilm.polarAoLP[i] * cInv) * bw
+        out.polarDoCP[i] = (invA * prevFilm.polarDoCP[i] * pInv + a * currFilm.polarDoCP[i] * cInv) * bw
+
+        out.causticR[i] = (invA * prevFilm.causticR[i] * pInv + a * currFilm.causticR[i] * cInv) * bw
+        out.causticG[i] = (invA * prevFilm.causticG[i] * pInv + a * currFilm.causticG[i] * cInv) * bw
+        out.causticB[i] = (invA * prevFilm.causticB[i] * pInv + a * currFilm.causticB[i] * cInv) * bw
+
+        out.sampleCount[i] = prevFilm.sampleCount[i] + currFilm.sampleCount[i]
+        out.mean[i] = invA * prevFilm.mean[i] + a * currFilm.mean[i]
+        out.variance[i] = invA * invA * prevFilm.variance[i] + a * a * currFilm.variance[i]
+        out.m2[i] = out.variance[i] * /std/math/max(1.0, out.sampleCount[i] - 1.0)
+      }
+    }
+  }
+  return(out)
+}

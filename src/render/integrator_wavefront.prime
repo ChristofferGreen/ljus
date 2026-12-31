@@ -1,0 +1,930 @@
+// PRISM SOA Wavefront Path Tracer & Spectral Scene Engine.
+// Supports Hero-Wavelength 4-lane spectral path tracing, NEE + Power-Heuristic MIS,
+// Russian Roulette, physical dispersive glass (nested dielectric stack + Beer-Lambert),
+// OpenPBR layered materials, caustic shadow pass-through, and scissor Render Region.
+//
+// Pure domain module (zero /std/ui/* or FFI imports) so primec --test runs on the VM.
+import /std/collections/*
+import /std/math/*
+import /std/simd/*
+import<"../math/mat4.prime">
+import<"../math/geometry.prime">
+import<"spectrum.prime">
+import<"sampler.prime">
+import<"bvh_cwbvh.prime">
+import<"bsdf_dielectric.prime">
+import<"bsdf_layered.prime">
+import<"film_color.prime">
+import<"gpu_env_dof.prime">
+
+// Procedural texture tags for RenderMaterialMeta.
+[public return<i32> effects(none)] TEX_NONE() { return(0) }
+[public return<i32> effects(none)] TEX_CHECKERBOARD() { return(1) }
+
+[private return<f32> effects(none)] wf_pi() { return(3.14159265359) }
+[private return<f32> effects(none)] wf_inv_pi() { return(0.31830988618) }
+[private return<f32> effects(none)] wf_two_pi() { return(6.28318530718) }
+[private return<f32> effects(none)] wf_ray_eps() { return(1.0e-3) }
+
+// --- Pure F32x4 lane helpers (VM-safe: avoids SIMD .get() opcodes) ---
+
+[private return<F32x4> effects(none)] wf_f4_splat([f32] v) { return(F32x4{v, v, v, v}) }
+[private return<F32x4> effects(none)] wf_f4_add([F32x4] a, [F32x4] b) { return(F32x4{a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w}) }
+[private return<F32x4> effects(none)] wf_f4_mul([F32x4] a, [F32x4] b) { return(F32x4{a.x * b.x, a.y * b.y, a.z * b.z, a.w * b.w}) }
+[private return<F32x4> effects(none)] wf_f4_scale([F32x4] a, [f32] s) { return(F32x4{a.x * s, a.y * s, a.z * s, a.w * s}) }
+[private return<f32> effects(none)] wf_f4_max([F32x4] a) { return(/std/math/max(/std/math/max(a.x, a.y), /std/math/max(a.z, a.w))) }
+
+[private return<bool> effects(none)] wf_is_finite([f32] x) { return(x == x && x > -1.0e30 && x < 1.0e30) }
+
+[private return<F32x4> effects(none)]
+wf_clamp_spectral([F32x4] v, [f32] hi) {
+  [f32] rx{if(wf_is_finite(v.x)) { /std/math/clamp(v.x, 0.0, hi) } else { 0.0 }}
+  [f32] ry{if(wf_is_finite(v.y)) { /std/math/clamp(v.y, 0.0, hi) } else { 0.0 }}
+  [f32] rz{if(wf_is_finite(v.z)) { /std/math/clamp(v.z, 0.0, hi) } else { 0.0 }}
+  [f32] rw{if(wf_is_finite(v.w)) { /std/math/clamp(v.w, 0.0, hi) } else { 0.0 }}
+  return(F32x4{rx, ry, rz, rw})
+}
+
+// VM-safe spectral integration: 4-lane HeroWavelengths -> linear ACEScg (AP1).
+[private return<Vec3> effects(none)]
+wf_spectrum_to_acescg([HeroWavelengths] hw, [F32x4] vals, [f32] invNormY) {
+  [F32x4] safe{wf_clamp_spectral(vals, 1.0e6)}
+  [Vec3 mut] xyz{Vec3{0.0, 0.0, 0.0}}
+  [f32] w0{safe.x * hw.invPdf.x}
+  if(w0 != 0.0) { xyz = xyz.add(cie_xyz_at_nm(hw.lambdaNm.x).mulScalar(w0)) }
+  [f32] w1{safe.y * hw.invPdf.y}
+  if(w1 != 0.0) { xyz = xyz.add(cie_xyz_at_nm(hw.lambdaNm.y).mulScalar(w1)) }
+  [f32] w2{safe.z * hw.invPdf.z}
+  if(w2 != 0.0) { xyz = xyz.add(cie_xyz_at_nm(hw.lambdaNm.z).mulScalar(w2)) }
+  [f32] w3{safe.w * hw.invPdf.w}
+  if(w3 != 0.0) { xyz = xyz.add(cie_xyz_at_nm(hw.lambdaNm.w).mulScalar(w3)) }
+  [Vec3] xyzNorm{xyz.mulScalar(0.25 * invNormY)}
+  [Vec3] acg{xyz_to_acescg(xyzNorm)}
+  return(Vec3{
+    /std/math/max(0.0, acg.x),
+    /std/math/max(0.0, acg.y),
+    /std/math/max(0.0, acg.z)
+  })
+}
+
+// Fast linear-sRGB spectral upsampling using precomputed Jakob-Hanika coefficients.
+[private return<F32x4> effects(none)]
+wf_eval_spec([Rgb2SpecCoeffs] c, [F32x4] lam, [f32] scale) {
+  if(scale <= 0.0) { return(wf_f4_splat(0.0)) }
+  return(F32x4{
+    eval_jakob_hanika(c, lam.x) * scale,
+    eval_jakob_hanika(c, lam.y) * scale,
+    eval_jakob_hanika(c, lam.z) * scale,
+    eval_jakob_hanika(c, lam.w) * scale
+  })
+}
+
+// Illuminant spectrum scaled by CIE D65 SPD so white under scale=1.0 integrates to Y=1.0
+// (matching rgb_to_spec_coeffs normalization against cie_d65_y_norm()).
+[private return<F32x4> effects(none)]
+wf_eval_illum_spec([Rgb2SpecCoeffs] c, [F32x4] lam, [f32] scale) {
+  if(scale <= 0.0) { return(wf_f4_splat(0.0)) }
+  return(F32x4{
+    eval_jakob_hanika(c, lam.x) * cie_d65_at_nm(lam.x) * scale,
+    eval_jakob_hanika(c, lam.y) * cie_d65_at_nm(lam.y) * scale,
+    eval_jakob_hanika(c, lam.z) * cie_d65_at_nm(lam.z) * scale,
+    eval_jakob_hanika(c, lam.w) * cie_d65_at_nm(lam.w) * scale
+  })
+}
+
+[private return<f32> effects(none)]
+wf_checker_weight([Vec3] p, [Vec2] uv, [f32] scale, [bool] useWorldXZ) {
+  [f32] s{/std/math/max(0.05, scale)}
+  [f32] u{if(useWorldXZ) { p.x * s } else { uv.x * s }}
+  [f32] v{if(useWorldXZ) { p.z * s } else { uv.y * s }}
+  [i32] sum{convert<i32>(/std/math/floor(u)) + convert<i32>(/std/math/floor(v))}
+  [i32] m{sum - (sum / 2) * 2}
+  if(m != 0) { return(1.0) }
+  return(0.0)
+}
+
+// Orthonormal basis around unit normal n (Duff et al. 2017 branchless ONB).
+[private struct]
+WfBasis() {
+  [public Vec3] t{Vec3{1.0, 0.0, 0.0}}
+  [public Vec3] b{Vec3{0.0, 1.0, 0.0}}
+  [public Vec3] n{Vec3{0.0, 0.0, 1.0}}
+}
+
+[private return<WfBasis> effects(none)]
+wf_make_basis([Vec3] nIn) {
+  [Vec3] n{vec3_normalize(nIn)}
+  [f32] sign{if(n.z < 0.0) { -1.0 } else { 1.0 }}
+  [f32] a{-1.0 / (sign + n.z)}
+  [f32] b{n.x * n.y * a}
+  [Vec3] t{Vec3{1.0 + sign * n.x * n.x * a, sign * b, -sign * n.x}}
+  [Vec3] bt{Vec3{b, sign + n.y * n.y * a, -n.y}}
+  return(WfBasis{[t] t, [b] bt, [n] n})
+}
+
+[private return<Vec3> effects(none)]
+wf_to_local([WfBasis] b, [Vec3] v) {
+  return(Vec3{v.dot(b.t), v.dot(b.b), v.dot(b.n)})
+}
+
+[private return<Vec3> effects(none)]
+wf_to_world([WfBasis] b, [Vec3] v) {
+  return(b.t.mulScalar(v.x).add(b.b.mulScalar(v.y)).add(b.n.mulScalar(v.z)))
+}
+
+// Fast deterministic pure-arithmetic per-ray PRNG (zero allocation, VM-safe).
+[private return<f32> effects(none)]
+wf_rng_01([u64 mut] state) {
+  // LCG (mod 2^32) + Murmur3 avalanche from sampler.prime.
+  state = u64_add32(u64_mul32(state, 1664525u64), 1013904223u64)
+  return(u32_to_unit_f32(u64_hash_mix(state)))
+}
+
+// ---------------------------------------------------------------------------
+// Public Scene, Material Metadata, Area Light, Camera & Config Types
+// ---------------------------------------------------------------------------
+
+[public struct]
+RenderMaterialMeta() {
+  [public i32] texType{0}; [public f32] texScale{2.0}; [public bool] texUseWorldXZ{true}
+  [public Vec3] texColorA{Vec3{0.85, 0.85, 0.85}}; [public Vec3] texColorB{Vec3{0.12, 0.12, 0.14}}
+  [public bool] isGlass{false}; [public bool] useGlassPreset{false}; [public GlassPreset] glassPreset{GlassPreset.bk7}
+  [public i32] mediumPriority{10}; [public Vec3] absorptionSigma{Vec3{0.0, 0.0, 0.0}}
+  // Precomputed Jakob-Hanika spectral coefficients (built once per scene).
+  [public Rgb2SpecCoeffs] baseSpec{Rgb2SpecCoeffs{}}; [public Rgb2SpecCoeffs] texSpecB{Rgb2SpecCoeffs{}}
+  [public Rgb2SpecCoeffs] transSpec{Rgb2SpecCoeffs{}}; [public Rgb2SpecCoeffs] emitSpec{Rgb2SpecCoeffs{}}
+  [public f32] emitScale{0.0}
+}
+
+[public struct]
+AreaLight() {
+  [public Vec3] p0{Vec3{0.0, 0.0, 0.0}}; [public Vec3] edgeU{Vec3{1.0, 0.0, 0.0}}; [public Vec3] edgeV{Vec3{0.0, 0.0, 1.0}}
+  [public Vec3] normal{Vec3{0.0, -1.0, 0.0}}; [public f32] area{1.0}
+  [public Vec3] emissionRgb{Vec3{1.0, 1.0, 1.0}}; [public f32] emissionScale{10.0}
+  [public Rgb2SpecCoeffs] emitSpec{Rgb2SpecCoeffs{}}; [public i32] materialId{-1}
+}
+
+[public return<AreaLight> effects(none)]
+make_area_light_quad([Vec3] center, [Vec3] halfU, [Vec3] halfV, [Vec3] emissionColor, [f32] luminance, [i32] materialId) {
+  [Vec3] eU{halfU.mulScalar(2.0)}
+  [Vec3] eV{halfV.mulScalar(2.0)}
+  [Vec3] p0{center.sub(halfU).sub(halfV)}
+  [Vec3] cr{eU.cross(eV)}
+  [f32] area{/std/math/max(1.0e-6, vec3_length(cr))}
+  [Vec3] n{vec3_normalize(cr)}
+  [f32] mx{/std/math/max(emissionColor.x, /std/math/max(emissionColor.y, emissionColor.z))}
+  [Vec3] normCol{if(mx > 1.0e-6) { emissionColor.mulScalar(1.0 / mx) } else { Vec3{1.0, 1.0, 1.0} }}
+  [f32] scale{luminance * /std/math/max(mx, 0.0)}
+  return(AreaLight{
+    [p0] p0, [edgeU] eU, [edgeV] eV, [normal] n, [area] area,
+    [emissionRgb] normCol, [emissionScale] scale,
+    [emitSpec] rgb_to_spec_coeffs(normCol),
+    [materialId] materialId
+  })
+}
+
+[public struct]
+RenderCamera() {
+  [public Vec3] eye{Vec3{0.0, 0.0, 5.0}}; [public Vec3] target{Vec3{0.0, 0.0, 0.0}}; [public Vec3] up{Vec3{0.0, 1.0, 0.0}}
+  [public f32] fovYDeg{45.0}; [public f32] aspect{1.0}
+  [public f32] apertureRadius{0.0}; [public f32] focusDistance{3.5}; [public i32] apertureBlades{6}
+  [public f32] apertureRotation{0.0}; [public f32] anamorphicRatio{1.0}
+}
+
+[public return<Ray> effects(none)]
+render_camera_ray([RenderCamera] cam, [f32] u, [f32] v) {
+  [Vec3] fwd{vec3_normalize(cam.target.sub(cam.eye))}
+  [Vec3] right{vec3_normalize(fwd.cross(cam.up))}
+  [Vec3] up{vec3_normalize(right.cross(fwd))}
+  [f32] halfH{/std/math/tan(cam.fovYDeg * 0.0174532925 * 0.5)}
+  [f32] halfW{halfH * /std/math/max(0.05, cam.aspect)}
+  // Screen coordinates: u in [0, 1] left->right, v in [0, 1] top->bottom.
+  [f32] sx{2.0 * u - 1.0}
+  [f32] sy{1.0 - 2.0 * v}
+  [Vec3] dir{vec3_normalize(fwd.add(right.mulScalar(sx * halfW)).add(up.mulScalar(sy * halfH)))}
+  return(Ray{[origin] cam.eye, [dir] dir})
+}
+
+[public struct]
+RenderConfig() {
+  [public i32] width{64}; [public i32] height{64}; [public i32] spp{8}; [public i32] maxBounces{10}
+  [public u64] baseSeed{1337u64}
+  [public bool] useRegion{false}; [public i32] regX0{0}; [public i32] regY0{0}; [public i32] regX1{0}; [public i32] regY1{0}
+  [public bool] useAgx{true}; [public f32] exposure{0.0}
+}
+
+[public struct]
+RenderScene() {
+  [public CwbvhTlas] tlas{CwbvhTlas{}}
+  [public vector<OpenPbrMaterial>] materials{vector<OpenPbrMaterial>()}
+  [public vector<RenderMaterialMeta>] matMeta{vector<RenderMaterialMeta>()}
+  [public vector<AreaLight>] lights{vector<AreaLight>()}
+  [public bool] hasSky{false}
+  [public Vec3] envZenith{Vec3{0.25, 0.45, 0.90}}; [public Vec3] envHorizon{Vec3{0.75, 0.85, 0.98}}; [public Vec3] envGround{Vec3{0.18, 0.17, 0.16}}
+  [public f32] envIntensity{1.0}; [public Vec3] sunDir{Vec3{0.35, 0.85, 0.40}}; [public f32] sunIntensity{0.0}
+  [public RenderCamera] camera{RenderCamera{}}
+  [public Rgb2SpecCoeffs] zenithSpec{Rgb2SpecCoeffs{}}; [public Rgb2SpecCoeffs] horizonSpec{Rgb2SpecCoeffs{}}; [public Rgb2SpecCoeffs] groundSpec{Rgb2SpecCoeffs{}}
+  [public f32] invD65NormY{1.0}
+  [public EnvMapHdri] envMap{EnvMapHdri{}}
+  [public bool] hasCollimatedBeam{false}; [public CollimatedBeam] collimatedBeam{CollimatedBeam{}}
+}
+
+[public return<void> effects(heap_alloc)]
+scene_add_material([RenderScene mut] sc, [OpenPbrMaterial] mat, [RenderMaterialMeta mut] meta) {
+  meta.baseSpec = rgb_to_spec_coeffs(mat.baseColor)
+  meta.texSpecB = rgb_to_spec_coeffs(meta.texColorB)
+  meta.transSpec = rgb_to_spec_coeffs(mat.transmissionColor)
+  [f32] eMax{/std/math/max(mat.emissionColor.x, /std/math/max(mat.emissionColor.y, mat.emissionColor.z))}
+  if(mat.emissionLuminance > 0.0 && eMax > 1.0e-6) {
+    meta.emitSpec = rgb_to_spec_coeffs(mat.emissionColor.mulScalar(1.0 / eMax))
+    meta.emitScale = mat.emissionLuminance * eMax
+  } else {
+    meta.emitSpec = Rgb2SpecCoeffs{0.0, 0.0, -1.0e4}
+    meta.emitScale = 0.0
+  }
+  sc.materials.push(mat)
+  sc.matMeta.push(meta)
+}
+
+[public return<void> effects(none)]
+scene_prepare_env([RenderScene mut] sc) {
+  sc.zenithSpec = rgb_to_spec_coeffs(sc.envZenith)
+  sc.horizonSpec = rgb_to_spec_coeffs(sc.envHorizon)
+  sc.groundSpec = rgb_to_spec_coeffs(sc.envGround)
+  sc.sunDir = vec3_normalize(sc.sunDir)
+  [f32] normY{cie_d65_y_norm()}
+  if(normY > 1.0e-6) { sc.invD65NormY = 1.0 / normY } else { sc.invD65NormY = 1.0 }
+}
+
+[private return<F32x4> effects(none)]
+eval_sky_spectrum([RenderScene] sc, [Vec3] dir, [F32x4] lam) {
+  if(!sc.hasSky) { return(wf_f4_splat(0.0)) }
+  [f32] up{/std/math/clamp(dir.y, -1.0, 1.0)}
+  [F32x4 mut] sky{wf_f4_splat(0.0)}
+  if(up >= 0.0) {
+    [f32] t{math_sqrt(up)}
+    [F32x4] hz{wf_eval_illum_spec(sc.horizonSpec, lam, sc.envIntensity)}
+    [F32x4] zn{wf_eval_illum_spec(sc.zenithSpec, lam, sc.envIntensity)}
+    sky = wf_f4_add(wf_f4_scale(hz, 1.0 - t), wf_f4_scale(zn, t))
+  } else {
+    [f32] t{/std/math/clamp(-up * 2.0, 0.0, 1.0)}
+    [F32x4] hz{wf_eval_illum_spec(sc.horizonSpec, lam, sc.envIntensity)}
+    [F32x4] gr{wf_eval_illum_spec(sc.groundSpec, lam, sc.envIntensity)}
+    sky = wf_f4_add(wf_f4_scale(hz, 1.0 - t), wf_f4_scale(gr, t))
+  }
+  if(sc.sunIntensity > 0.0) {
+    [f32] cosS{/std/math/max(0.0, dir.dot(sc.sunDir))}
+    if(cosS > 0.992) {
+      [f32] lobe{(cosS - 0.992) / 0.008}
+      [f32] sunW{sc.sunIntensity * lobe * lobe}
+      sky = wf_f4_add(sky, F32x4{
+        sunW * cie_d65_at_nm(lam.x),
+        sunW * cie_d65_at_nm(lam.y),
+        sunW * cie_d65_at_nm(lam.z),
+        sunW * cie_d65_at_nm(lam.w)
+      })
+    }
+  }
+  return(sky)
+}
+
+// ---------------------------------------------------------------------------
+// SOA Wavefront Path Buffer
+// ---------------------------------------------------------------------------
+
+[public struct]
+WavefrontPaths() {
+  [public i32] count{0}
+  [public vector<f32>] rayOx{vector<f32>()}; [public vector<f32>] rayOy{vector<f32>()}; [public vector<f32>] rayOz{vector<f32>()}
+  [public vector<f32>] rayDx{vector<f32>()}; [public vector<f32>] rayDy{vector<f32>()}; [public vector<f32>] rayDz{vector<f32>()}
+  [public vector<F32x4>] throughput{vector<F32x4>()}; [public vector<F32x4>] radiance{vector<F32x4>()}; [public vector<F32x4>] causticRad{vector<F32x4>()}
+  [public vector<HeroWavelengths>] heroWl{vector<HeroWavelengths>()}; [public vector<DielectricStack>] medStack{vector<DielectricStack>()}
+  [public vector<i32>] pixelIdx{vector<i32>()}; [public vector<i32>] pixX{vector<i32>()}; [public vector<i32>] pixY{vector<i32>()}
+  [public vector<f32>] jitterX{vector<f32>()}; [public vector<f32>] jitterY{vector<f32>()}
+  [public vector<i32>] bounce{vector<i32>()}; [public vector<f32>] prevBsdfPdf{vector<f32>()}
+  [public vector<bool>] lastWasSpecular{vector<bool>()}; [public vector<bool>] seenSpecular{vector<bool>()}; [public vector<bool>] alive{vector<bool>()}
+  [public vector<bool>] hasFirstHit{vector<bool>()}; [public vector<Vec3>] firstAlbedo{vector<Vec3>()}; [public vector<Vec3>] firstNormal{vector<Vec3>()}
+  [public vector<u64>] rngState{vector<u64>()}
+}
+
+[private return<void> effects(heap_alloc)]
+wf_push_path(
+  [WavefrontPaths mut] wf, [Ray] ray, [HeroWavelengths] hw,
+  [i32] pIdx, [i32] px, [i32] py, [f32] jx, [f32] jy, [u64] seed
+) {
+  wf.rayOx.push(ray.origin.x); wf.rayOy.push(ray.origin.y); wf.rayOz.push(ray.origin.z)
+  wf.rayDx.push(ray.dir.x);    wf.rayDy.push(ray.dir.y);    wf.rayDz.push(ray.dir.z)
+  wf.throughput.push(wf_f4_splat(1.0))
+  wf.radiance.push(wf_f4_splat(0.0))
+  wf.causticRad.push(wf_f4_splat(0.0))
+  wf.heroWl.push(hw)
+  wf.medStack.push(stack_init_air())
+  wf.pixelIdx.push(pIdx); wf.pixX.push(px); wf.pixY.push(py)
+  wf.jitterX.push(jx); wf.jitterY.push(jy)
+  wf.bounce.push(0)
+  wf.prevBsdfPdf.push(0.0)
+  wf.lastWasSpecular.push(true)
+  wf.seenSpecular.push(false)
+  wf.alive.push(true)
+  wf.hasFirstHit.push(false)
+  wf.firstAlbedo.push(Vec3{0.0, 0.0, 0.0})
+  wf.firstNormal.push(Vec3{0.0, 1.0, 0.0})
+  wf.rngState.push(seed)
+  wf.count = wf.count + 1
+}
+
+// ---------------------------------------------------------------------------
+// Caustic-Aware Shadow Transmittance & Area-Light NEE
+// ---------------------------------------------------------------------------
+
+// Traces a shadow ray from `origin` along unit `dir` for `maxDist`.
+// Solid opaque geometry blocks completely (returns 0). Transmissive dielectric
+// surfaces attenuate by Fresnel transmission * spectral tint (caustic pass-through)
+// so glass objects cast bright tinted caustic light even at low SPP.
+[private return<F32x4> effects(heap_alloc)]
+trace_shadow_transmittance([RenderScene] sc, [Vec3] origin, [Vec3] dir, [f32] maxDist, [F32x4] lam) {
+  [F32x4 mut] tr{wf_f4_splat(1.0)}
+  [Vec3 mut] curO{origin}
+  [f32 mut] rem{maxDist}
+  for([i32 mut] step{0}; step < 5; ++step) {
+    if(rem <= wf_ray_eps()) { return(tr) }
+    [Ray] sRay{Ray{[origin] curO, [dir] dir}}
+    [RayHit] sh{cwbvh_tlas_intersect_closest(sc.tlas, sRay, wf_ray_eps(), rem)}
+    if(!sh.hit) { return(tr) }
+    [i32] mId{sh.materialId}
+    if(mId < 0 || mId >= sc.materials.count()) { return(wf_f4_splat(0.0)) }
+    [OpenPbrMaterial] mat{sc.materials[mId]}
+    if(mat.transmissionWeight < 0.5) { return(wf_f4_splat(0.0)) }
+    [RenderMaterialMeta] meta{sc.matMeta[mId]}
+    [f32] cosI{/std/math/abs(dir.dot(sh.ns))}
+    [f32] f{fresnel_dielectric(cosI, /std/math/max(1.0, mat.specularIor))}
+    [f32] pass{1.0 - f}
+    [F32x4] tint{wf_eval_spec(meta.transSpec, lam, pass)}
+    tr = wf_f4_mul(tr, tint)
+    if(wf_f4_max(tr) < 1.0e-3) { return(wf_f4_splat(0.0)) }
+    [f32] advance{sh.t + wf_ray_eps() * 2.0}
+    curO = curO.add(dir.mulScalar(advance))
+    rem = rem - advance
+  }
+  return(tr)
+}
+
+// Compute solid-angle PDF of sampling an area light point from shading point `p`.
+[private return<f32> effects(none)]
+area_light_pdf_solid_angle([AreaLight] lt, [Vec3] wi, [f32] dist) {
+  [f32] cosL{/std/math/abs(lt.normal.dot(wi.mulScalar(-1.0)))}
+  if(cosL <= 1.0e-6 || lt.area <= 1.0e-8) { return(0.0) }
+  return((dist * dist) / (cosL * lt.area))
+}
+
+[private return<Vec3> effects(none)]
+eval_surface_albedo_rgb([OpenPbrMaterial] mat, [RenderMaterialMeta] meta, [Vec3] p, [Vec2] uv) {
+  if(meta.texType == TEX_CHECKERBOARD()) {
+    [f32] w{wf_checker_weight(p, uv, meta.texScale, meta.texUseWorldXZ)}
+    if(w > 0.5) { return(meta.texColorB) }
+    return(mat.baseColor)
+  }
+  return(mat.baseColor)
+}
+
+[private return<F32x4> effects(none)]
+eval_surface_albedo_spec([OpenPbrMaterial] mat, [RenderMaterialMeta] meta, [Vec3] p, [Vec2] uv, [F32x4] lam) {
+  if(meta.texType == TEX_CHECKERBOARD()) {
+    [f32] w{wf_checker_weight(p, uv, meta.texScale, meta.texUseWorldXZ)}
+    if(w > 0.5) { return(wf_eval_spec(meta.texSpecB, lam, mat.baseWeight)) }
+  }
+  return(wf_eval_spec(meta.baseSpec, lam, mat.baseWeight))
+}
+
+// ---------------------------------------------------------------------------
+// Wavefront Step Execution (Intersect -> Emissive/Sky -> NEE -> BSDF Bounce)
+// ---------------------------------------------------------------------------
+
+[private return<void> effects(heap_alloc)]
+wf_trace_wavefront([RenderScene] sc, [RenderConfig] cfg, [WavefrontPaths mut] wf) {
+  [i32] maxB{/std/math/max(1, cfg.maxBounces)}
+  [i32] numLights{sc.lights.count()}
+  [f32] lightPickPdf{if(numLights > 0) { 1.0 / convert<f32>(numLights) } else { 0.0 }}
+
+  for([i32 mut] depth{0}; depth < maxB; ++depth) {
+    [i32 mut] aliveCount{0}
+    for([i32 mut] i{0}; i < wf.count; ++i) {
+      if(wf.alive[i]) {
+        aliveCount = aliveCount + 1
+        [Vec3] ro{Vec3{wf.rayOx[i], wf.rayOy[i], wf.rayOz[i]}}
+        [Vec3] rd{Vec3{wf.rayDx[i], wf.rayDy[i], wf.rayDz[i]}}
+        [Ray] ray{Ray{[origin] ro, [dir] rd}}
+        [HeroWavelengths mut] hw{wf.heroWl[i]}
+        [F32x4] lam{hw.lambdaNm}
+        [F32x4 mut] beta{wf.throughput[i]}
+        [F32x4 mut] rad{wf.radiance[i]}
+        [F32x4 mut] cRad{wf.causticRad[i]}
+        [DielectricStack mut] mStack{wf.medStack[i]}
+        [u64 mut] rng{wf.rngState[i]}
+        [bool mut] alive{true}
+        [bool mut] lastSpec{wf.lastWasSpecular[i]}
+        [bool mut] seenSpec{wf.seenSpecular[i]}
+        [f32 mut] prevPdf{wf.prevBsdfPdf[i]}
+        [i32] curBounce{wf.bounce[i]}
+
+        [RayHit] hit{cwbvh_tlas_intersect_closest(sc.tlas, ray, wf_ray_eps(), 1.0e20)}
+        if(!hit.hit) {
+          [F32x4] sky{eval_sky_spectrum(sc, rd, lam)}
+          [F32x4] contrib{wf_f4_mul(beta, sky)}
+          rad = wf_f4_add(rad, contrib)
+          if(seenSpec) { cRad = wf_f4_add(cRad, contrib) }
+          alive = false
+        } else {
+          // Beer-Lambert absorption for distance travelled inside active dielectric medium.
+          [DielectricMedium] activeMed{stack_active_medium(mStack)}
+          if(activeMed.mediumId != 0) {
+            [F32x4] absorb{beer_lambert_transmittance(activeMed.sigmaA, hit.t)}
+            beta = wf_f4_mul(beta, absorb)
+          }
+
+          [i32] mId{if(hit.materialId >= 0 && hit.materialId < sc.materials.count()) { hit.materialId } else { 0 }}
+          [OpenPbrMaterial] mat{sc.materials[mId]}
+          [RenderMaterialMeta] meta{sc.matMeta[mId]}
+          [bool] frontFace{rd.dot(hit.ng) < 0.0}
+          [Vec3] ngF{if(frontFace) { hit.ng } else { hit.ng.mulScalar(-1.0) }}
+          [Vec3] nsF{if(frontFace) { hit.ns } else { hit.ns.mulScalar(-1.0) }}
+          [Vec3] woW{rd.mulScalar(-1.0)}
+
+          if(!wf.hasFirstHit[i]) {
+            wf.hasFirstHit[i] = true
+            wf.firstAlbedo[i] = eval_surface_albedo_rgb(mat, meta, hit.p, hit.uv)
+            wf.firstNormal[i] = nsF
+          }
+
+          // Emissive surface hit (MIS against NEE area-light sampling).
+          if(meta.emitScale > 0.0) {
+            [f32 mut] misW{1.0}
+            if(curBounce > 0 && !lastSpec && numLights > 0) {
+              [f32 mut] lPdf{0.0}
+              for([i32 mut] li{0}; li < numLights; ++li) {
+                if(sc.lights[li].materialId == mId) {
+                  lPdf = area_light_pdf_solid_angle(sc.lights[li], rd, hit.t) * lightPickPdf
+                }
+              }
+              if(lPdf > 0.0) {
+                misW = mis_power_weight(prevPdf, lPdf)
+              }
+            }
+            [F32x4] le{wf_eval_illum_spec(meta.emitSpec, lam, meta.emitScale)}
+            [F32x4] contrib{wf_f4_mul(beta, wf_f4_scale(le, misW))}
+            rad = wf_f4_add(rad, contrib)
+            if(seenSpec) { cRad = wf_f4_add(cRad, contrib) }
+            alive = false
+          } else {
+            // --- Path A: Physical Dielectric / Dispersive Glass ---
+            if(meta.isGlass || mat.transmissionWeight >= 0.5) {
+              [WfBasis] basis{wf_make_basis(nsF)}
+              [Vec3] woL{wf_to_local(basis, woW)}
+              [DielectricMedium] glassMed{DielectricMedium{
+                [mediumId] mId + 1,
+                [priority] meta.mediumPriority,
+                [iorPreset] meta.glassPreset,
+                [constantIor] /std/math/max(1.0, mat.specularIor),
+                [usePreset] meta.useGlassPreset,
+                [sigmaA] F32x4{meta.absorptionSigma.x, meta.absorptionSigma.y, meta.absorptionSigma.z, meta.absorptionSigma.y}
+              }}
+              [StackTransition] st{if(frontFace) {
+                stack_enter_interface(mStack, glassMed, lam.x)
+              } else {
+                stack_exit_interface(mStack, glassMed.mediumId, lam.x)
+              }}
+              if(st.skipInterface) {
+                mStack = st.nextStack
+                [Vec3] nextO{hit.p.add(rd.mulScalar(wf_ray_eps() * 2.0))}
+                wf.rayOx[i] = nextO.x; wf.rayOy[i] = nextO.y; wf.rayOz[i] = nextO.z
+                lastSpec = true
+              } else {
+                [f32] alpha{/std/math/max(1.0e-4, mat.specularRoughness * mat.specularRoughness)}
+                [f32] uL{wf_rng_01(rng)}
+                [f32] u1{wf_rng_01(rng)}
+                [f32] u2{wf_rng_01(rng)}
+                [DielectricSample] ds{sample_rough_dielectric(woL, alpha, st.etaI, st.etaT, false, TransportMode.radiance, 1.0, uL, u1, u2)}
+                if(!ds.valid || ds.pdf <= 1.0e-8) {
+                  alive = false
+                } else {
+                  [Vec3] wiW{vec3_normalize(wf_to_world(basis, ds.wi))}
+                  [f32] weightScalar{ds.f * /std/math/abs(ds.wi.z) / ds.pdf}
+                  if(ds.isTransmission) {
+                    [F32x4] tint{wf_eval_spec(meta.transSpec, lam, weightScalar)}
+                    beta = wf_f4_mul(beta, tint)
+                    mStack = st.nextStack
+                    if(mat.transmissionDispersionAbbe > 0.0 && meta.useGlassPreset && !hw.singleHeroDispersed) {
+                      // Wilkie et al. (2014) Eq. 7: collapse post-dispersion throughput to hero lane 0
+                      // (4x lane-0 weight, dead lanes 1..3 zeroed) without altering pre-collapse radiance.
+                      beta = F32x4{beta.x * 4.0, 0.0, 0.0, 0.0}
+                      hw.singleHeroDispersed = true
+                      wf.heroWl[i] = hw
+                    }
+                    seenSpec = true
+                  } else {
+                    beta = wf_f4_scale(beta, weightScalar)
+                  }
+                  [Vec3] offsetN{if(wiW.dot(ngF) >= 0.0) { ngF } else { ngF.mulScalar(-1.0) }}
+                  [Vec3] nextO{hit.p.add(offsetN.mulScalar(wf_ray_eps() * 2.0))}
+                  wf.rayOx[i] = nextO.x; wf.rayOy[i] = nextO.y; wf.rayOz[i] = nextO.z
+                  wf.rayDx[i] = wiW.x;   wf.rayDy[i] = wiW.y;   wf.rayDz[i] = wiW.z
+                  lastSpec = ds.isDelta || alpha <= 0.04
+                  prevPdf = ds.pdf
+                }
+              }
+            } else {
+              // --- Path B: Opaque Surface (Diffuse / Checkerboard / Layered OpenPBR) ---
+              [WfBasis] basis{wf_make_basis(nsF)}
+              [Vec3] woL{wf_to_local(basis, woW)}
+              [F32x4] albSpec{eval_surface_albedo_spec(mat, meta, hit.p, hit.uv, lam)}
+              [bool] isSimpleDiffuse{
+                mat.baseMetalness <= 1.0e-4 &&
+                mat.coatWeight <= 1.0e-4 &&
+                mat.fuzzWeight <= 1.0e-4 &&
+                mat.thinFilmWeight <= 1.0e-4 &&
+                mat.specularWeight <= 0.05
+              }
+
+              // Next-Event Estimation (NEE) against random area light with caustic pass-through.
+              if(numLights > 0 && woL.z > 0.0) {
+                [i32] lIdx{/std/math/min(numLights - 1, convert<i32>(wf_rng_01(rng) * convert<f32>(numLights)))}
+                [AreaLight] lt{sc.lights[lIdx]}
+                [f32] lu{wf_rng_01(rng)}
+                [f32] lv{wf_rng_01(rng)}
+                [Vec3] lp{lt.p0.add(lt.edgeU.mulScalar(lu)).add(lt.edgeV.mulScalar(lv))}
+                [Vec3] toL{lp.sub(hit.p)}
+                [f32] dist2{vec3_length_sq(toL)}
+                [f32] dist{math_sqrt(/std/math/max(1.0e-8, dist2))}
+                [Vec3] wiL{toL.mulScalar(1.0 / dist)}
+                [f32] nDotL{nsF.dot(wiL)}
+                [f32] cosLight{/std/math/abs(lt.normal.dot(wiL.mulScalar(-1.0)))}
+                if(nDotL > 1.0e-5 && cosLight > 1.0e-5) {
+                  [Vec3] shadowO{hit.p.add(ngF.mulScalar(wf_ray_eps() * 2.0))}
+                  [F32x4] tr{trace_shadow_transmittance(sc, shadowO, wiL, dist - wf_ray_eps() * 4.0, lam)}
+                  if(wf_f4_max(tr) > 1.0e-5) {
+                    [f32] lPdf{(dist2 / (cosLight * lt.area)) * lightPickPdf}
+                    [Vec3] wiLocal{wf_to_local(basis, wiL)}
+                    [F32x4 mut] fVal{wf_f4_scale(albSpec, wf_inv_pi())}
+                    [f32 mut] bPdf{wiLocal.z * wf_inv_pi()}
+                    if(!isSimpleDiffuse) {
+                      [OpenPbrMaterial mut] localMat{mat}
+                      if(meta.texType == TEX_CHECKERBOARD()) {
+                        localMat.baseColor = eval_surface_albedo_rgb(mat, meta, hit.p, hit.uv)
+                      }
+                      fVal = eval_openpbr_layered(localMat, woL, wiLocal, lam)
+                      bPdf = pdf_openpbr_layered(localMat, woL, wiLocal)
+                    }
+                    [f32] misW{mis_power_weight(lPdf, bPdf)}
+                    [F32x4] le{wf_eval_illum_spec(lt.emitSpec, lam, lt.emissionScale)}
+                    [F32x4] nee{wf_f4_mul(beta, wf_f4_mul(fVal, wf_f4_mul(le, wf_f4_scale(tr, nDotL * misW / /std/math/max(1.0e-6, lPdf)))))}
+                    rad = wf_f4_add(rad, nee)
+                    if(seenSpec) { cRad = wf_f4_add(cRad, nee) }
+                  }
+                }
+              }
+
+              // Direct sky NEE approximation for open-sky scenes (crisp ambient & caustic fill).
+              [f32] uL{wf_rng_01(rng)}
+              [f32] u1{wf_rng_01(rng)}
+              [f32] u2{wf_rng_01(rng)}
+              if(isSimpleDiffuse) {
+                [Vec3] wiLocal{sample_cosine_hemisphere(u1, u2)}
+                [Vec3] wiW{vec3_normalize(wf_to_world(basis, wiLocal))}
+                [f32] pdf{wiLocal.z * wf_inv_pi()}
+                if(wiLocal.z <= 1.0e-5 || pdf <= 1.0e-6) {
+                  alive = false
+                } else {
+                  beta = wf_f4_mul(beta, albSpec)
+                  [Vec3] nextO{hit.p.add(ngF.mulScalar(wf_ray_eps() * 2.0))}
+                  wf.rayOx[i] = nextO.x; wf.rayOy[i] = nextO.y; wf.rayOz[i] = nextO.z
+                  wf.rayDx[i] = wiW.x;   wf.rayDy[i] = wiW.y;   wf.rayDz[i] = wiW.z
+                  lastSpec = false
+                  prevPdf = pdf
+                }
+              } else {
+                [OpenPbrMaterial mut] localMat{mat}
+                if(meta.texType == TEX_CHECKERBOARD()) {
+                  localMat.baseColor = eval_surface_albedo_rgb(mat, meta, hit.p, hit.uv)
+                }
+                [BsdfSample] bs{sample_openpbr_layered(localMat, woL, lam, uL, u1, u2)}
+                if(!bs.valid || bs.pdf <= 1.0e-6 || bs.wo.z <= 1.0e-5) {
+                  alive = false
+                } else {
+                  [Vec3] wiW{vec3_normalize(wf_to_world(basis, bs.wo))}
+                  beta = wf_f4_mul(beta, bs.weight)
+                  [Vec3] nextO{hit.p.add(ngF.mulScalar(wf_ray_eps() * 2.0))}
+                  wf.rayOx[i] = nextO.x; wf.rayOy[i] = nextO.y; wf.rayOz[i] = nextO.z
+                  wf.rayDx[i] = wiW.x;   wf.rayDy[i] = wiW.y;   wf.rayDz[i] = wiW.z
+                  lastSpec = mat.specularRoughness < 0.08 && mat.baseMetalness > 0.5
+                  prevPdf = bs.pdf
+                }
+              }
+            }
+          }
+        }
+
+        // Russian Roulette termination after bounce 3.
+        [i32] nextBounce{curBounce + 1}
+        if(alive && nextBounce >= 3) {
+          [f32] maxBVal{wf_f4_max(beta)}
+          [f32] surv{/std/math/clamp(maxBVal, 0.05, 0.95)}
+          if(wf_rng_01(rng) >= surv) {
+            alive = false
+          } else {
+            beta = wf_f4_scale(beta, 1.0 / surv)
+          }
+        }
+
+        wf.throughput[i] = wf_clamp_spectral(beta, 50.0)
+        wf.radiance[i] = wf_clamp_spectral(rad, 5000.0)
+        wf.causticRad[i] = wf_clamp_spectral(cRad, 5000.0)
+        wf.medStack[i] = mStack
+        wf.rngState[i] = rng
+        wf.bounce[i] = nextBounce
+        wf.prevBsdfPdf[i] = prevPdf
+        wf.lastWasSpecular[i] = lastSpec
+        wf.seenSpecular[i] = seenSpec
+        wf.alive[i] = alive
+      }
+    }
+    if(aliveCount == 0) {
+      depth = maxB
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Public Tile / Region / Progressive Rendering Entry Points
+// ---------------------------------------------------------------------------
+
+[public return<void> effects(heap_alloc)]
+render_tile_wavefront_strided(
+  [RenderScene] sc, [RenderConfig] cfg, [RenderFilm mut] film,
+  [i32] x0, [i32] y0, [i32] x1, [i32] y1, [i32] yStep, [i32] sampleIdx
+) {
+  [WavefrontPaths mut] wf{WavefrontPaths{}}
+  [f32] invW{1.0 / convert<f32>(/std/math/max(1, cfg.width))}
+  [f32] invH{1.0 / convert<f32>(/std/math/max(1, cfg.height))}
+  [i32] step{/std/math/max(1, yStep)}
+  for([i32 mut] py{y0}; py <= y1; py = py + step) {
+    for([i32 mut] px{x0}; px <= x1; ++px) {
+      if(px >= 0 && px < cfg.width && py >= 0 && py < cfg.height) {
+        [u64] pSeed{sampler_pixel_seed(px, py, u64_add32(cfg.baseSeed, convert<u64>(sampleIdx + 1) * 2654435761u64))}
+        [u64 mut] rng{pSeed}
+        [f32] jx{wf_rng_01(rng)}
+        [f32] jy{wf_rng_01(rng)}
+        [f32] uWl{wf_rng_01(rng)}
+        [f32] u{(convert<f32>(px) + jx) * invW}
+        [f32] v{(convert<f32>(py) + jy) * invH}
+        [Ray] ray{render_camera_ray(sc.camera, u, v)}
+        [HeroWavelengths] hw{sample_hero_wavelengths(uWl)}
+        wf_push_path(wf, ray, hw, py * cfg.width + px, px, py, jx - 0.5, jy - 0.5, rng)
+      }
+    }
+  }
+  wf_trace_wavefront(sc, cfg, wf)
+  for([i32 mut] i{0}; i < wf.count; ++i) {
+    [Vec3] acg{wf_spectrum_to_acescg(wf.heroWl[i], wf.radiance[i], sc.invD65NormY)}
+    [Vec3] caustic{wf_spectrum_to_acescg(wf.heroWl[i], wf.causticRad[i], sc.invD65NormY)}
+    film_add_sample(
+      film, wf.pixX[i], wf.pixY[i], acg,
+      wf.firstAlbedo[i], wf.firstNormal[i], Vec3{0.0, 0.0, 0.0}, caustic,
+      wf.jitterX[i], wf.jitterY[i]
+    )
+  }
+}
+
+[public return<void> effects(heap_alloc)]
+render_tile_wavefront([RenderScene] sc, [RenderConfig] cfg, [RenderFilm mut] film, [i32] x0, [i32] y0, [i32] x1, [i32] y1, [i32] sampleIdx) {
+  render_tile_wavefront_strided(sc, cfg, film, x0, y0, x1, y1, 1, sampleIdx)
+}
+[public return<void> effects(heap_alloc)]
+render_scene_step_spp([RenderScene] sc, [RenderConfig] cfg, [RenderFilm mut] film, [i32] sampleIdx) {
+  [i32 mut] x0{0}
+  [i32 mut] y0{0}
+  [i32 mut] x1{cfg.width - 1}
+  [i32 mut] y1{cfg.height - 1}
+  if(cfg.useRegion) {
+    x0 = /std/math/clamp(cfg.regX0, 0, cfg.width - 1)
+    y0 = /std/math/clamp(cfg.regY0, 0, cfg.height - 1)
+    x1 = /std/math/clamp(cfg.regX1, x0, cfg.width - 1)
+    y1 = /std/math/clamp(cfg.regY1, y0, cfg.height - 1)
+  }
+  render_tile_wavefront_strided(sc, cfg, film, x0, y0, x1, y1, 1, sampleIdx)
+}
+[public return<RenderFilm> effects(heap_alloc)]
+render_scene_progressive([RenderScene] sc, [RenderConfig] cfg, [i32] sppCount) {
+  [RenderFilm mut] film{film_new(cfg.width, cfg.height)}
+  [i32] n{/std/math/max(1, sppCount)}
+  for([i32 mut] s{0}; s < n; ++s) { render_scene_step_spp(sc, cfg, film, s) }
+  return(film)
+}
+[public return<RenderFilm> effects(heap_alloc)]
+render_scene_to_film([RenderScene] sc, [RenderConfig] cfg) { return(render_scene_progressive(sc, cfg, cfg.spp)) }
+
+// ---------------------------------------------------------------------------
+// Procedural Triangle Geometry Builders (Quad, Box, Smooth UV Sphere)
+// ---------------------------------------------------------------------------
+
+[private return<void> effects(heap_alloc)]
+push_quad_tris([vector<RenderTri> mut] out, [Vec3] p0, [Vec3] p1, [Vec3] p2, [Vec3] p3, [i32] matId) {
+  [Vec3] n{vec3_normalize(p1.sub(p0).cross(p2.sub(p0)))}
+  [i32] base{out.count()}
+  out.push(RenderTri{
+    [v0] p0, [v1] p1, [v2] p2, [n0] n, [n1] n, [n2] n,
+    [uv0] Vec2{0.0, 0.0}, [uv1] Vec2{1.0, 0.0}, [uv2] Vec2{1.0, 1.0},
+    [primId] base, [materialId] matId
+  })
+  out.push(RenderTri{
+    [v0] p0, [v1] p2, [v2] p3, [n0] n, [n1] n, [n2] n,
+    [uv0] Vec2{0.0, 0.0}, [uv1] Vec2{1.0, 1.0}, [uv2] Vec2{0.0, 1.0},
+    [primId] base + 1, [materialId] matId
+  })
+}
+
+[private return<void> effects(heap_alloc)]
+push_box_tris([vector<RenderTri> mut] out, [Vec3] lo, [Vec3] hi, [i32] matId) {
+  [Vec3] p000{Vec3{lo.x, lo.y, lo.z}} [Vec3] p100{Vec3{hi.x, lo.y, lo.z}}
+  [Vec3] p110{Vec3{hi.x, hi.y, lo.z}} [Vec3] p010{Vec3{lo.x, hi.y, lo.z}}
+  [Vec3] p001{Vec3{lo.x, lo.y, hi.z}} [Vec3] p101{Vec3{hi.x, lo.y, hi.z}}
+  [Vec3] p111{Vec3{hi.x, hi.y, hi.z}} [Vec3] p011{Vec3{lo.x, hi.y, hi.z}}
+  push_quad_tris(out, p001, p101, p111, p011, matId) // +Z front
+  push_quad_tris(out, p100, p000, p010, p110, matId) // -Z back
+  push_quad_tris(out, p101, p100, p110, p111, matId) // +X right
+  push_quad_tris(out, p000, p001, p011, p010, matId) // -X left
+  push_quad_tris(out, p011, p111, p110, p010, matId) // +Y top
+  push_quad_tris(out, p000, p100, p101, p001, matId) // -Y bottom
+}
+
+[private return<Vec3> effects(none)]
+sphere_pt([f32] theta, [f32] phi) {
+  [f32] st{/std/math/sin(theta)}
+  return(Vec3{st * /std/math/cos(phi), /std/math/cos(theta), st * /std/math/sin(phi)})
+}
+
+[private return<void> effects(heap_alloc)]
+push_smooth_sphere_tris(
+  [vector<RenderTri> mut] out, [Vec3] center, [f32] radius,
+  [i32] segs, [i32] rings, [i32] matId
+) {
+  [f32] pi{wf_pi()}
+  [f32] twoPi{wf_two_pi()}
+  for([i32 mut] r{0}; r < rings; ++r) {
+    [f32] v0{convert<f32>(r) / convert<f32>(rings)}
+    [f32] v1{convert<f32>(r + 1) / convert<f32>(rings)}
+    [f32] t0{v0 * pi}
+    [f32] t1{v1 * pi}
+    for([i32 mut] s{0}; s < segs; ++s) {
+      [f32] u0{convert<f32>(s) / convert<f32>(segs)}
+      [f32] u1{convert<f32>(s + 1) / convert<f32>(segs)}
+      [f32] p0{u0 * twoPi}
+      [f32] p1{u1 * twoPi}
+      [Vec3] n00{sphere_pt(t0, p0)} [Vec3] n10{sphere_pt(t0, p1)}
+      [Vec3] n11{sphere_pt(t1, p1)} [Vec3] n01{sphere_pt(t1, p0)}
+      [Vec3] w00{center.add(n00.mulScalar(radius))}
+      [Vec3] w10{center.add(n10.mulScalar(radius))}
+      [Vec3] w11{center.add(n11.mulScalar(radius))}
+      [Vec3] w01{center.add(n01.mulScalar(radius))}
+      if(r > 0) {
+        out.push(RenderTri{
+          [v0] w00, [v1] w10, [v2] w11, [n0] n00, [n1] n10, [n2] n11,
+          [uv0] Vec2{u0, v0}, [uv1] Vec2{u1, v0}, [uv2] Vec2{u1, v1},
+          [primId] out.count(), [materialId] matId
+        })
+      }
+      if(r + 1 < rings) {
+        out.push(RenderTri{
+          [v0] w00, [v1] w11, [v2] w01, [n0] n00, [n1] n11, [n2] n01,
+          [uv0] Vec2{u0, v0}, [uv1] Vec2{u1, v1}, [uv2] Vec2{u0, v1},
+          [primId] out.count(), [materialId] matId
+        })
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Built-In Demo Scene Builders
+// ---------------------------------------------------------------------------
+
+// Classic spectral Cornell Box: red left wall, green right wall, white floor/ceiling/back,
+// warm ceiling area light, matte tall white box, and glossy/glass short box.
+[public return<RenderScene> effects(heap_alloc)]
+build_cornell_box_scene() {
+  [RenderScene mut] sc{RenderScene{}}
+  sc.hasSky = false
+  sc.camera = RenderCamera{
+    [eye] Vec3{0.0, 1.0, 3.6},
+    [target] Vec3{0.0, 1.0, 0.0},
+    [up] Vec3{0.0, 1.0, 0.0},
+    [fovYDeg] 42.0,
+    [aspect] 1.0
+  }
+
+  // 0: white diffuse, 1: red wall, 2: green wall, 3: warm area light, 4: crown glass
+  scene_add_material(sc, OpenPbrMaterial{[baseColor] Vec3{0.78, 0.78, 0.78}, [specularWeight] 0.0, [specularRoughness] 0.9}, RenderMaterialMeta{})
+  scene_add_material(sc, OpenPbrMaterial{[baseColor] Vec3{0.78, 0.10, 0.08}, [specularWeight] 0.0, [specularRoughness] 0.9}, RenderMaterialMeta{})
+  scene_add_material(sc, OpenPbrMaterial{[baseColor] Vec3{0.10, 0.72, 0.14}, [specularWeight] 0.0, [specularRoughness] 0.9}, RenderMaterialMeta{})
+  scene_add_material(sc, OpenPbrMaterial{[baseColor] Vec3{1.0, 1.0, 1.0}, [specularWeight] 0.0, [emissionLuminance] 16.0, [emissionColor] Vec3{1.0, 0.92, 0.80}}, RenderMaterialMeta{})
+  scene_add_material(sc, OpenPbrMaterial{
+    [baseColor] Vec3{1.0, 1.0, 1.0}, [specularRoughness] 0.02, [specularIor] 1.52,
+    [transmissionWeight] 1.0, [transmissionColor] Vec3{0.96, 0.99, 1.0}, [transmissionDispersionAbbe] 55.0
+  }, RenderMaterialMeta{[isGlass] true, [useGlassPreset] true, [glassPreset] GlassPreset.crown, [mediumPriority] 10})
+
+  [vector<RenderTri> mut] tris{vector<RenderTri>()}
+  // Room enclosure: x in [-1, 1], y in [0, 2], z in [-1, 1]
+  push_quad_tris(tris, Vec3{-1.0, 0.0,  1.0}, Vec3{ 1.0, 0.0,  1.0}, Vec3{ 1.0, 0.0, -1.0}, Vec3{-1.0, 0.0, -1.0}, 0) // floor
+  push_quad_tris(tris, Vec3{-1.0, 2.0, -1.0}, Vec3{ 1.0, 2.0, -1.0}, Vec3{ 1.0, 2.0,  1.0}, Vec3{-1.0, 2.0,  1.0}, 0) // ceiling
+  push_quad_tris(tris, Vec3{-1.0, 0.0, -1.0}, Vec3{ 1.0, 0.0, -1.0}, Vec3{ 1.0, 2.0, -1.0}, Vec3{-1.0, 2.0, -1.0}, 0) // back
+  push_quad_tris(tris, Vec3{-1.0, 0.0,  1.0}, Vec3{-1.0, 0.0, -1.0}, Vec3{-1.0, 2.0, -1.0}, Vec3{-1.0, 2.0,  1.0}, 1) // red left
+  push_quad_tris(tris, Vec3{ 1.0, 0.0, -1.0}, Vec3{ 1.0, 0.0,  1.0}, Vec3{ 1.0, 2.0,  1.0}, Vec3{ 1.0, 2.0, -1.0}, 2) // green right
+
+  // Ceiling warm area light
+  push_quad_tris(tris, Vec3{-0.35, 1.98,  0.35}, Vec3{ 0.35, 1.98,  0.35}, Vec3{ 0.35, 1.98, -0.35}, Vec3{-0.35, 1.98, -0.35}, 3)
+  sc.lights.push(make_area_light_quad(Vec3{0.0, 1.98, 0.0}, Vec3{0.35, 0.0, 0.0}, Vec3{0.0, 0.0, -0.35}, Vec3{1.0, 0.92, 0.80}, 16.0, 3))
+
+  // Tall matte white box (left-back) & short glass box (right-front)
+  push_box_tris(tris, Vec3{-0.65, 0.0, -0.65}, Vec3{-0.10, 1.15, -0.10}, 0)
+  push_box_tris(tris, Vec3{ 0.12, 0.0,  0.00}, Vec3{ 0.62, 0.55,  0.50}, 4)
+
+  [CwbvhBlas] blas{cwbvh_blas_build(tris)}
+  [vector<TlasInstance> mut] insts{vector<TlasInstance>()}
+  insts.push(tlas_instance_new(0, 0, mat4_identity(), blas.bounds))
+  [vector<CwbvhBlas> mut] blases{vector<CwbvhBlas>()}
+  blases.push(blas)
+  sc.tlas = cwbvh_tlas_build(blases, insts)
+  scene_prepare_env(sc)
+  return(sc)
+}
+
+// Physical solid crown-glass sphere (Sellmeier dispersion, BK7 ior ~1.52) resting on a
+// high-contrast procedural checkerboard floor under a bright overhead area light + sky dome,
+// with a gold accent sphere behind it for vivid refraction & Fresnel reflection.
+[public return<RenderScene> effects(heap_alloc)]
+build_glass_sphere_checkerboard_scene() {
+  [RenderScene mut] sc{RenderScene{}}
+  sc.hasSky = true
+  sc.envZenith = Vec3{0.22, 0.46, 0.92}
+  sc.envHorizon = Vec3{0.82, 0.89, 0.98}
+  sc.envGround = Vec3{0.18, 0.18, 0.20}
+  sc.envIntensity = 1.4
+  sc.sunDir = Vec3{0.35, 0.88, 0.32}
+  sc.sunIntensity = 18.0
+  sc.camera = RenderCamera{
+    [eye] Vec3{0.0, 1.15, 3.3},
+    [target] Vec3{0.0, 0.65, 0.0},
+    [up] Vec3{0.0, 1.0, 0.0},
+    [fovYDeg] 38.0,
+    [aspect] 1.0
+  }
+
+  // 0: checkerboard floor
+  scene_add_material(
+    sc,
+    OpenPbrMaterial{[baseColor] Vec3{0.92, 0.92, 0.90}, [specularWeight] 0.0, [specularRoughness] 0.85},
+    RenderMaterialMeta{
+      [texType] TEX_CHECKERBOARD(), [texScale] 1.5, [texUseWorldXZ] true,
+      [texColorA] Vec3{0.92, 0.92, 0.90}, [texColorB] Vec3{0.10, 0.12, 0.16}
+    }
+  )
+  // 1: solid dispersive BK7 optical glass sphere
+  scene_add_material(
+    sc,
+    OpenPbrMaterial{
+      [baseColor] Vec3{1.0, 1.0, 1.0}, [specularRoughness] 0.015, [specularIor] 1.52,
+      [transmissionWeight] 1.0, [transmissionColor] Vec3{0.96, 0.99, 1.0}, [transmissionDispersionAbbe] 64.0
+    },
+    RenderMaterialMeta{
+      [isGlass] true, [useGlassPreset] true, [glassPreset] GlassPreset.bk7,
+      [mediumPriority] 10, [absorptionSigma] Vec3{0.06, 0.02, 0.01}
+    }
+  )
+  // 2: overhead area light
+  scene_add_material(
+    sc,
+    OpenPbrMaterial{[baseColor] Vec3{1.0, 1.0, 1.0}, [specularWeight] 0.0, [emissionLuminance] 20.0, [emissionColor] Vec3{1.0, 0.97, 0.92}},
+    RenderMaterialMeta{}
+  )
+  // 3: accent warm metallic sphere behind the glass
+  scene_add_material(sc, openpbr_gold(), RenderMaterialMeta{})
+
+  [vector<RenderTri> mut] tris{vector<RenderTri>()}
+  // Large ground plane at y = 0
+  push_quad_tris(tris, Vec3{-8.0, 0.0,  8.0}, Vec3{ 8.0, 0.0,  8.0}, Vec3{ 8.0, 0.0, -8.0}, Vec3{-8.0, 0.0, -8.0}, 0)
+  // Overhead bright key area light
+  push_quad_tris(tris, Vec3{-1.2, 4.2,  1.2}, Vec3{ 1.2, 4.2,  1.2}, Vec3{ 1.2, 4.2, -1.2}, Vec3{-1.2, 4.2, -1.2}, 2)
+  sc.lights.push(make_area_light_quad(Vec3{0.0, 4.2, 0.0}, Vec3{1.2, 0.0, 0.0}, Vec3{0.0, 0.0, -1.2}, Vec3{1.0, 0.97, 0.92}, 20.0, 2))
+  // Smooth solid glass sphere resting on y = 0 (center y = 0.75, radius = 0.75)
+  push_smooth_sphere_tris(tris, Vec3{0.0, 0.75, 0.0}, 0.75, 20, 14, 1)
+  // Gold accent sphere behind and slightly left
+  push_smooth_sphere_tris(tris, Vec3{-1.25, 0.45, -1.6}, 0.45, 16, 12, 3)
+
+  [CwbvhBlas] blas{cwbvh_blas_build(tris)}
+  [vector<TlasInstance> mut] insts{vector<TlasInstance>()}
+  insts.push(tlas_instance_new(0, 0, mat4_identity(), blas.bounds))
+  [vector<CwbvhBlas> mut] blases{vector<CwbvhBlas>()}
+  blases.push(blas)
+  sc.tlas = cwbvh_tlas_build(blases, insts)
+  scene_prepare_env(sc)
+  return(sc)
+}

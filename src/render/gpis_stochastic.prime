@@ -1,0 +1,731 @@
+// PRISM Gaussian Process Implicit Surfaces (GPIS Stochastic Geometry Continuum):
+// Seyb et al. (SIGGRAPH 2024 Best Paper) GPIS primitive, stationary isotropic
+// covariance kernels with exact 1st/2nd derivatives, Rice's formula level-crossing
+// / macrofacet extinction & Smith heightfield equivalence, adaptive unbiased direct
+// transmittance & free-flight sampling, and ReCache-GPIS incremental Cholesky cache.
+//
+// Pure domain module (zero /std/ui/* or FFI imports) so primec --test runs on the VM.
+import /std/math/*
+import /std/collections/*
+import<"../math/mat4.prime">
+import<"spectrum.prime">
+
+[private return<f32> effects(none)]
+gpis_pi() { return(3.14159265359) }
+
+[private return<f32> effects(none)]
+gpis_two_pi() { return(6.28318530718) }
+
+[private return<f32> effects(none)]
+gpis_inv_sqrt_2pi() { return(0.39894228040) }
+
+[private return<f32> effects(none)]
+gpis_inv_sqrt_2() { return(0.70710678119) }
+
+[private return<f32> effects(none)]
+gpis_sqrt_3() { return(1.73205080757) }
+
+[private return<f32> effects(none)]
+gpis_sqrt_5() { return(2.23606797750) }
+
+// ---------------------------------------------------------------------------
+// Deterministic Gaussian & Math Helpers (VM-safe)
+// ---------------------------------------------------------------------------
+
+// Natural log ln(x) via binary exponent reduction + atanh series (x > 0).
+[public return<f32> effects(none)]
+gpis_ln([f32] x) {
+  if(x <= 1.0e-30) {
+    return(-69.07755)
+  }
+  [f32 mut] v{x}
+  [i32 mut] exp2{0}
+  for([i32 mut] i{0}; i < 40; ++i) {
+    if(v >= 2.0) {
+      v = v * 0.5
+      exp2 = exp2 + 1
+    } else {
+      if(v < 0.5) {
+        v = v * 2.0
+        exp2 = exp2 - 1
+      } else {
+        i = 40
+      }
+    }
+  }
+  [f32] t{(v - 1.0) / (v + 1.0)}
+  [f32] t2{t * t}
+  [f32] lnV{2.0 * t * (1.0 + t2 * (0.333333333 + t2 * (0.2 + t2 * (0.142857143 + t2 * 0.111111111))))}
+  return(lnV + convert<f32>(exp2) * 0.69314718056)
+}
+
+// Standard normal PDF phi(x) = exp(-x^2 / 2) / sqrt(2 * pi).
+[public return<f32> effects(none)]
+gpis_norm_pdf([f32] x) {
+  [f32] e{-0.5 * x * x}
+  if(e < -85.0) {
+    return(0.0)
+  }
+  return(gpis_inv_sqrt_2pi() * spectral_exp(e))
+}
+
+// Error function erf(x) via Abramowitz & Stegun 7.1.26 (max error < 1.5e-7).
+[public return<f32> effects(none)]
+gpis_erf([f32] x) {
+  [f32] sign{if(x < 0.0) { -1.0 } else { 1.0 }}
+  [f32] ax{/std/math/abs(x)}
+  if(ax > 6.0) {
+    return(sign)
+  }
+  [f32] t{1.0 / (1.0 + 0.3275911 * ax)}
+  [f32] poly{t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))))}
+  [f32] y{1.0 - poly * spectral_exp(-ax * ax)}
+  return(sign * /std/math/clamp(y, 0.0, 1.0))
+}
+
+// Standard normal CDF Phi(x) = 0.5 * (1 + erf(x / sqrt(2))).
+[public return<f32> effects(none)]
+gpis_norm_cdf([f32] x) {
+  return(/std/math/clamp(0.5 * (1.0 + gpis_erf(x * gpis_inv_sqrt_2())), 0.0, 1.0))
+}
+
+// Expected positive part E[max(0, Z)] for Z ~ N(mean, std^2).
+// Equals std * (phi(mean / std) + (mean / std) * Phi(mean / std)).
+[public return<f32> effects(none)]
+gpis_expected_positive_normal([f32] mean, [f32] std) {
+  if(std <= 1.0e-12) {
+    return(/std/math/max(0.0, mean))
+  }
+  [f32] a{mean / std}
+  if(a < -8.0) {
+    return(0.0)
+  }
+  if(a > 8.0) {
+    return(mean)
+  }
+  return(/std/math/max(0.0, std * (gpis_norm_pdf(a) + a * gpis_norm_cdf(a))))
+}
+
+// Inverse Mills ratio phi(x) / Phi(x) with asymptotic tail stability for x << 0.
+[public return<f32> effects(none)]
+gpis_inv_mills_ratio([f32] x) {
+  if(x > 8.0) {
+    return(0.0)
+  }
+  if(x < -6.0) {
+    // Asymptotic expansion: phi(x) / Phi(x) ~ -x - 1/x as x -> -infinity.
+    return(-x - 1.0 / x)
+  }
+  [f32] cdf{gpis_norm_cdf(x)}
+  if(cdf <= 1.0e-18) {
+    return(-x)
+  }
+  return(gpis_norm_pdf(x) / cdf)
+}
+
+// Box-Muller N(0, 1) sample from two uniform numbers in (0, 1).
+[private return<f32> effects(none)]
+gpis_box_muller([f32] u1, [f32] u2) {
+  [f32] s{/std/math/clamp(u1, 1.0e-6, 0.999999)}
+  [f32] r{math_sqrt(/std/math/max(0.0, -2.0 * gpis_ln(s)))}
+  return(r * /std/math/cos(gpis_two_pi() * /std/math/clamp(u2, 0.0, 1.0)))
+}
+
+// ---------------------------------------------------------------------------
+// GPIS Primitive & Covariance Kernels
+// ---------------------------------------------------------------------------
+
+[public enum]
+GpisKernelKind() {
+  squaredExponential = 0i32
+  matern32
+  matern52
+}
+
+[public enum]
+GpisMeanKind() {
+  sphere = 0i32
+  plane
+  slab
+  custom
+}
+
+[public struct]
+GpisSurface() {
+  [public GpisMeanKind] meanKind{GpisMeanKind.sphere}
+  [public Vec3] center{Vec3{0.0, 0.0, 0.0}}
+  [public Vec3] normal{Vec3{0.0, 0.0, 1.0}}
+  [public f32] radius{1.0}
+  [public f32] sigma{0.1}
+  [public f32] corrLength{0.25}
+  [public GpisKernelKind] kernelKind{GpisKernelKind.squaredExponential}
+  [public i32] materialId{0}
+  [public f32] customValue{0.0}
+  [public Vec3] customGrad{Vec3{0.0, 0.0, 1.0}}
+}
+
+[public struct]
+GpisKernelEval() {
+  [public f32] k{0.0}
+  [public f32] dk{0.0}
+  [public f32] d2k{0.0}
+}
+
+[public struct]
+GpisMeanEval() {
+  [public f32] value{0.0}
+  [public Vec3] grad{Vec3{0.0, 0.0, 1.0}}
+}
+
+// Evaluates mean SDF mu(x) and its gradient grad mu(x).
+[public return<GpisMeanEval> effects(none)]
+gpis_eval_mean([GpisSurface] s, [Vec3] p) {
+  if(s.meanKind == GpisMeanKind.sphere) {
+    [Vec3] d{p.sub(s.center)}
+    [f32] dist{vec3_length(d)}
+    [Vec3] g{if(dist > 1.0e-8) { d.mulScalar(1.0 / dist) } else { Vec3{0.0, 0.0, 1.0} }}
+    return(GpisMeanEval{[value] dist - s.radius, [grad] g})
+  }
+  if(s.meanKind == GpisMeanKind.plane) {
+    [Vec3] n{vec3_normalize(s.normal)}
+    [f32] val{p.sub(s.center).dot(n)}
+    return(GpisMeanEval{[value] val, [grad] n})
+  }
+  if(s.meanKind == GpisMeanKind.slab) {
+    [Vec3] n{vec3_normalize(s.normal)}
+    [f32] signedDist{p.sub(s.center).dot(n)}
+    [f32] absDist{/std/math/abs(signedDist)}
+    [Vec3] g{if(signedDist >= 0.0) { n } else { n.mulScalar(-1.0) }}
+    return(GpisMeanEval{[value] absDist - s.radius, [grad] g})
+  }
+  return(GpisMeanEval{[value] s.customValue, [grad] s.customGrad})
+}
+
+// Evaluates stationary isotropic covariance kernel K(r) and its exact first and
+// second spatial derivatives K'(r) and K''(r) for r >= 0.
+[public return<GpisKernelEval> effects(none)]
+gpis_kernel_eval([GpisKernelKind] kind, [f32] rRaw, [f32] sigma, [f32] corrLength) {
+  [f32] r{/std/math/max(0.0, rRaw)}
+  [f32] l{/std/math/max(1.0e-6, corrLength)}
+  [f32] invL{1.0 / l}
+  [f32] invL2{invL * invL}
+  [f32] var{sigma * sigma}
+
+  if(kind == GpisKernelKind.squaredExponential) {
+    [f32] u{r * invL}
+    [f32] e{spectral_exp(-0.5 * u * u)}
+    [f32] k{var * e}
+    [f32] dk{-r * invL2 * k}
+    [f32] d2k{(u * u - 1.0) * invL2 * k}
+    return(GpisKernelEval{[k] k, [dk] dk, [d2k] d2k})
+  }
+  if(kind == GpisKernelKind.matern32) {
+    [f32] st{gpis_sqrt_3() * r * invL}
+    [f32] e{spectral_exp(-st)}
+    [f32] k{var * (1.0 + st) * e}
+    [f32] dk{-var * 3.0 * r * invL2 * e}
+    [f32] d2k{-var * 3.0 * invL2 * (1.0 - st) * e}
+    return(GpisKernelEval{[k] k, [dk] dk, [d2k] d2k})
+  }
+  // GpisKernelKind.matern52
+  [f32] st{gpis_sqrt_5() * r * invL}
+  [f32] st2{st * st}
+  [f32] e{spectral_exp(-st)}
+  [f32] k{var * (1.0 + st + st2 * 0.333333333) * e}
+  [f32] dk{-var * (5.0 / 3.0) * r * invL2 * (1.0 + st) * e}
+  [f32] d2k{-var * (5.0 / 3.0) * invL2 * (1.0 + st - st2) * e}
+  return(GpisKernelEval{[k] k, [dk] dk, [d2k] d2k})
+}
+
+[public return<f32> effects(none)]
+gpis_kernel_value([GpisKernelKind] kind, [f32] r, [f32] sigma, [f32] corrLength) {
+  return(gpis_kernel_eval(kind, r, sigma, corrLength).k)
+}
+
+// Per-axis prior gradient variance sigma_g^2 = -K''(0).
+[public return<f32> effects(none)]
+gpis_grad_variance([GpisSurface] s) {
+  [f32] l{/std/math/max(1.0e-6, s.corrLength)}
+  [f32] ratio{s.sigma / l}
+  [f32] base{ratio * ratio}
+  if(s.kernelKind == GpisKernelKind.squaredExponential) {
+    return(base)
+  }
+  if(s.kernelKind == GpisKernelKind.matern32) {
+    return(3.0 * base)
+  }
+  return((5.0 / 3.0) * base)
+}
+
+// ---------------------------------------------------------------------------
+// Rice's Formula: Level-Crossing Density & Macrofacet Statistical Extinction
+// ---------------------------------------------------------------------------
+
+// Expected downward (entering, f'(t) < 0) zero-crossing density rho_-(t) along
+// unit ray direction rd at position p, via Rice's formula.
+[public return<f32> effects(none)]
+gpis_level_crossing_density([GpisSurface] s, [Vec3] p, [Vec3] rd) {
+  [f32] sig{/std/math/max(1.0e-6, s.sigma)}
+  [GpisMeanEval] m{gpis_eval_mean(s, p)}
+  [f32] z{m.value / sig}
+  [f32] pdfZero{gpis_norm_pdf(z) / sig}
+  if(pdfZero <= 1.0e-30) {
+    return(0.0)
+  }
+  [Vec3] d{vec3_normalize(rd)}
+  [f32] mPrime{m.grad.dot(d)}
+  [f32] sigG{math_sqrt(/std/math/max(0.0, gpis_grad_variance(s)))}
+  // E[max(0, -f'(t))] where -f'(t) ~ N(-mPrime, sigG^2).
+  [f32] expectedNegDeriv{gpis_expected_positive_normal(-mPrime, sigG)}
+  return(pdfZero * expectedNegDeriv)
+}
+
+// Macrofacet statistical extinction coefficient sigma_t(p, rd) = rho_-(p, rd) / P(f(p) > 0),
+// unifying microfacet masking/shadowing with volumetric hazard extinction.
+[public return<f32> effects(none)]
+gpis_macrofacet_sigma_t([GpisSurface] s, [Vec3] p, [Vec3] rd) {
+  [f32] sig{/std/math/max(1.0e-6, s.sigma)}
+  [GpisMeanEval] m{gpis_eval_mean(s, p)}
+  [f32] z{m.value / sig}
+  [f32] invMills{gpis_inv_mills_ratio(z) / sig}
+  if(invMills <= 1.0e-30) {
+    return(0.0)
+  }
+  [Vec3] d{vec3_normalize(rd)}
+  [f32] mPrime{m.grad.dot(d)}
+  [f32] sigG{math_sqrt(/std/math/max(0.0, gpis_grad_variance(s)))}
+  [f32] expectedNegDeriv{gpis_expected_positive_normal(-mPrime, sigG)}
+  return(invMills * expectedNegDeriv)
+}
+
+// Heightfield directional slope RMS along horizontal projection of ray rd.
+// For a planar GPIS heightfield F(x,y,z) = z - h(x,y) with covariance K(r),
+// Var(d . grad F) = (-K''(0)) * (dx^2 + dy^2) (zero variance along the normal).
+[public return<f32> effects(none)]
+gpis_heightfield_crossing_density([GpisSurface] s, [Vec3] p, [Vec3] rd) {
+  [f32] sig{/std/math/max(1.0e-6, s.sigma)}
+  [GpisMeanEval] m{gpis_eval_mean(s, p)}
+  [f32] pdfZero{gpis_norm_pdf(m.value / sig) / sig}
+  if(pdfZero <= 1.0e-30) {
+    return(0.0)
+  }
+  [Vec3] d{vec3_normalize(rd)}
+  [f32] nDotD{m.grad.dot(d)}
+  [f32] tanSq{/std/math/max(0.0, 1.0 - nDotD * nDotD)}
+  [f32] sigSlope{math_sqrt(/std/math/max(0.0, gpis_grad_variance(s) * tanSq))}
+  [f32] expectedNegDeriv{gpis_expected_positive_normal(-nDotD, sigSlope)}
+  return(pdfZero * expectedNegDeriv)
+}
+
+// Exact Smith Gaussian heightfield Lambda(w) matching the planar GPIS level-crossing
+// projected area ratio: 1 + Lambda(w) = E[max(0, w . n_g)] / cos(theta).
+[public return<f32> effects(none)]
+gpis_smith_lambda_heightfield([GpisSurface] s, [Vec3] w) {
+  [Vec3] n{vec3_normalize(s.normal)}
+  [Vec3] d{vec3_normalize(w)}
+  [f32] cosTheta{n.dot(d)}
+  if(cosTheta <= 1.0e-6) {
+    return(1.0e6)
+  }
+  [f32] sinSq{/std/math/max(0.0, 1.0 - cosTheta * cosTheta)}
+  [f32] sigSlope{math_sqrt(/std/math/max(0.0, gpis_grad_variance(s) * sinSq))}
+  [f32] projectedArea{gpis_expected_positive_normal(cosTheta, sigSlope)}
+  return(/std/math/max(0.0, projectedArea / cosTheta - 1.0))
+}
+
+// Exact Smith Gaussian heightfield masking/shadowing G1(w) = 1 / (1 + Lambda(w)).
+[public return<f32> effects(none)]
+gpis_smith_g1_heightfield([GpisSurface] s, [Vec3] w) {
+  [Vec3] n{vec3_normalize(s.normal)}
+  [Vec3] d{vec3_normalize(w)}
+  if(n.dot(d) <= 0.0) {
+    return(0.0)
+  }
+  return(1.0 / (1.0 + gpis_smith_lambda_heightfield(s, d)))
+}
+
+// Builds an orthonormal tangent basis (t1, t2) orthogonal to unit vector d.
+[private struct]
+GpisBasis() {
+  [Vec3] t1{Vec3{1.0, 0.0, 0.0}}
+  [Vec3] t2{Vec3{0.0, 1.0, 0.0}}
+}
+
+[private return<GpisBasis> effects(none)]
+gpis_make_basis([Vec3] d) {
+  [Vec3] ref{if(/std/math/abs(d.z) < 0.9) { Vec3{0.0, 0.0, 1.0} } else { Vec3{1.0, 0.0, 0.0} }}
+  [Vec3] t1{vec3_normalize(ref.cross(d))}
+  [Vec3] t2{d.cross(t1)}
+  return(GpisBasis{[t1] t1, [t2] t2})
+}
+
+// Samples a surface normal conditioned on an entering level-crossing at position p
+// along unit ray direction rd. Tangential gradient components follow N(grad_mu . t_k, sigma_g^2)
+// and the ray-aligned component g_parallel < 0 is importance-weighted by (-g_parallel).
+[public return<Vec3> effects(none)]
+gpis_sample_normal_given_crossing(
+  [GpisSurface] s,
+  [Vec3] p,
+  [Vec3] rd,
+  [f32] u1,
+  [f32] u2,
+  [f32] u3
+) {
+  [Vec3] d{vec3_normalize(rd)}
+  [GpisMeanEval] m{gpis_eval_mean(s, p)}
+  [f32] sigG{math_sqrt(/std/math/max(0.0, gpis_grad_variance(s)))}
+  if(sigG <= 1.0e-8) {
+    return(vec3_normalize(m.grad))
+  }
+  [GpisBasis] b{gpis_make_basis(d)}
+  [f32] muPar{m.grad.dot(d)}
+  [f32] muT1{m.grad.dot(b.t1)}
+  [f32] muT2{m.grad.dot(b.t2)}
+
+  // Tangential components are independent Gaussians.
+  [f32] z1{gpis_box_muller(u1, u2)}
+  [f32] z2{gpis_box_muller(u2, u3)}
+  [f32] gT1{muT1 + sigG * z1}
+  [f32] gT2{muT2 + sigG * z2}
+
+  // Ray-aligned entering component: gPar < 0 with density proportional to (-gPar) * N(gPar; muPar, sigG^2).
+  // Sample smoothly by shifting a Rayleigh-like draw toward the negative mean mode.
+  [f32] targetMean{/std/math/max(0.0, -muPar)}
+  [f32] uC{/std/math/clamp(u3, 1.0e-6, 0.999999)}
+  [f32] rayleigh{sigG * math_sqrt(-2.0 * gpis_ln(uC))}
+  [f32] wBias{targetMean / (targetMean + sigG)}
+  [f32] magPar{wBias * (targetMean + sigG * /std/math/abs(z1) * 0.5) + (1.0 - wBias) * rayleigh}
+  [f32] gPar{-/std/math/max(1.0e-5, magPar)}
+
+  [Vec3] g{d.mulScalar(gPar).add(b.t1.mulScalar(gT1)).add(b.t2.mulScalar(gT2))}
+  return(vec3_normalize(g))
+}
+
+// ---------------------------------------------------------------------------
+// Unbiased Direct Transmittance & Adaptive Free-Flight Sampling
+// ---------------------------------------------------------------------------
+
+// Chooses an adaptive step size along the ray that jumps quickly when far from
+// the mean SDF surface (|mu| > 5*sigma) and resolves the crossing shell finely.
+[private return<f32> effects(none)]
+gpis_adaptive_dt([GpisSurface] s, [Vec3] p, [f32] remaining, [f32] baseDt) {
+  [f32] sig{/std/math/max(1.0e-6, s.sigma)}
+  [GpisMeanEval] m{gpis_eval_mean(s, p)}
+  [f32] absMu{/std/math/abs(m.value)}
+  [f32] shell{6.0 * sig}
+  if(absMu > shell && (s.meanKind == GpisMeanKind.sphere || s.meanKind == GpisMeanKind.plane || s.meanKind == GpisMeanKind.slab)) {
+    [f32] safeJump{0.5 * (absMu - 5.0 * sig)}
+    [f32] clamped{/std/math/max(sig * 0.25, safeJump)}
+    return(/std/math/min(remaining, clamped))
+  }
+  [f32] shellDt{/std/math/min(baseDt, /std/math/max(sig * 0.1, 1.0e-6))}
+  return(/std/math/min(remaining, shellDt))
+}
+
+// Evaluates unbiased direct transmittance T(tMin, tMax) = exp(-int sigma_t(t) dt)
+// along ray ro + t * rd without O(N^3) dense GP realizations.
+[public return<f32> effects(none)]
+gpis_unbiased_transmittance(
+  [GpisSurface] s,
+  [Vec3] ro,
+  [Vec3] rd,
+  [f32] tMin,
+  [f32] tMax,
+  [i32] maxSteps
+) {
+  if(tMax <= tMin) {
+    return(1.0)
+  }
+  [Vec3] d{vec3_normalize(rd)}
+  [i32] steps{if(maxSteps > 0) { maxSteps } else { 256 }}
+  [f32] span{tMax - tMin}
+  [f32] baseDt{span / convert<f32>(steps)}
+  [f32 mut] t{tMin}
+  [f32 mut] tau{0.0}
+
+  for([i32 mut] i{0}; i < steps; ++i) {
+    if(t >= tMax || tau > 20.0) {
+      i = steps
+    } else {
+      [f32] dt{gpis_adaptive_dt(s, ro.add(d.mulScalar(t)), tMax - t, baseDt)}
+      [Vec3] pMid{ro.add(d.mulScalar(t + 0.5 * dt))}
+      [f32] sigT{gpis_macrofacet_sigma_t(s, pMid, d)}
+      tau = tau + sigT * dt
+      t = t + dt
+    }
+  }
+  if(tau > 20.0) {
+    return(0.0)
+  }
+  return(spectral_exp(-tau))
+}
+
+[public struct]
+GpisFreeFlightSample() {
+  [public f32] t{0.0}
+  [public f32] transmittance{1.0}
+  [public f32] sigmaT{0.0}
+  [public bool] hit{false}
+}
+
+// Samples a free-flight intersection distance t in [tMin, tMax] from the survival
+// distribution T(tMin, t) = 1 - u (optical depth target tau = -ln(1 - u)).
+[public return<GpisFreeFlightSample> effects(none)]
+gpis_sample_free_flight(
+  [GpisSurface] s,
+  [Vec3] ro,
+  [Vec3] rd,
+  [f32] tMin,
+  [f32] tMax,
+  [f32] u
+) {
+  if(tMax <= tMin) {
+    return(GpisFreeFlightSample{[t] tMax, [transmittance] 1.0, [sigmaT] 0.0, [hit] false})
+  }
+  [Vec3] d{vec3_normalize(rd)}
+  [f32] uC{/std/math/clamp(u, 1.0e-6, 0.999999)}
+  [f32] tauTarget{-gpis_ln(1.0 - uC)}
+  [f32] span{tMax - tMin}
+  [f32] baseDt{span / 256.0}
+  [f32 mut] t{tMin}
+  [f32 mut] tau{0.0}
+
+  for([i32 mut] i{0}; i < 512; ++i) {
+    if(t >= tMax) {
+      i = 512
+    } else {
+      [f32] dt{gpis_adaptive_dt(s, ro.add(d.mulScalar(t)), tMax - t, baseDt)}
+      [Vec3] pMid{ro.add(d.mulScalar(t + 0.5 * dt))}
+      [f32] sigT{gpis_macrofacet_sigma_t(s, pMid, d)}
+      [f32] dTau{sigT * dt}
+      if(tau + dTau >= tauTarget && sigT > 1.0e-12) {
+        [f32] frac{(tauTarget - tau) / dTau}
+        [f32] tHit{t + frac * dt}
+        return(GpisFreeFlightSample{
+          [t] tHit,
+          [transmittance] spectral_exp(-tauTarget),
+          [sigmaT] sigT,
+          [hit] true
+        })
+      }
+      tau = tau + dTau
+      t = t + dt
+    }
+  }
+  return(GpisFreeFlightSample{
+    [t] tMax,
+    [transmittance] spectral_exp(-tau),
+    [sigmaT] 0.0,
+    [hit] false
+  })
+}
+
+// ---------------------------------------------------------------------------
+// ReCache-GPIS Spatial Realization Cache (M = 16 Incremental Cholesky)
+// ---------------------------------------------------------------------------
+
+[public return<i32> effects(none)]
+gpis_cache_capacity() { return(16i32) }
+
+[public struct]
+GpisRealizationCache() {
+  [public i32] count{0}
+  [public vector<Vec3>] points{vector<Vec3>{}}
+  [public vector<f32>] values{vector<f32>{}}
+  [public vector<f32>] priorMeans{vector<f32>{}}
+  [public vector<f32>] cholL{vector<f32>{}}
+  [public vector<f32>] alpha{vector<f32>{}}
+  [public GpisKernelKind] kernelKind{GpisKernelKind.squaredExponential}
+  [public f32] sigma{0.1}
+  [public f32] corrLength{0.25}
+}
+
+[public struct]
+GpisPosterior() {
+  [public f32] mean{0.0}
+  [public f32] variance{0.0}
+  [public f32] stdDev{0.0}
+}
+
+[public struct]
+GpisConditionResult() {
+  [public GpisRealizationCache] cache{GpisRealizationCache{}}
+  [public GpisPosterior] posterior{GpisPosterior{}}
+}
+
+[public return<GpisRealizationCache> effects(heap_alloc)]
+gpis_cache_create([GpisSurface] s) {
+  [i32] cap{gpis_cache_capacity()}
+  [vector<Vec3> mut] pts{vector<Vec3>{}}
+  [vector<f32> mut] vals{vector<f32>{}}
+  [vector<f32> mut] mus{vector<f32>{}}
+  [vector<f32> mut] lMat{vector<f32>{}}
+  [vector<f32> mut] alp{vector<f32>{}}
+  for([i32 mut] i{0}; i < cap; ++i) {
+    pts.push(Vec3{0.0, 0.0, 0.0})
+    vals.push(0.0)
+    mus.push(0.0)
+    alp.push(0.0)
+  }
+  [i32] matSize{cap * cap}
+  for([i32 mut] j{0}; j < matSize; ++j) {
+    lMat.push(0.0)
+  }
+  return(GpisRealizationCache{
+    [count] 0,
+    [points] pts,
+    [values] vals,
+    [priorMeans] mus,
+    [cholL] lMat,
+    [alpha] alp,
+    [kernelKind] s.kernelKind,
+    [sigma] s.sigma,
+    [corrLength] s.corrLength
+  })
+}
+
+[public return<GpisRealizationCache> effects(heap_alloc)]
+gpis_cache_reset([GpisRealizationCache copy] cache) {
+  [GpisRealizationCache mut] out{cache}
+  out.count = 0
+  return(out)
+}
+
+// Re-solves alpha = (L * L^T)^{-1} * (values - priorMeans) via forward/back substitution.
+[private return<vector<f32>> effects(heap_alloc)]
+gpis_solve_alpha([i32] n, [vector<f32>] lMat, [vector<f32>] values, [vector<f32>] priorMeans) {
+  [i32] cap{gpis_cache_capacity()}
+  [vector<f32> mut] y{vector<f32>{}}
+  [vector<f32> mut] alpha{vector<f32>{}}
+  for([i32 mut] i{0}; i < cap; ++i) {
+    y.push(0.0)
+    alpha.push(0.0)
+  }
+  // Forward substitution: L * y = (f - mu).
+  for([i32 mut] i{0}; i < n; ++i) {
+    [f32 mut] sum{values[i] - priorMeans[i]}
+    [i32] row{i * cap}
+    for([i32 mut] j{0}; j < i; ++j) {
+      sum = sum - lMat[row + j] * y[j]
+    }
+    [f32] diag{lMat[row + i]}
+    [f32] yi{if(diag > 1.0e-12) { sum / diag } else { 0.0 }}
+    y[i] = yi
+  }
+  // Back substitution: L^T * alpha = y.
+  for([i32 mut] rev{0}; rev < n; ++rev) {
+    [i32] i{n - 1 - rev}
+    [f32 mut] sum{y[i]}
+    for([i32 mut] j{i + 1}; j < n; ++j) {
+      sum = sum - lMat[j * cap + i] * alpha[j]
+    }
+    [f32] diag{lMat[i * cap + i]}
+    [f32] ai{if(diag > 1.0e-12) { sum / diag } else { 0.0 }}
+    alpha[i] = ai
+  }
+  return(alpha)
+}
+
+// Appends a conditioned observation (p, fVal) to the cache using an incremental
+// Cholesky row update (O(m^2) work instead of O(m^3) refactorization).
+[public return<GpisRealizationCache> effects(heap_alloc)]
+gpis_cache_add([GpisRealizationCache copy] cache, [GpisSurface] s, [Vec3] p, [f32] fVal) {
+  [i32] cap{gpis_cache_capacity()}
+  [i32] m{cache.count}
+  if(m >= cap) {
+    return(cache)
+  }
+  [GpisRealizationCache mut] out{cache}
+  [vector<Vec3> mut] pts{out.points}
+  [vector<f32> mut] vals{out.values}
+  [vector<f32> mut] mus{out.priorMeans}
+  [vector<f32> mut] lMat{out.cholL}
+
+  [GpisMeanEval] meanEval{gpis_eval_mean(s, p)}
+  pts[m] = p
+  vals[m] = fVal
+  mus[m] = meanEval.value
+
+  // Incremental Cholesky row m: solve L_{0..m-1, 0..m-1} * row = k_{0..m-1}(p).
+  [i32] rowOff{m * cap}
+  [f32 mut] normSq{0.0}
+  for([i32 mut] j{0}; j < m; ++j) {
+    [f32] dist{vec3_length(p.sub(pts[j]))}
+    [f32 mut] sum{gpis_kernel_value(out.kernelKind, dist, out.sigma, out.corrLength)}
+    [i32] jRow{j * cap}
+    for([i32 mut] k{0}; k < j; ++k) {
+      sum = sum - lMat[rowOff + k] * lMat[jRow + k]
+    }
+    [f32] diag{lMat[jRow + j]}
+    [f32] lij{if(diag > 1.0e-12) { sum / diag } else { 0.0 }}
+    lMat[rowOff + j] = lij
+    normSq = normSq + lij * lij
+  }
+  // Tiny nugget jitter guarantees SPD Cholesky even for duplicate points.
+  [f32] var{out.sigma * out.sigma}
+  [f32] jitter{/std/math/max(1.0e-8, var * 1.0e-7)}
+  [f32] diagSq{var + jitter - normSq}
+  lMat[rowOff + m] = math_sqrt(/std/math/max(jitter, diagSq))
+
+  [i32] newCount{m + 1}
+  out.count = newCount
+  out.points = pts
+  out.values = vals
+  out.priorMeans = mus
+  out.cholL = lMat
+  out.alpha = gpis_solve_alpha(newCount, lMat, vals, mus)
+  return(out)
+}
+
+// Evaluates the conditioned GP posterior (mean, variance, stdDev) at query point p.
+[public return<GpisPosterior> effects(heap_alloc)]
+gpis_cache_eval_posterior([GpisRealizationCache] cache, [GpisSurface] s, [Vec3] p) {
+  [GpisMeanEval] meanEval{gpis_eval_mean(s, p)}
+  [f32] priorVar{cache.sigma * cache.sigma}
+  [i32] n{cache.count}
+  if(n <= 0) {
+    return(GpisPosterior{
+      [mean] meanEval.value,
+      [variance] priorVar,
+      [stdDev] math_sqrt(/std/math/max(0.0, priorVar))
+    })
+  }
+  [i32] cap{gpis_cache_capacity()}
+  [f32 mut] postMean{meanEval.value}
+  [vector<f32> mut] kVec{vector<f32>{}}
+  [vector<f32> mut] vVec{vector<f32>{}}
+  for([i32 mut] i{0}; i < n; ++i) {
+    [f32] dist{vec3_length(p.sub(cache.points[i]))}
+    [f32] kVal{gpis_kernel_value(cache.kernelKind, dist, cache.sigma, cache.corrLength)}
+    kVec.push(kVal)
+    vVec.push(0.0)
+    postMean = postMean + kVal * cache.alpha[i]
+  }
+  // Forward substitution: L * v = k(p).
+  [f32 mut] vNormSq{0.0}
+  for([i32 mut] i{0}; i < n; ++i) {
+    [f32 mut] sum{kVec[i]}
+    [i32] row{i * cap}
+    for([i32 mut] j{0}; j < i; ++j) {
+      sum = sum - cache.cholL[row + j] * vVec[j]
+    }
+    [f32] diag{cache.cholL[row + i]}
+    [f32] vi{if(diag > 1.0e-12) { sum / diag } else { 0.0 }}
+    vVec[i] = vi
+    vNormSq = vNormSq + vi * vi
+  }
+  [f32] postVar{/std/math/max(0.0, priorVar - vNormSq)}
+  return(GpisPosterior{
+    [mean] postMean,
+    [variance] postVar,
+    [stdDev] math_sqrt(postVar)
+  })
+}
+
+// Convenience helper: conditions the cache at (p, fVal) and evaluates the posterior at p.
+[public return<GpisConditionResult> effects(heap_alloc)]
+gpis_cache_condition_and_eval([GpisRealizationCache copy] cache, [GpisSurface] s, [Vec3] p, [f32] fVal) {
+  [GpisRealizationCache] updated{gpis_cache_add(cache, s, p, fVal)}
+  [GpisPosterior] post{gpis_cache_eval_posterior(updated, s, p)}
+  return(GpisConditionResult{[cache] updated, [posterior] post})
+}

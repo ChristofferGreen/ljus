@@ -1,0 +1,356 @@
+// PRISM GPU Polygonal-Aperture Depth of Field & .exr HDRI Environment Importance Sampling.
+// Pure domain module (zero /std/ui/* or FFI imports) so primec --test runs on the VM.
+// Pure-scalar [effects(none)] helpers allocate zero structs/vectors/arrays so Metal 3.0
+// [compute] kernels lower natively with cpu_fallbacks=0.
+import /std/collections/*
+import /std/math/*
+import<"../io/exr.prime">
+import<"gpu_wavefront_math.prime">
+
+// ---------------------------------------------------------------------------
+// 1. Loop-Free Area-Preserving N-Blade Polygonal & Anamorphic Iris Sampling
+// ---------------------------------------------------------------------------
+
+// Returns the X coordinate on a unit N-blade regular polygon (blades >= 3) rotated by
+// rotRad, or concentric unit disk (blades < 3), scaled by apertureRadius / max(0.25, anamorphicRatio).
+[public return<f32> effects(none)]
+gwf_aperture_x([f32] u0In, [f32] u1In, [i32] blades, [f32] rotRad, [f32] apertureRadius, [f32] anamorphicRatio) {
+  [f32] u0{gwf_clamp(u0In, 0.0f32, 0.9999999f32)}
+  [f32] u1{gwf_clamp(u1In, 0.0f32, 1.0f32)}
+  [f32] r{gwf_sqrt(u1)}
+  [f32] invAna{1.0f32 / /std/gpu/max(0.25f32, anamorphicRatio)}
+  if(blades >= 3) {
+    [f32] nF{convert<f32>(blades)}
+    [f32] scaled{u0 * nF}
+    [i32] k{/std/math/min(blades - 1, convert<i32>(scaled))}
+    [f32] t{scaled - convert<f32>(k)}
+    [f32] dTheta{gwf_two_pi() / nF}
+    [f32] theta0{rotRad + convert<f32>(k) * dTheta}
+    [f32] theta1{theta0 + dTheta}
+    [f32] px{r * ((1.0f32 - t) * /std/gpu/cos(theta0) + t * /std/gpu/cos(theta1))}
+    return(px * apertureRadius * invAna)
+  }
+  [f32] theta{rotRad + gwf_two_pi() * u0}
+  return(r * /std/gpu/cos(theta) * apertureRadius * invAna)
+}
+
+// Returns the Y coordinate on a unit N-blade regular polygon (blades >= 3) rotated by
+// rotRad, or concentric unit disk (blades < 3), scaled by apertureRadius.
+[public return<f32> effects(none)]
+gwf_aperture_y([f32] u0In, [f32] u1In, [i32] blades, [f32] rotRad, [f32] apertureRadius) {
+  [f32] u0{gwf_clamp(u0In, 0.0f32, 0.9999999f32)}
+  [f32] u1{gwf_clamp(u1In, 0.0f32, 1.0f32)}
+  [f32] r{gwf_sqrt(u1)}
+  if(blades >= 3) {
+    [f32] nF{convert<f32>(blades)}
+    [f32] scaled{u0 * nF}
+    [i32] k{/std/math/min(blades - 1, convert<i32>(scaled))}
+    [f32] t{scaled - convert<f32>(k)}
+    [f32] dTheta{gwf_two_pi() / nF}
+    [f32] theta0{rotRad + convert<f32>(k) * dTheta}
+    [f32] theta1{theta0 + dTheta}
+    [f32] py{r * ((1.0f32 - t) * /std/gpu/sin(theta0) + t * /std/gpu/sin(theta1))}
+    return(py * apertureRadius)
+  }
+  [f32] theta{rotRad + gwf_two_pi() * u0}
+  return(r * /std/gpu/sin(theta) * apertureRadius)
+}
+
+[public struct]
+ApertureSample() {
+  [public f32] x{0.0}
+  [public f32] y{0.0}
+}
+
+[public return<ApertureSample> effects(none)]
+gwf_sample_aperture([f32] u0, [f32] u1, [i32] blades, [f32] rotRad, [f32] apertureRadius, [f32] anamorphicRatio) {
+  return(ApertureSample{
+    [x] gwf_aperture_x(u0, u1, blades, rotRad, apertureRadius, anamorphicRatio),
+    [y] gwf_aperture_y(u0, u1, blades, rotRad, apertureRadius)
+  })
+}
+
+// ---------------------------------------------------------------------------
+// 2. Pure-Scalar Unbounded HDR Linear RGB -> Spectral Upsampling (360-830 nm)
+// ---------------------------------------------------------------------------
+
+// Decomposes linear RGB into broadband white (m = min(r, g, b)) times D65 so neutral
+// HDR lights preserve full continuous 360-830 nm prism dispersion, plus smooth overlapping
+// spectral basis lobes for residual chroma (r - m, g - m, b - m).
+// Calibrated so (1, 1, 1) returns exactly 1.0 * d65.
+[public return<f32> effects(none)]
+gwf_hdr_rgb_at_nm([f32] rIn, [f32] gIn, [f32] bIn, [f32] lamNm, [f32] d65) {
+  [f32] r{/std/gpu/max(0.0f32, rIn)}
+  [f32] g{/std/gpu/max(0.0f32, gIn)}
+  [f32] b{/std/gpu/max(0.0f32, bIn)}
+  [f32] m{/std/gpu/min(r, /std/gpu/min(g, b))}
+  [f32] dr{r - m}
+  [f32] dg{g - m}
+  [f32] db{b - m}
+  [f32] xR{(lamNm - 610.0f32) * 0.022f32}
+  [f32] xG{(lamNm - 540.0f32) * 0.024f32}
+  [f32] xB{(lamNm - 460.0f32) * 0.024f32}
+  [f32] lR{gwf_exp(-xR * xR)}
+  [f32] lG{gwf_exp(-xG * xG)}
+  [f32] lB{gwf_exp(-xB * xB)}
+  return((m + dr * lR + dg * lG + db * lB) * d65)
+}
+
+// ---------------------------------------------------------------------------
+// 3. EnvMapHdri Struct, .exr Loader & Studio HDRI Probe Generator
+// ---------------------------------------------------------------------------
+
+[public struct]
+EnvMapHdri() {
+  [public bool] enabled{false}
+  [public i32] width{0}
+  [public i32] height{0}
+  [public vector<f32>] rgbF32{vector<f32>()}
+  [public f32] intensity{1.0}
+  [public f32] rotationY{0.0}
+}
+
+[private return<f32> effects(none)]
+env_sanitize_f32([f32] x) {
+  if(x != x || x < 0.0f32) { return(0.0f32) }
+  if(x > 1.0e5f32) { return(1.0e5f32) }
+  return(x)
+}
+
+[public return<EnvMapHdri> effects(heap_alloc)]
+env_map_from_exr_image([ExrImage] img, [f32] intensity, [f32] rotationY) {
+  [EnvMapHdri mut] env{EnvMapHdri{}}
+  if(!img.valid || img.width <= 0 || img.height <= 0) {
+    return(env)
+  }
+  [i32 mut] idxR{exr_find_channel(img, "R")}
+  [i32 mut] idxG{exr_find_channel(img, "G")}
+  [i32 mut] idxB{exr_find_channel(img, "B")}
+  if(idxR < 0) { idxR = exr_find_channel(img, "beauty.R") }
+  if(idxG < 0) { idxG = exr_find_channel(img, "beauty.G") }
+  if(idxB < 0) { idxB = exr_find_channel(img, "beauty.B") }
+  if(idxR < 0 || idxG < 0 || idxB < 0) {
+    return(env)
+  }
+  [i32] total{img.width * img.height}
+  [vector<f32>] pR{img.channels[idxR].pixels}
+  [vector<f32>] pG{img.channels[idxG].pixels}
+  [vector<f32>] pB{img.channels[idxB].pixels}
+  for([i32 mut] i{0}; i < total; ++i) {
+    [f32] r{if(i < pR.count()) { env_sanitize_f32(pR[i]) } else { 0.0f32 }}
+    [f32] g{if(i < pG.count()) { env_sanitize_f32(pG[i]) } else { 0.0f32 }}
+    [f32] b{if(i < pB.count()) { env_sanitize_f32(pB[i]) } else { 0.0f32 }}
+    env.rgbF32.push(r)
+    env.rgbF32.push(g)
+    env.rgbF32.push(b)
+  }
+  env.width = img.width
+  env.height = img.height
+  env.intensity = /std/math/max(0.0f32, intensity)
+  env.rotationY = rotationY
+  env.enabled = true
+  return(env)
+}
+
+[public return<EnvMapHdri> effects(heap_alloc)]
+env_map_from_exr_bytes([vector<u8>] bytes, [f32] intensity, [f32] rotationY) {
+  [vector<i32> mut] iBytes{vector<i32>()}
+  for([i32 mut] i{0}; i < bytes.count(); ++i) {
+    iBytes.push(convert<i32>(bytes[i]))
+  }
+  [ExrImage] img{exr_decode_bytes(iBytes)}
+  return(env_map_from_exr_image(img, intensity, rotationY))
+}
+
+[public return<EnvMapHdri> effects(heap_alloc)]
+env_map_from_exr_i32_bytes([vector<i32>] bytes, [f32] intensity, [f32] rotationY) {
+  [ExrImage] img{exr_decode_bytes(bytes)}
+  return(env_map_from_exr_image(img, intensity, rotationY))
+}
+
+// Helper for equirectangular angular dot product between direction and light center.
+[private return<f32> effects(none)]
+env_dir_dot([f32] ax, [f32] ay, [f32] az, [f32] bx, [f32] by, [f32] bz) {
+  [f32] bLen{/std/math/sqrt(/std/math/max(1.0e-12f32, bx * bx + by * by + bz * bz))}
+  return((ax * bx + ay * by + az * bz) / bLen)
+}
+
+// Generates a rich high-dynamic-range studio lighting probe (warm key softbox, cool rim
+// strip light, overhead octabox, and subtle horizon gradient).
+[public return<EnvMapHdri> effects(heap_alloc)]
+make_studio_hdri_probe([i32] width, [i32] height, [f32] intensity) {
+  [EnvMapHdri mut] env{EnvMapHdri{}}
+  if(width <= 0 || height <= 0) {
+    return(env)
+  }
+  [f32] pi{3.14159265359f32}
+  [f32] twoPi{6.28318530718f32}
+  for([i32 mut] y{0}; y < height; ++y) {
+    [f32] v{(convert<f32>(y) + 0.5f32) / convert<f32>(height)}
+    [f32] theta{v * pi}
+    [f32] sinT{/std/math/sin(theta)}
+    [f32] dy{/std/math/cos(theta)}
+    for([i32 mut] x{0}; x < width; ++x) {
+      [f32] u{(convert<f32>(x) + 0.5f32) / convert<f32>(width)}
+      [f32] phi{u * twoPi}
+      [f32] dx{sinT * /std/math/cos(phi)}
+      [f32] dz{sinT * /std/math/sin(phi)}
+
+      // Subtle dark studio ambient + horizon gradient.
+      [f32] horizon{/std/math/exp(-dy * dy * 10.0f32)}
+      [f32] upper{if(dy > 0.0f32) { dy } else { 0.0f32 }}
+      [f32 mut] r{0.05f32 + 0.14f32 * horizon + 0.04f32 * upper}
+      [f32 mut] g{0.055f32 + 0.16f32 * horizon + 0.06f32 * upper}
+      [f32 mut] b{0.07f32 + 0.22f32 * horizon + 0.10f32 * upper}
+
+      // Warm key softbox (front-right elevated).
+      [f32] kDot{/std/math/max(0.0f32, env_dir_dot(dx, dy, dz, 0.72f32, 0.45f32, 0.52f32))}
+      if(kDot > 0.90f32) {
+        [f32] fall{(kDot - 0.90f32) / 0.10f32}
+        [f32] kW{18.0f32 * fall * fall}
+        r = r + kW * 1.00f32
+        g = g + kW * 0.86f32
+        b = b + kW * 0.68f32
+      }
+
+      // Cool rim strip light (rear-left).
+      [f32] rDot{/std/math/max(0.0f32, env_dir_dot(dx, dy, dz, -0.78f32, 0.28f32, -0.56f32))}
+      if(rDot > 0.92f32) {
+        [f32] fall{(rDot - 0.92f32) / 0.08f32}
+        [f32] rW{14.0f32 * fall * fall}
+        r = r + rW * 0.55f32
+        g = g + rW * 0.78f32
+        b = b + rW * 1.00f32
+      }
+
+      // Overhead soft octabox.
+      [f32] oDot{/std/math/max(0.0f32, env_dir_dot(dx, dy, dz, 0.0f32, 1.0f32, 0.0f32))}
+      if(oDot > 0.82f32) {
+        [f32] fall{(oDot - 0.82f32) / 0.18f32}
+        [f32] oW{7.5f32 * fall * fall}
+        r = r + oW * 0.96f32
+        g = g + oW * 0.98f32
+        b = b + oW * 1.00f32
+      }
+
+      env.rgbF32.push(r)
+      env.rgbF32.push(g)
+      env.rgbF32.push(b)
+    }
+  }
+  env.width = width
+  env.height = height
+  env.intensity = /std/math/max(0.0f32, intensity)
+  env.rotationY = 0.0f32
+  env.enabled = true
+  return(env)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Flat 2D Marginal + Conditional Luminance * sin(theta) Importance Table
+// ---------------------------------------------------------------------------
+// Layout of returned envF32 (when enabled && W > 0 && H > 0):
+//   [0 .. H)                          : marginalCdf[y] in [0, 1], last = 1.0
+//   [H .. 2*H)                        : marginalPdf[y], sums to 1.0
+//   [2*H .. 2*H + W*H)                : condCdf[y*W + x] in [0, 1], row last = 1.0
+//   [2*H + W*H .. 2*H + 2*W*H)        : texelPdfUv[y*W + x] = (cellW / totalW) * (W * H)
+//   [2*H + 2*W*H .. 2*H + 5*W*H)      : linear RGB texels (R, G, B)
+// When disabled or invalid, returns a 1-element [0.0f32] padded vector.
+[public return<vector<f32>> effects(heap_alloc)]
+build_gpu_env_table([EnvMapHdri] env) {
+  [vector<f32> mut] out{vector<f32>()}
+  [i32] w{env.width}
+  [i32] h{env.height}
+  if(!env.enabled || w <= 0 || h <= 0 || env.rgbF32.count() < w * h * 3) {
+    out.push(0.0f32)
+    return(out)
+  }
+
+  [f32] pi{3.14159265359f32}
+  [i32] wh{w * h}
+  [vector<f32> mut] weights{vector<f32>()}
+  [vector<f32> mut] rowSums{vector<f32>()}
+  [f32 mut] totalWeight{0.0f32}
+
+  // First pass: compute luminance * sin(theta) weights.
+  for([i32 mut] y{0}; y < h; ++y) {
+    [f32] sinT{/std/math/max(1.0e-5f32, /std/math/sin((convert<f32>(y) + 0.5f32) * pi / convert<f32>(h)))}
+    [f32 mut] rSum{0.0f32}
+    for([i32 mut] x{0}; x < w; ++x) {
+      [i32] base{(y * w + x) * 3}
+      [f32] r{env_sanitize_f32(env.rgbF32[base])}
+      [f32] g{env_sanitize_f32(env.rgbF32[base + 1])}
+      [f32] b{env_sanitize_f32(env.rgbF32[base + 2])}
+      [f32] lum{0.2126f32 * r + 0.7152f32 * g + 0.0722f32 * b}
+      [f32] wt{/std/math/max(1.0e-6f32, lum) * sinT}
+      weights.push(wt)
+      rSum = rSum + wt
+    }
+    rowSums.push(rSum)
+    totalWeight = totalWeight + rSum
+  }
+
+  // Fallback for all-black / degenerate HDRI: uniform sin(theta) weights.
+  if(totalWeight <= 1.0e-12f32) {
+    totalWeight = 0.0f32
+    for([i32 mut] y{0}; y < h; ++y) {
+      [f32] sinT{/std/math/max(1.0e-5f32, /std/math/sin((convert<f32>(y) + 0.5f32) * pi / convert<f32>(h)))}
+      [f32 mut] rSum{0.0f32}
+      for([i32 mut] x{0}; x < w; ++x) {
+        weights[y * w + x] = sinT
+        rSum = rSum + sinT
+      }
+      rowSums[y] = rSum
+      totalWeight = totalWeight + rSum
+    }
+  }
+
+  [f32] invTotal{1.0f32 / /std/math/max(1.0e-12f32, totalWeight)}
+  [f32] whF{convert<f32>(wh)}
+
+  // 1. marginalCdf [0 .. H)
+  [f32 mut] mAcc{0.0f32}
+  for([i32 mut] y{0}; y < h; ++y) {
+    mAcc = mAcc + rowSums[y] * invTotal
+    out.push(if(y == h - 1) { 1.0f32 } else { /std/math/clamp(mAcc, 0.0f32, 1.0f32) })
+  }
+
+  // 2. marginalPdf [H .. 2*H)
+  for([i32 mut] y{0}; y < h; ++y) {
+    out.push(rowSums[y] * invTotal)
+  }
+
+  // 3. condCdf [2*H .. 2*H + W*H)
+  for([i32 mut] y{0}; y < h; ++y) {
+    [f32] invRow{1.0f32 / /std/math/max(1.0e-12f32, rowSums[y])}
+    [f32 mut] cAcc{0.0f32}
+    for([i32 mut] x{0}; x < w; ++x) {
+      cAcc = cAcc + weights[y * w + x] * invRow
+      out.push(if(x == w - 1) { 1.0f32 } else { /std/math/clamp(cAcc, 0.0f32, 1.0f32) })
+    }
+  }
+
+  // 4. texelPdfUv [2*H + W*H .. 2*H + 2*W*H)
+  for([i32 mut] i{0}; i < wh; ++i) {
+    out.push(weights[i] * invTotal * whF)
+  }
+
+  // 5. RGB texels [2*H + 2*W*H .. 2*H + 5*W*H)
+  for([i32 mut] i{0}; i < wh * 3; ++i) {
+    out.push(env_sanitize_f32(env.rgbF32[i]))
+  }
+
+  return(out)
+}
+
+[public struct]
+CollimatedBeam() {
+  [public Vec3] origin{Vec3{-2.2, 0.72, 1.38}}
+  [public Vec3] dir{Vec3{0.8480, 0.0, -0.5299}}
+  [public Vec3] axisU{Vec3{0.5299, 0.0, 0.8480}}
+  [public Vec3] axisV{Vec3{0.0, 1.0, 0.0}}
+  [public f32] halfWidthU{0.045}
+  [public f32] halfHeightV{0.26}
+  [public f32] power{42.0}
+  [public f32] beamScatterSigma{0.028}
+}

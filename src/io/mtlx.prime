@@ -1,0 +1,419 @@
+// PRISM MaterialX (.mtlx) v1.39 XML serializer & parser for open_pbr_surface.
+// Pure domain module (zero /std/ui/* or FFI imports) so primec --test runs on the VM.
+import /std/collections/*
+import /std/math/*
+import /std/text/*
+import /std/text/view/*
+import<"../math/mat4.prime">
+import<"../render/bsdf_layered.prime">
+
+[public struct]
+MtlxImportResult() {
+  [public bool] ok{false}
+  [public OpenPbrMaterial] material{openpbr_default()}
+  [public String] error{""}
+}
+
+[private return<bool> effects(none)]
+mtlx_is_ws([i32] ch) {
+  return(ch == 32 || ch == 9 || ch == 10 || ch == 13)
+}
+
+[private return<i32> effects(none)]
+mtlx_skip_ws([StringView] view, [i32] start, [i32] stop) {
+  [i32 mut] i{start}
+  while(i < stop) {
+    if(!mtlx_is_ws(convert<i32>(view.byteAt(i)))) {
+      return(i)
+    }
+    i = i + 1
+  }
+  return(stop)
+}
+
+[private return<i32> effects(none)]
+mtlx_find_char([StringView] view, [i32] start, [i32] stop, [i32] target) {
+  [i32 mut] i{start}
+  while(i < stop) {
+    if(convert<i32>(view.byteAt(i)) == target) {
+      return(i)
+    }
+    i = i + 1
+  }
+  return(-1)
+}
+
+[private return<bool> effects(none)]
+mtlx_starts_with([StringView] view, [i32] pos, [StringView] prefix) {
+  [i32] pLen{prefix.count()}
+  if(pos < 0 || pos + pLen > view.count()) {
+    return(false)
+  }
+  for([i32 mut] i{0}; i < pLen; ++i) {
+    if(view.byteAt(pos + i) != prefix.byteAt(i)) {
+      return(false)
+    }
+  }
+  return(true)
+}
+
+[private return<bool> effects(none)]
+mtlx_eq([StringView] a, [StringView] b) {
+  if(a.count() != b.count()) {
+    return(false)
+  }
+  for([i32 mut] i{0}; i < a.count(); ++i) {
+    if(a.byteAt(i) != b.byteAt(i)) {
+      return(false)
+    }
+  }
+  return(true)
+}
+
+// Finds the value of an XML attribute `attr="value"` inside view[start..stop].
+// Returns empty StringView if not found.
+[private return<StringView> effects(none)]
+mtlx_find_attr([StringView] view, [i32] start, [i32] stop, [StringView] attrName) {
+  [i32] aLen{attrName.count()}
+  [i32 mut] i{start}
+  while(i < stop) {
+    i = mtlx_skip_ws(view, i, stop)
+    if(i >= stop) {
+      return(view.slice(0, 0))
+    }
+    [i32 mut] nameEnd{i}
+    [bool mut] scanningName{true}
+    while(nameEnd < stop && scanningName) {
+      [i32] ch{convert<i32>(view.byteAt(nameEnd))}
+      if(ch == 61 || mtlx_is_ws(ch) || ch == 47 || ch == 62) {
+        scanningName = false
+      } else {
+        nameEnd = nameEnd + 1
+      }
+    }
+    [i32] afterName{mtlx_skip_ws(view, nameEnd, stop)}
+    if(afterName < stop && convert<i32>(view.byteAt(afterName)) == 61) {
+      [i32] valStartWs{mtlx_skip_ws(view, afterName + 1, stop)}
+      if(valStartWs < stop) {
+        [i32] q{convert<i32>(view.byteAt(valStartWs))}
+        if(q == 34 || q == 39) {
+          [i32] valStart{valStartWs + 1}
+          [i32] valEnd{mtlx_find_char(view, valStart, stop, q)}
+          if(valEnd >= valStart) {
+            if(nameEnd - i == aLen && mtlx_starts_with(view, i, attrName)) {
+              return(view.slice(valStart, valEnd))
+            }
+            i = valEnd + 1
+          } else {
+            return(view.slice(0, 0))
+          }
+        } else {
+          i = valStartWs + 1
+        }
+      } else {
+        return(view.slice(0, 0))
+      }
+    } else {
+      i = nameEnd + 1
+    }
+  }
+  return(view.slice(0, 0))
+}
+
+[private return<f32> effects(none)]
+mtlx_parse_f32([StringView] view, [f32] fallback) {
+  [i32] s{mtlx_skip_ws(view, 0, view.count())}
+  [i32 mut] e{view.count()}
+  while(e > s && mtlx_is_ws(convert<i32>(view.byteAt(e - 1)))) {
+    e = e - 1
+  }
+  if(s >= e) {
+    return(fallback)
+  }
+  return(convert<f32>(view.slice(s, e).parseF64Or(convert<f64>(fallback))))
+}
+
+[private return<Vec3> effects(none)]
+mtlx_parse_color3([StringView] view, [Vec3] fallback) {
+  [i32] len{view.count()}
+  [i32] c1{mtlx_find_char(view, 0, len, 44)}
+  if(c1 < 0) {
+    return(fallback)
+  }
+  [i32] c2{mtlx_find_char(view, c1 + 1, len, 44)}
+  if(c2 < 0) {
+    return(fallback)
+  }
+  [f32] r{mtlx_parse_f32(view.slice(0, c1), fallback.x)}
+  [f32] g{mtlx_parse_f32(view.slice(c1 + 1, c2), fallback.y)}
+  [f32] b{mtlx_parse_f32(view.slice(c2 + 1, len), fallback.z)}
+  return(Vec3{r, g, b})
+}
+
+[private return<void> effects(heap_alloc)]
+mtlx_append_float_input([String mut] out, [string] name, [f32] value) {
+  out.append("    <input name=\"")
+  out.append(name)
+  out.append("\" type=\"float\" value=\"")
+  out.appendF32(value)
+  out.append("\" />\n")
+}
+
+[private return<void> effects(heap_alloc)]
+mtlx_append_color3_input([String mut] out, [string] name, [Vec3] value) {
+  out.append("    <input name=\"")
+  out.append(name)
+  out.append("\" type=\"color3\" value=\"")
+  out.appendF32(value.x)
+  out.append(", ")
+  out.appendF32(value.y)
+  out.append(", ")
+  out.appendF32(value.z)
+  out.append("\" />\n")
+}
+
+// Serializes an OpenPbrMaterial to a valid MaterialX v1.39 XML document
+// containing an `open_pbr_surface` shader node and `surfacematerial`.
+[public return<String> effects(heap_alloc)]
+mtlx_export_openpbr([OpenPbrMaterial] mat) {
+  [String mut] out{"<?xml version=\"1.0\"?>\n"}
+  out.append("<materialx version=\"1.39\">\n")
+  out.append("  <open_pbr_surface name=\"SR_openpbr\" type=\"surfaceshader\">\n")
+
+  mtlx_append_float_input(out, "base_weight", mat.baseWeight)
+  mtlx_append_color3_input(out, "base_color", mat.baseColor)
+  mtlx_append_float_input(out, "base_metalness", mat.baseMetalness)
+  mtlx_append_float_input(out, "base_diffuse_roughness", mat.baseDiffuseRoughness)
+
+  mtlx_append_float_input(out, "specular_weight", mat.specularWeight)
+  mtlx_append_color3_input(out, "specular_color", mat.specularColor)
+  mtlx_append_float_input(out, "specular_roughness", mat.specularRoughness)
+  mtlx_append_float_input(out, "specular_roughness_anisotropy", mat.specularRoughnessAnisotropy)
+  mtlx_append_float_input(out, "specular_ior", mat.specularIor)
+
+  mtlx_append_float_input(out, "transmission_weight", mat.transmissionWeight)
+  mtlx_append_color3_input(out, "transmission_color", mat.transmissionColor)
+  mtlx_append_float_input(out, "transmission_depth", mat.transmissionDepth)
+  mtlx_append_float_input(out, "transmission_dispersion_abbe_number", mat.transmissionDispersionAbbe)
+
+  mtlx_append_float_input(out, "subsurface_weight", mat.subsurfaceWeight)
+  mtlx_append_color3_input(out, "subsurface_color", mat.subsurfaceColor)
+  mtlx_append_float_input(out, "subsurface_radius_scale", mat.subsurfaceRadiusScale)
+
+  mtlx_append_float_input(out, "coat_weight", mat.coatWeight)
+  mtlx_append_color3_input(out, "coat_color", mat.coatColor)
+  mtlx_append_float_input(out, "coat_roughness", mat.coatRoughness)
+  mtlx_append_float_input(out, "coat_ior", mat.coatIor)
+
+  mtlx_append_float_input(out, "fuzz_weight", mat.fuzzWeight)
+  mtlx_append_color3_input(out, "fuzz_color", mat.fuzzColor)
+  mtlx_append_float_input(out, "fuzz_roughness", mat.fuzzRoughness)
+
+  mtlx_append_float_input(out, "thin_film_weight", mat.thinFilmWeight)
+  mtlx_append_float_input(out, "thin_film_thickness", mat.thinFilmThicknessNm)
+  mtlx_append_float_input(out, "thin_film_ior", mat.thinFilmIor)
+
+  mtlx_append_float_input(out, "emission_luminance", mat.emissionLuminance)
+  mtlx_append_color3_input(out, "emission_color", mat.emissionColor)
+
+  out.append("  </open_pbr_surface>\n")
+  out.append("  <surfacematerial name=\"M_openpbr\" type=\"material\">\n")
+  out.append("    <input name=\"surfaceshader\" type=\"surfaceshader\" nodename=\"SR_openpbr\" />\n")
+  out.append("  </surfacematerial>\n")
+  out.append("</materialx>\n")
+  return(out)
+}
+
+// Parses a MaterialX (.mtlx) XML string containing an `open_pbr_surface` node
+// back into an OpenPbrMaterial. Unspecified inputs retain openpbr_default().
+[public return<MtlxImportResult> effects(heap_alloc)]
+mtlx_import_openpbr([String] xml) {
+  [StringView] view{xml.view()}
+  [i32] len{view.count()}
+  if(len == 0) {
+    return(MtlxImportResult{[ok] false, [material] openpbr_default(), [error] "Empty MaterialX document"})
+  }
+
+  // Locate <materialx ...> header.
+  [bool mut] hasHeader{false}
+  [bool mut] hasShader{false}
+  [bool mut] inShader{false}
+
+  [f32 mut] baseWeight{1.0}
+  [Vec3 mut] baseColor{Vec3{0.8, 0.8, 0.8}}
+  [f32 mut] baseMetalness{0.0}
+  [f32 mut] baseDiffuseRoughness{0.0}
+  [f32 mut] specularWeight{1.0}
+  [Vec3 mut] specularColor{Vec3{1.0, 1.0, 1.0}}
+  [f32 mut] specularRoughness{0.3}
+  [f32 mut] specularRoughnessAnisotropy{0.0}
+  [f32 mut] specularIor{1.5}
+  [f32 mut] transmissionWeight{0.0}
+  [f32 mut] transmissionDepth{0.0}
+  [Vec3 mut] transmissionColor{Vec3{1.0, 1.0, 1.0}}
+  [f32 mut] transmissionDispersionAbbe{0.0}
+  [f32 mut] subsurfaceWeight{0.0}
+  [Vec3 mut] subsurfaceColor{Vec3{0.8, 0.8, 0.8}}
+  [f32 mut] subsurfaceRadiusScale{1.0}
+  [f32 mut] coatWeight{0.0}
+  [Vec3 mut] coatColor{Vec3{1.0, 1.0, 1.0}}
+  [f32 mut] coatRoughness{0.0}
+  [f32 mut] coatIor{1.6}
+  [f32 mut] fuzzWeight{0.0}
+  [Vec3 mut] fuzzColor{Vec3{1.0, 1.0, 1.0}}
+  [f32 mut] fuzzRoughness{0.5}
+  [f32 mut] thinFilmWeight{0.0}
+  [f32 mut] thinFilmThicknessNm{500.0}
+  [f32 mut] thinFilmIor{1.5}
+  [f32 mut] emissionLuminance{0.0}
+  [Vec3 mut] emissionColor{Vec3{1.0, 1.0, 1.0}}
+
+  [i32 mut] pos{0}
+  while(pos < len) {
+    [i32] lt{mtlx_find_char(view, pos, len, 60)}
+    if(lt < 0) {
+      pos = len
+    } else {
+      // Skip XML comments <!-- ... -->
+      if(mtlx_starts_with(view, lt, "<!--")) {
+        [i32 mut] c{lt + 4}
+        [bool mut] closed{false}
+        while(c + 2 < len && !closed) {
+          if(mtlx_starts_with(view, c, "-->")) {
+            pos = c + 3
+            closed = true
+          } else {
+            c = c + 1
+          }
+        }
+        if(!closed) {
+          return(MtlxImportResult{[ok] false, [material] openpbr_default(), [error] "Unterminated XML comment"})
+        }
+      } else {
+        [i32] gt{mtlx_find_char(view, lt + 1, len, 62)}
+        if(gt < 0) {
+          return(MtlxImportResult{[ok] false, [material] openpbr_default(), [error] "Unterminated XML tag"})
+        }
+        [i32] tagStart{mtlx_skip_ws(view, lt + 1, gt)}
+        if(tagStart < gt) {
+          [i32] firstCh{convert<i32>(view.byteAt(tagStart))}
+          if(firstCh == 63) {
+            // Processing instruction <?xml ... ?>
+          } else {
+            if(firstCh == 47) {
+              // Closing tag </...>
+              [i32] closeNameStart{mtlx_skip_ws(view, tagStart + 1, gt)}
+              [i32 mut] closeNameEnd{closeNameStart}
+              while(closeNameEnd < gt && !mtlx_is_ws(convert<i32>(view.byteAt(closeNameEnd)))) {
+                closeNameEnd = closeNameEnd + 1
+              }
+              [StringView] closeTag{view.slice(closeNameStart, closeNameEnd)}
+              if(mtlx_eq(closeTag, "open_pbr_surface")) {
+                inShader = false
+              }
+            } else {
+              [i32 mut] nameEnd{tagStart}
+              [bool mut] scanTag{true}
+              while(nameEnd < gt && scanTag) {
+                [i32] ch{convert<i32>(view.byteAt(nameEnd))}
+                if(mtlx_is_ws(ch) || ch == 47) {
+                  scanTag = false
+                } else {
+                  nameEnd = nameEnd + 1
+                }
+              }
+              [StringView] tagName{view.slice(tagStart, nameEnd)}
+
+              if(mtlx_eq(tagName, "materialx")) {
+                hasHeader = true
+              } else {
+                if(mtlx_eq(tagName, "open_pbr_surface")) {
+                  hasShader = true
+                  [bool] selfClosing{gt > tagStart && convert<i32>(view.byteAt(gt - 1)) == 47}
+                  if(!selfClosing) {
+                    inShader = true
+                  }
+                } else {
+                  if(inShader && mtlx_eq(tagName, "input")) {
+                    [StringView] inName{mtlx_find_attr(view, nameEnd, gt, "name")}
+                    [StringView] inVal{mtlx_find_attr(view, nameEnd, gt, "value")}
+                    if(inName.count() > 0 && inVal.count() > 0) {
+                      if(mtlx_eq(inName, "base_weight")) { baseWeight = mtlx_parse_f32(inVal, baseWeight) }
+                      if(mtlx_eq(inName, "base_color")) { baseColor = mtlx_parse_color3(inVal, baseColor) }
+                      if(mtlx_eq(inName, "base_metalness")) { baseMetalness = mtlx_parse_f32(inVal, baseMetalness) }
+                      if(mtlx_eq(inName, "base_diffuse_roughness")) { baseDiffuseRoughness = mtlx_parse_f32(inVal, baseDiffuseRoughness) }
+                      if(mtlx_eq(inName, "specular_weight")) { specularWeight = mtlx_parse_f32(inVal, specularWeight) }
+                      if(mtlx_eq(inName, "specular_color")) { specularColor = mtlx_parse_color3(inVal, specularColor) }
+                      if(mtlx_eq(inName, "specular_roughness")) { specularRoughness = mtlx_parse_f32(inVal, specularRoughness) }
+                      if(mtlx_eq(inName, "specular_roughness_anisotropy")) { specularRoughnessAnisotropy = mtlx_parse_f32(inVal, specularRoughnessAnisotropy) }
+                      if(mtlx_eq(inName, "specular_ior")) { specularIor = mtlx_parse_f32(inVal, specularIor) }
+                      if(mtlx_eq(inName, "transmission_weight")) { transmissionWeight = mtlx_parse_f32(inVal, transmissionWeight) }
+                      if(mtlx_eq(inName, "transmission_color")) { transmissionColor = mtlx_parse_color3(inVal, transmissionColor) }
+                      if(mtlx_eq(inName, "transmission_depth")) { transmissionDepth = mtlx_parse_f32(inVal, transmissionDepth) }
+                      if(mtlx_eq(inName, "transmission_dispersion_abbe_number")) { transmissionDispersionAbbe = mtlx_parse_f32(inVal, transmissionDispersionAbbe) }
+                      if(mtlx_eq(inName, "subsurface_weight")) { subsurfaceWeight = mtlx_parse_f32(inVal, subsurfaceWeight) }
+                      if(mtlx_eq(inName, "subsurface_color")) { subsurfaceColor = mtlx_parse_color3(inVal, subsurfaceColor) }
+                      if(mtlx_eq(inName, "subsurface_radius_scale")) { subsurfaceRadiusScale = mtlx_parse_f32(inVal, subsurfaceRadiusScale) }
+                      if(mtlx_eq(inName, "coat_weight")) { coatWeight = mtlx_parse_f32(inVal, coatWeight) }
+                      if(mtlx_eq(inName, "coat_color")) { coatColor = mtlx_parse_color3(inVal, coatColor) }
+                      if(mtlx_eq(inName, "coat_roughness")) { coatRoughness = mtlx_parse_f32(inVal, coatRoughness) }
+                      if(mtlx_eq(inName, "coat_ior")) { coatIor = mtlx_parse_f32(inVal, coatIor) }
+                      if(mtlx_eq(inName, "fuzz_weight")) { fuzzWeight = mtlx_parse_f32(inVal, fuzzWeight) }
+                      if(mtlx_eq(inName, "fuzz_color")) { fuzzColor = mtlx_parse_color3(inVal, fuzzColor) }
+                      if(mtlx_eq(inName, "fuzz_roughness")) { fuzzRoughness = mtlx_parse_f32(inVal, fuzzRoughness) }
+                      if(mtlx_eq(inName, "thin_film_weight")) { thinFilmWeight = mtlx_parse_f32(inVal, thinFilmWeight) }
+                      if(mtlx_eq(inName, "thin_film_thickness")) { thinFilmThicknessNm = mtlx_parse_f32(inVal, thinFilmThicknessNm) }
+                      if(mtlx_eq(inName, "thin_film_ior")) { thinFilmIor = mtlx_parse_f32(inVal, thinFilmIor) }
+                      if(mtlx_eq(inName, "emission_luminance")) { emissionLuminance = mtlx_parse_f32(inVal, emissionLuminance) }
+                      if(mtlx_eq(inName, "emission_color")) { emissionColor = mtlx_parse_color3(inVal, emissionColor) }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        pos = gt + 1
+      }
+    }
+  }
+
+  if(!hasHeader) {
+    return(MtlxImportResult{[ok] false, [material] openpbr_default(), [error] "Missing <materialx> root element"})
+  }
+  if(!hasShader) {
+    return(MtlxImportResult{[ok] false, [material] openpbr_default(), [error] "Missing <open_pbr_surface> node"})
+  }
+
+  [OpenPbrMaterial] mat{OpenPbrMaterial{
+    [baseWeight] baseWeight,
+    [baseColor] baseColor,
+    [baseMetalness] baseMetalness,
+    [baseDiffuseRoughness] baseDiffuseRoughness,
+    [specularWeight] specularWeight,
+    [specularColor] specularColor,
+    [specularRoughness] specularRoughness,
+    [specularRoughnessAnisotropy] specularRoughnessAnisotropy,
+    [specularIor] specularIor,
+    [transmissionWeight] transmissionWeight,
+    [transmissionDepth] transmissionDepth,
+    [transmissionColor] transmissionColor,
+    [transmissionDispersionAbbe] transmissionDispersionAbbe,
+    [subsurfaceWeight] subsurfaceWeight,
+    [subsurfaceColor] subsurfaceColor,
+    [subsurfaceRadiusScale] subsurfaceRadiusScale,
+    [coatWeight] coatWeight,
+    [coatColor] coatColor,
+    [coatRoughness] coatRoughness,
+    [coatIor] coatIor,
+    [fuzzWeight] fuzzWeight,
+    [fuzzColor] fuzzColor,
+    [fuzzRoughness] fuzzRoughness,
+    [thinFilmWeight] thinFilmWeight,
+    [thinFilmThicknessNm] thinFilmThicknessNm,
+    [thinFilmIor] thinFilmIor,
+    [emissionLuminance] emissionLuminance,
+    [emissionColor] emissionColor
+  }}
+  return(MtlxImportResult{[ok] true, [material] mat, [error] ""})
+}

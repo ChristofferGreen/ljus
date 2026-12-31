@@ -1,0 +1,234 @@
+// Pure VM unit tests for OpenEXR 2.0 multi-layer FLOAT codec, Welford variance film,
+// Blackman-Harris pixel filter, and AgX / ACES 2.0 display transforms.
+import /std/collections/*
+import /std/math/*
+import /std/text/*
+import<"../../src/io/exr.prime">
+import<"../../src/render/film_color.prime">
+
+[private return<bool> effects(heap_alloc)]
+check_f32_le_roundtrip([f32] val, [u64] expectedBits) {
+  [u64] encodedBits{exr_f32_to_bits(val)}
+  if(encodedBits != expectedBits) {
+    return(false)
+  }
+  [vector<i32> mut] buf{vector<i32>()}
+  exr_push_f32_le(buf, val)
+  if(buf.count() != 4) {
+    return(false)
+  }
+  [u64] rawU{exr_read_u32_le(buf, 0)}
+  if(rawU != expectedBits) {
+    return(false)
+  }
+  [f32] decoded{exr_read_f32_le(buf, 0)}
+  [u64] reencoded{exr_f32_to_bits(decoded)}
+  return(reencoded == expectedBits)
+}
+
+[test return<i32> effects(heap_alloc)]
+test_ieee754_f32_le_roundtrip() {
+  // Exact IEEE-754 binary32 patterns for required test values.
+  if(!check_f32_le_roundtrip(0.0, 0u64)) { return(1) }
+  if(!check_f32_le_roundtrip(-0.0, 2147483648u64)) { return(2) }      // 0x80000000
+  if(!check_f32_le_roundtrip(1.0, 1065353216u64)) { return(3) }       // 0x3F800000
+  if(!check_f32_le_roundtrip(-1.0, 3212836864u64)) { return(4) }      // 0xBF800000
+  if(!check_f32_le_roundtrip(1.0e-4, 953267991u64)) { return(5) }     // 0x38D1B717
+  if(!check_f32_le_roundtrip(1.0e+4, 1176256512u64)) { return(6) }    // 0x461C4000
+  if(!check_f32_le_roundtrip(3.1415927, 1078530011u64)) { return(7) } // 0x40490FDB
+  return(0)
+}
+
+[test return<i32> effects(heap_alloc)]
+test_exr_multichannel_roundtrip_and_chlist_order() {
+  [ExrImage mut] img{exr_image_new(4, 2)}
+
+  // Deliberately insert channels out of alphabetical order.
+  [vector<f32> mut] chZ{vector<f32>()}
+  [vector<f32> mut] chR{vector<f32>()}
+  [vector<f32> mut] chA{vector<f32>()}
+  [vector<f32> mut] chHdr{vector<f32>()}
+
+  [f32] hdr0{0.0001}
+  [f32] hdr1{0.001}
+  [f32] hdr2{0.18}
+  [f32] hdr3{1.0}
+  [f32] hdr4{16.5}
+  [f32] hdr5{128.25}
+  [f32] hdr6{1024.0}
+  [f32] hdr7{10000.0}
+
+  chHdr.push(hdr0)
+  chHdr.push(hdr1)
+  chHdr.push(hdr2)
+  chHdr.push(hdr3)
+  chHdr.push(hdr4)
+  chHdr.push(hdr5)
+  chHdr.push(hdr6)
+  chHdr.push(hdr7)
+
+  for([i32 mut] i{0}; i < 8; ++i) {
+    chZ.push(convert<f32>(i) * -0.5)
+    chR.push(convert<f32>(i) * 1.25 + 0.125)
+    chA.push(1.0)
+  }
+
+  exr_add_channel(img, "Z", chZ)
+  exr_add_channel(img, "R", chR)
+  exr_add_channel(img, "HDR.L", chHdr)
+  exr_add_channel(img, "A", chA)
+
+  [vector<i32>] bytes{exr_encode_bytes(img)}
+  if(bytes.count() <= 32) { return(1) }
+
+  // Verify OpenEXR magic number: 0x76, 0x2f, 0x31, 0x01.
+  if(bytes[0] != 118 || bytes[1] != 47 || bytes[2] != 49 || bytes[3] != 1) { return(2) }
+  // Version field = 2 (single-part scanline).
+  if(exr_read_u32_le(bytes, 4) != 2u64) { return(3) }
+
+  [ExrImage] dec{exr_decode_bytes(bytes)}
+  if(!dec.valid) { return(4) }
+  if(dec.width != 4 || dec.height != 2) { return(5) }
+  if(dec.channels.count() != 4) { return(6) }
+
+  // Verify chlist is strictly sorted: A, HDR.L, R, Z.
+  if(!exr_string_equal(dec.channels[0].name, "A")) { return(7) }
+  if(!exr_string_equal(dec.channels[1].name, "HDR.L")) { return(8) }
+  if(!exr_string_equal(dec.channels[2].name, "R")) { return(9) }
+  if(!exr_string_equal(dec.channels[3].name, "Z")) { return(10) }
+
+  // Verify bit-for-bit round-trip across HDR range 1e-4 to 1e+4.
+  for([i32 mut] i{0}; i < 8; ++i) {
+    if(exr_f32_to_bits(dec.channels[1].pixels[i]) != exr_f32_to_bits(chHdr[i])) { return(11) }
+    if(exr_f32_to_bits(dec.channels[2].pixels[i]) != exr_f32_to_bits(chR[i])) { return(12) }
+    if(exr_f32_to_bits(dec.channels[3].pixels[i]) != exr_f32_to_bits(chZ[i])) { return(13) }
+    if(exr_f32_to_bits(dec.channels[0].pixels[i]) != exr_f32_to_bits(chA[i])) { return(14) }
+  }
+
+  // Corrupt magic byte must be rejected.
+  [vector<i32> mut] bad{bytes}
+  bad[0] = 0
+  [ExrImage] badDec{exr_decode_bytes(bad)}
+  if(badDec.valid) { return(15) }
+  return(0)
+}
+
+[test return<i32> effects(heap_alloc)]
+test_welford_online_variance_and_film_exr() {
+  [RenderFilm mut] film{film_new(2, 2)}
+
+  // Grayscale ACEScg samples -> luminance equals scalar value (sum of AP1 Y weights == 1.0).
+  [vector<f32> mut] vals{vector<f32>()}
+  vals.push(2.0)
+  vals.push(4.0)
+  vals.push(4.0)
+  vals.push(4.0)
+  vals.push(5.0)
+  vals.push(5.0)
+  vals.push(7.0)
+  vals.push(9.0)
+
+  // Add samples to pixel (1, 0) at filter center (dx=0, dy=0).
+  for([i32 mut] i{0}; i < vals.count(); ++i) {
+    [f32] v{vals[i]}
+    film_add_sample(
+      film, 1, 0,
+      Vec3{v, v, v},
+      Vec3{0.5, 0.4, 0.3},
+      Vec3{0.0, 1.0, 0.0},
+      Vec3{0.25, 0.5, 0.1},
+      Vec3{v * 0.1, v * 0.2, v * 0.3},
+      0.0, 0.0
+    )
+  }
+
+  // Exact analytical sample variance of [2, 4, 4, 4, 5, 5, 7, 9]:
+  // mean = 5.0, sum((x - 5)^2) = 9 + 1 + 1 + 1 + 0 + 0 + 4 + 16 = 32, s^2 = 32 / 7.
+  [f32] expectedVar{32.0 / 7.0}
+  [f32] gotVar{film_pixel_variance(film, 1, 0)}
+  if(/std/math/abs(gotVar - expectedVar) >= 1.0e-6) { return(1) }
+
+  // Mean luminance check.
+  if(/std/math/abs(film.mean[1] - 5.0) >= 1.0e-6) { return(2) }
+
+  // Blackman-Harris filter peak at center and zero outside support.
+  if(/std/math/abs(blackman_harris_weight(0.0, 0.0) - 1.0) >= 1.0e-5) { return(3) }
+  if(blackman_harris_weight(2.0, 0.0) != 0.0) { return(4) }
+  if(blackman_harris_weight(0.0, -2.5) != 0.0) { return(5) }
+
+  // Export multi-AOV EXR and verify round-trip of all 21 channels.
+  [ExrImage] exr{film_to_exr(film)}
+  [vector<i32>] encoded{exr_encode_bytes(exr)}
+  [ExrImage] decoded{exr_decode_bytes(encoded)}
+  if(!decoded.valid) { return(6) }
+  if(decoded.channels.count() != 21) { return(7) }
+
+  [i32] idxR{exr_find_channel(decoded, "R")}
+  [i32] idxVar{exr_find_channel(decoded, "Variance")}
+  [i32] idxCnt{exr_find_channel(decoded, "SampleCount")}
+  [i32] idxDoLP{exr_find_channel(decoded, "Polar.DoLP")}
+  [i32] idxXYZ{exr_find_channel(decoded, "XYZ.Y")}
+  if(idxR < 0 || idxVar < 0 || idxCnt < 0 || idxDoLP < 0 || idxXYZ < 0) { return(8) }
+  if(/std/math/abs(decoded.channels[idxR].pixels[1] - 5.0) >= 1.0e-5) { return(9) }
+  if(/std/math/abs(decoded.channels[idxVar].pixels[1] - expectedVar) >= 1.0e-5) { return(10) }
+  if(/std/math/abs(decoded.channels[idxCnt].pixels[1] - 8.0) >= 1.0e-5) { return(11) }
+  if(/std/math/abs(decoded.channels[idxDoLP].pixels[1] - 0.25) >= 1.0e-5) { return(12) }
+
+  // RGBA8 conversion check (2x2x4 = 16 bytes).
+  [vector<i32>] rgbaAgx{film_to_rgba8_bytes(film, 0.0, true)}
+  [vector<i32>] rgbaAces{film_to_rgba8_bytes(film, 0.0, false)}
+  if(rgbaAgx.count() != 16 || rgbaAces.count() != 16) { return(13) }
+  // Unsampled pixel (0, 0) -> (0, 0, 0, 0); sampled pixel (1, 0) -> alpha 255.
+  if(rgbaAgx[3] != 0 || rgbaAgx[7] != 255) { return(14) }
+  return(0)
+}
+
+[test return<i32> effects(none)]
+test_agx_and_aces2_tonemappers() {
+  // Pure black maps to (0, 0, 0).
+  [Vec3] agxBlack{tonemap_agx(Vec3{0.0, 0.0, 0.0}, false)}
+  [Vec3] agxPunchyBlack{tonemap_agx(Vec3{0.0, 0.0, 0.0}, true)}
+  [Vec3] acesBlack{tonemap_aces2(Vec3{0.0, 0.0, 0.0})}
+  if(agxBlack.x != 0.0 || agxBlack.y != 0.0 || agxBlack.z != 0.0) { return(1) }
+  if(agxPunchyBlack.x != 0.0 || agxPunchyBlack.y != 0.0 || agxPunchyBlack.z != 0.0) { return(2) }
+  if(acesBlack.x != 0.0 || acesBlack.y != 0.0 || acesBlack.z != 0.0) { return(3) }
+
+  // Strict monotonicity with exposure and [0, 1] bounds across AgX's active log range (0.01 -> 15.0).
+  [Vec3] base{Vec3{1.0, 0.8, 0.5}}
+  [f32 mut] prevAgx{0.0}
+  [f32 mut] prevAces{0.0}
+  [f32 mut] prevAgxPunchy{0.0}
+  [f32 mut] scale{0.01}
+  for([i32 mut] step{0}; step < 11; ++step) {
+    [Vec3] lin{base.mulScalar(scale)}
+    [Vec3] a{tonemap_agx(lin, false)}
+    [Vec3] ap{tonemap_agx(lin, true)}
+    [Vec3] c{tonemap_aces2(lin)}
+
+    // Bounds check [0, 1].
+    if(a.x < 0.0 || a.x > 1.0 || a.y < 0.0 || a.y > 1.0 || a.z < 0.0 || a.z > 1.0) { return(4) }
+    if(ap.x < 0.0 || ap.x > 1.0 || ap.y < 0.0 || ap.y > 1.0 || ap.z < 0.0 || ap.z > 1.0) { return(5) }
+    if(c.x < 0.0 || c.x > 1.0 || c.y < 0.0 || c.y > 1.0 || c.z < 0.0 || c.z > 1.0) { return(6) }
+
+    [f32] lumA{0.2126 * a.x + 0.7152 * a.y + 0.0722 * a.z}
+    [f32] lumAp{0.2126 * ap.x + 0.7152 * ap.y + 0.0722 * ap.z}
+    [f32] lumC{0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z}
+    if(step > 0) {
+      if(lumA <= prevAgx) { return(7) }
+      if(lumAp <= prevAgxPunchy) { return(8) }
+      if(lumC <= prevAces) { return(9) }
+    }
+    prevAgx = lumA
+    prevAgxPunchy = lumAp
+    prevAces = lumC
+    scale = scale * 2.0
+  }
+
+  // HDR highlight smoothness: even at 1000.0, values remain <= 1.0 and distinct from pure white clipping artifacts.
+  [Vec3] hdrA{tonemap_agx(Vec3{1000.0, 200.0, 50.0}, false)}
+  [Vec3] hdrC{tonemap_aces2(Vec3{1000.0, 200.0, 50.0})}
+  if(hdrA.x > 1.0 || hdrA.y > 1.0 || hdrA.z > 1.0) { return(10) }
+  if(hdrC.x > 1.0 || hdrC.y > 1.0 || hdrC.z > 1.0) { return(11) }
+  if(hdrA.x < 0.85 || hdrC.x < 0.85) { return(12) }
+  return(0)
+}

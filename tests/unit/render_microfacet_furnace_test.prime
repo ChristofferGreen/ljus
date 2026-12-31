@@ -1,0 +1,219 @@
+// Unit tests for src/render/bsdf_microfacet.prime:
+// White Furnace energy conservation, Dupuy-Benyoub (2023) spherical-cap VNDF,
+// Tokuyoshi-Eto (2023) bounded VNDF validity & PDF consistency, retroreflective
+// lobe peak, and Deliot-Belcour (2023) anisotropic distributed binomial glints.
+import /std/test/*
+import /std/math/*
+import /std/simd/*
+import<"../../src/render/bsdf_microfacet.prime">
+
+[private return<bool> effects(none)]
+near([f32] a, [f32] b, [f32] eps) {
+  return(/std/math/abs(a - b) <= eps)
+}
+
+[private return<f32> effects(none)]
+frac01([f32] x) {
+  [f32] f{x - convert<f32>(convert<i32>(x))}
+  if(f < 0.0) {
+    return(f + 1.0)
+  }
+  return(f)
+}
+
+[private return<Vec3> effects(none)]
+dir_from_cos_theta([f32] cosTheta) {
+  [f32] c{/std/math/clamp(cosTheta, 0.0, 1.0)}
+  [f32] s{math_sqrt(/std/math/max(0.0, 1.0 - c * c))}
+  return(Vec3{s, 0.0, c})
+}
+
+[test effects(none)]
+ggx_basic_properties_and_reciprocity() {
+  [Vec3] wi{vec3_normalize(Vec3{0.4, -0.2, 0.85})}
+  [Vec3] wo{vec3_normalize(Vec3{-0.3, 0.5, 0.72})}
+  [Vec3] wh{vec3_normalize(wi.add(wo))}
+
+  check(ggx_d(wh, 0.3, 0.5) > 0.0)
+  check(ggx_d(Vec3{0.0, 0.0, -1.0}, 0.3, 0.5) == 0.0)
+  check(ggx_g1(wi, 0.3, 0.5) > 0.0 && ggx_g1(wi, 0.3, 0.5) <= 1.0)
+  // Height-correlated G2 is symmetric in (wi, wo) and bounded by min(G1(wi), G1(wo)).
+  [f32] g2ab{ggx_g2(wi, wo, 0.3, 0.5)}
+  [f32] g2ba{ggx_g2(wo, wi, 0.3, 0.5)}
+  check(near(g2ab, g2ba, 1.0e-6))
+  check(g2ab <= ggx_g1(wi, 0.3, 0.5) + 1.0e-6)
+  check(g2ab <= ggx_g1(wo, 0.3, 0.5) + 1.0e-6)
+
+  // Spherical-cap VNDF produces normalized upper-hemisphere microfacet normals.
+  for([i32 mut] i{0}; i < 16; ++i) {
+    [f32] u1{frac01((convert<f32>(i) + 0.5) * 0.7548776662)}
+    [f32] u2{frac01((convert<f32>(i) + 0.5) * 0.5698402910)}
+    [Vec3] h{sample_ggx_vndf_spherical_cap(wi, 0.25, 0.6, u1, u2)}
+    check(near(vec3_length(h), 1.0, 1.0e-4))
+    check(h.z >= 0.0)
+  }
+}
+
+[test effects(none)]
+bounded_vndf_upper_hemisphere_and_pdf_consistency() {
+  [f32] g1{0.7548776662}
+  [f32] g2{0.5698402910}
+
+  // Sweep roughnesses and viewing angles:
+  // - Bounded VNDF strictly dominates unbounded spherical-cap VNDF in acceptance rate
+  //   and PDF density (pdf_ggx_vndf_bounded >= pdf_ggx_vndf_unbounded everywhere).
+  [i32] nAlpha{4}
+  [i32] nCos{3}
+  [i32] nSamples{64}
+  [i32 mut] totalBoundedValid{0}
+  [i32 mut] totalUnboundedValid{0}
+  for([i32 mut] ia{0}; ia < nAlpha; ++ia) {
+    [f32 mut] ax{0.15}
+    [f32 mut] ay{0.15}
+    if(ia == 1) { ax = 0.4;  ay = 0.4 }
+    if(ia == 2) { ax = 0.85; ay = 0.85 }
+    if(ia == 3) { ax = 0.3;  ay = 0.8 }
+    for([i32 mut] ic{0}; ic < nCos; ++ic) {
+      [f32 mut] cosT{0.2}
+      if(ic == 1) { cosT = 0.55 }
+      if(ic == 2) { cosT = 0.95 }
+      [Vec3] wi{dir_from_cos_theta(cosT)}
+      [i32 mut] validCount{0}
+      for([i32 mut] i{0}; i < nSamples; ++i) {
+        [f32] fi{convert<f32>(i) + 0.5}
+        [f32] u1{frac01(fi * g1)}
+        [f32] u2{frac01(fi * g2)}
+        [Vec3] wh{sample_ggx_vndf_bounded(wi, ax, ay, u1, u2)}
+        [Vec3] wo{mf_reflect(wi, wh)}
+        if(wo.z > 0.0 && wh.z > 0.0) {
+          validCount = validCount + 1
+          totalBoundedValid = totalBoundedValid + 1
+          [f32] pBounded{pdf_ggx_vndf_bounded(wi, wh, ax, ay)}
+          [f32] pUnbounded{pdf_ggx_vndf_unbounded(wi, wh, ax, ay)}
+          check(pBounded > 0.0)
+          check(pBounded + 1.0e-5 >= pUnbounded)
+        }
+        [Vec3] whU{sample_ggx_vndf_spherical_cap(wi, ax, ay, u1, u2)}
+        [Vec3] woU{mf_reflect(wi, whU)}
+        if(woU.z > 0.0 && whU.z > 0.0) {
+          totalUnboundedValid = totalUnboundedValid + 1
+        }
+      }
+      check(validCount > 0)
+    }
+  }
+  check(totalBoundedValid > totalUnboundedValid)
+
+  // Normal incidence: strictly 0% lower-hemisphere rejections for all isotropic alphas,
+  // and exact normalization check: for alpha = 1.0, pdf == 1 / (2*pi) so E[1 / pdf] == 2*pi.
+  [Vec3] wiUp{Vec3{0.0, 0.0, 1.0}}
+  [i32] areaSamples{256}
+  [f32 mut] areaSum{0.0}
+  for([i32 mut] i{0}; i < areaSamples; ++i) {
+    [f32] fi{convert<f32>(i) + 0.5}
+    [Vec3] wh{sample_ggx_vndf_bounded(wiUp, 1.0, 1.0, frac01(fi * g1), frac01(fi * g2))}
+    [Vec3] wo{mf_reflect(wiUp, wh)}
+    check(wo.z > -1.0e-5)
+    [f32] p{pdf_ggx_vndf_bounded(wiUp, wh, 1.0, 1.0)}
+    areaSum = areaSum + 1.0 / p
+  }
+  [f32] estArea{areaSum / convert<f32>(areaSamples)}
+  check(near(estArea, 6.2831853, 0.05))
+}
+
+[test effects(none)]
+white_furnace_energy_conservation() {
+  // Ideal conductor F0 = 1.0 (k >> 1).
+  [F32x4] eta{f32x4_splat(0.0)}
+  [F32x4] k{f32x4_splat(1.0e4)}
+  [f32] g1{0.7548776662}
+  [f32] g2{0.5698402910}
+  [i32] nSamples{256}
+
+  for([i32 mut] ia{0}; ia < 5; ++ia) {
+    [f32 mut] alpha{0.05}
+    if(ia == 1) { alpha = 0.25 }
+    if(ia == 2) { alpha = 0.5 }
+    if(ia == 3) { alpha = 0.85 }
+    if(ia == 4) { alpha = 1.0 }
+    for([i32 mut] ic{0}; ic < 3; ++ic) {
+      [f32 mut] cosT{0.15}
+      if(ic == 1) { cosT = 0.5 }
+      if(ic == 2) { cosT = 0.95 }
+      [Vec3] wi{dir_from_cos_theta(cosT)}
+      [f32 mut] furnaceSum{0.0}
+      for([i32 mut] i{0}; i < nSamples; ++i) {
+        [f32] fi{convert<f32>(i) + 0.5}
+        [f32] uLobe{frac01(fi * 0.3819660113)}
+        [f32] u1{frac01(fi * g1)}
+        [f32] u2{frac01(fi * g2)}
+        [BsdfSample] s{sample_ggx_multiscatter_conductor(wi, alpha, alpha, eta, k, uLobe, u1, u2)}
+        if(s.valid) {
+          furnaceSum = furnaceSum + s.weight.x
+        }
+      }
+      [f32] albedo{furnaceSum / convert<f32>(nSamples)}
+      check(albedo >= 0.975 && albedo <= 1.025)
+    }
+  }
+}
+
+[test effects(none)]
+retroreflective_lobe_peaks_at_wi_eq_wo() {
+  [Vec3] wi{vec3_normalize(Vec3{0.5, 0.2, 0.84})}
+  [Vec3] woOff1{vec3_normalize(Vec3{0.3, 0.2, 0.93})}
+  [Vec3] woOff2{vec3_normalize(Vec3{-0.5, -0.2, 0.84})}
+  [Vec3] woMirror{vec3_normalize(Vec3{-0.5, -0.2, 0.84})}
+
+  [f32] peak{eval_retroreflective_lobe(wi, wi, 0.3, 1.0)}
+  [f32] off1{eval_retroreflective_lobe(wi, woOff1, 0.3, 1.0)}
+  [f32] off2{eval_retroreflective_lobe(wi, woOff2, 0.3, 1.0)}
+  [f32] mir{eval_retroreflective_lobe(wi, woMirror, 0.3, 1.0)}
+
+  check(peak > off1)
+  check(peak > off2)
+  check(peak > mir)
+  check(eval_retroreflective_lobe(wi, Vec3{0.0, 0.0, -1.0}, 0.3, 1.0) == 0.0)
+}
+
+[test effects(none)]
+binomial_glints_convergence_and_manifold_step() {
+  [Vec3] wh{vec3_normalize(Vec3{0.1, -0.05, 0.99})}
+  [f32] macroD{ggx_d(wh, 0.25, 0.25)}
+
+  // At high logMicrofacetDensity, binomial glint NDF converges smoothly to macro GGX NDF.
+  [GlintParams] pHigh{GlintParams{
+    [logMicrofacetDensity] 28.0,
+    [microfacetRoughness] 0.03,
+    [densityRandomization] 0.5,
+    [ax] 0.25,
+    [ay] 0.25
+  }}
+  [f32] dHigh{eval_binomial_glints(wh, 0.37, 0.61, 0.02, 0.0, 0.0, 0.015, pHigh)}
+  check(dHigh > 0.0)
+  check(/std/math/abs(dHigh - macroD) / macroD < 0.05)
+
+  // Low density produces discrete glint variation across UV positions.
+  [GlintParams] pLow{GlintParams{
+    [logMicrofacetDensity] 11.0,
+    [microfacetRoughness] 0.03,
+    [densityRandomization] 0.5,
+    [ax] 0.25,
+    [ay] 0.25
+  }}
+  [f32] dA{eval_binomial_glints(wh, 0.11, 0.23, 0.01, 0.0, 0.0, 0.01, pLow)}
+  [f32] dB{eval_binomial_glints(wh, 0.73, 0.41, 0.01, 0.0, 0.0, 0.01, pLow)}
+  check(dA >= 0.0 && dB >= 0.0)
+  check(/std/math/abs(dA - dB) > 1.0e-3)
+
+  // Manifold Newton step finds exact UV offset on a linear normal field n(u,v) = normalize(u, v, 1).
+  [Vec3] currentN{Vec3{0.0, 0.0, 1.0}}
+  [Vec3] targetWh{vec3_normalize(Vec3{0.04, -0.02, 1.0})}
+  [Vec3] dnDu{Vec3{1.0, 0.0, 0.0}}
+  [Vec3] dnDv{Vec3{0.0, 1.0, 0.0}}
+  [Vec2] step{glint_manifold_step(currentN, targetWh, dnDu, dnDv, 0.1)}
+  check(near(step.x, targetWh.x, 1.0e-4))
+  check(near(step.y, targetWh.y, 1.0e-4))
+  [Vec2] clamped{glint_manifold_step(currentN, targetWh, dnDu, dnDv, 0.01)}
+  check(near(math_sqrt(clamped.x * clamped.x + clamped.y * clamped.y), 0.01, 1.0e-4))
+}

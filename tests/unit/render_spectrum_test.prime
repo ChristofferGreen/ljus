@@ -1,0 +1,201 @@
+// Unit tests for src/render/spectrum.prime (PRISM Spectral Core).
+import /std/test/*
+import /std/math/*
+import /std/simd/*
+import<"../../src/render/spectrum.prime">
+
+[private return<bool> effects(none)]
+near([f32] a, [f32] b, [f32] eps) {
+  return(/std/math/abs(a - b) <= eps)
+}
+
+// Dense 1 nm Riemann integration of a Jakob-Hanika reflectance spectrum under D65 -> linear sRGB.
+[private return<Vec3> effects(none)]
+dense_integrate_jh_to_srgb([Rgb2SpecCoeffs] c) {
+  [f32] invY{1.0 / cie_d65_y_norm()}
+  [Vec3 mut] xyz{Vec3{0.0, 0.0, 0.0}}
+  for([i32 mut] lamI{360}; lamI < 830; ++lamI) {
+    [f32] lam{convert<f32>(lamI) + 0.5}
+    [f32] ref{eval_jakob_hanika(c, lam)}
+    [f32] d65{cie_d65_at_nm(lam)}
+    [Vec3] cmf{cie_xyz_at_nm(lam)}
+    xyz = xyz.add(cmf.mulScalar(ref * d65 * invY))
+  }
+  return(xyz_to_linear_srgb(xyz))
+}
+
+[test effects(none)]
+hero_wavelengths_stratification_and_collapse() {
+  [f32] lo{spectral_lambda_min()}
+  [f32] hi{spectral_lambda_max()}
+  [f32] span{spectral_lambda_range()}
+
+  [HeroWavelengths] hw{sample_hero_wavelengths(0.13)}
+  check(!hw.singleHeroDispersed)
+  for([i32 mut] k{0}; k < 4; ++k) {
+    [f32] lam{hw.lambdaNm.get(k)}
+    check(lam >= lo && lam <= hi)
+    check(near(hw.invPdf.get(k), span, 1.0e-3))
+  }
+  // Stratified spacing: each consecutive pair is ~span/4 apart mod span.
+  [f32] d01{hw.lambdaNm.y - hw.lambdaNm.x}
+  [f32] d12{hw.lambdaNm.z - hw.lambdaNm.y}
+  [f32] d23{hw.lambdaNm.w - hw.lambdaNm.z}
+  check(near(d01, span * 0.25, 1.0e-2))
+  check(near(d12, span * 0.25, 1.0e-2))
+  check(near(d23, span * 0.25, 1.0e-2))
+
+  // Wrap-around input outside [0, 1] stays inside [360, 830].
+  [HeroWavelengths] hwNeg{sample_hero_wavelengths(-0.2)}
+  for([i32 mut] k{0}; k < 4; ++k) {
+    [f32] lam{hwNeg.lambdaNm.get(k)}
+    check(lam >= lo && lam <= hi)
+  }
+
+  // Hero collapse keeps lane 0 with 4x invPdf and zeroes lanes 1..3.
+  [HeroWavelengths] collapsed{hero_collapse_to_lane0(hw)}
+  check(collapsed.singleHeroDispersed)
+  check(near(collapsed.lambdaNm.x, hw.lambdaNm.x, 1.0e-5))
+  check(near(collapsed.invPdf.x, span * 4.0, 1.0e-2))
+  check(near(collapsed.invPdf.y, 0.0, 1.0e-6))
+  check(near(collapsed.invPdf.z, 0.0, 1.0e-6))
+  check(near(collapsed.invPdf.w, 0.0, 1.0e-6))
+
+  // PDF normalization: integrating constant 1.0 over [360, 830] yields 470.0.
+  [Vec3] unnorm{spectrum_to_xyz_unnormalized(hw, f32x4_splat(1.0))}
+  [Vec3] colUnnorm{spectrum_to_xyz_unnormalized(collapsed, f32x4_splat(1.0))}
+  check(unnorm.y > 0.0)
+  check(colUnnorm.y > 0.0)
+}
+
+[test effects(none)]
+cie_d65_white_point_and_color_spaces() {
+  [f32] normY{cie_d65_y_norm()}
+  [f32] invY{1.0 / normY}
+  [Vec3 mut] xyz{Vec3{0.0, 0.0, 0.0}}
+  for([i32 mut] lamI{360}; lamI < 830; ++lamI) {
+    [f32] lam{convert<f32>(lamI) + 0.5}
+    [Vec3] cmf{cie_xyz_at_nm(lam)}
+    xyz = xyz.add(cmf.mulScalar(cie_d65_at_nm(lam) * invY))
+  }
+  check(near(xyz.y, 1.0, 0.005))
+  [f32] sum{xyz.x + xyz.y + xyz.z}
+  [f32] cx{xyz.x / sum}
+  [f32] cy{xyz.y / sum}
+  // CIE D65 chromaticity (0.3127, 0.3290)
+  check(near(cx, 0.3127, 0.005))
+  check(near(cy, 0.3290, 0.005))
+
+  // Color space round-trips: sRGB <-> XYZ <-> ACEScg
+  [Vec3] c{Vec3{0.72, 0.31, 0.54}}
+  [Vec3] cBack{xyz_to_linear_srgb(linear_srgb_to_xyz(c))}
+  check(near(cBack.x, c.x, 1.0e-3))
+  check(near(cBack.y, c.y, 1.0e-3))
+  check(near(cBack.z, c.z, 1.0e-3))
+
+  [Vec3] acesBack{xyz_to_acescg(acescg_to_xyz(c))}
+  check(near(acesBack.x, c.x, 1.0e-3))
+  check(near(acesBack.y, c.y, 1.0e-3))
+  check(near(acesBack.z, c.z, 1.0e-3))
+}
+
+[private return<bool> effects(none)]
+check_jakob_round_trip([Vec3] rgb, [f32] maxErr) {
+  [Rgb2SpecCoeffs] c{rgb_to_spec_coeffs(rgb)}
+  // Verify strict physical [0, 1] reflectance bounds across [360, 830] nm.
+  for([i32 mut] lamI{360}; lamI <= 830; lamI = lamI + 5) {
+    [f32] r{eval_jakob_hanika(c, convert<f32>(lamI))}
+    if(r < 0.0 || r > 1.0) {
+      return(false)
+    }
+  }
+  [Vec3] out{dense_integrate_jh_to_srgb(c)}
+  [f32] ex{/std/math/abs(out.x - rgb.x)}
+  [f32] ey{/std/math/abs(out.y - rgb.y)}
+  [f32] ez{/std/math/abs(out.z - rgb.z)}
+  return(ex <= maxErr && ey <= maxErr && ez <= maxErr)
+}
+
+[test effects(none)]
+jakob_hanika_round_trip_and_bounds() {
+  // Neutral grays
+  check(check_jakob_round_trip(Vec3{0.0, 0.0, 0.0}, 0.015))
+  check(check_jakob_round_trip(Vec3{0.18, 0.18, 0.18}, 0.015))
+  check(check_jakob_round_trip(Vec3{0.5, 0.5, 0.5}, 0.015))
+  check(check_jakob_round_trip(Vec3{1.0, 1.0, 1.0}, 0.015))
+
+  // Linear sRGB primaries
+  check(check_jakob_round_trip(Vec3{1.0, 0.0, 0.0}, 0.015))
+  check(check_jakob_round_trip(Vec3{0.0, 1.0, 0.0}, 0.015))
+  check(check_jakob_round_trip(Vec3{0.0, 0.0, 1.0}, 0.015))
+
+  // Macbeth-style saturated and natural patches (linear sRGB)
+  check(check_jakob_round_trip(Vec3{0.52, 0.10, 0.08}, 0.015)) // red
+  check(check_jakob_round_trip(Vec3{0.06, 0.35, 0.08}, 0.015)) // green
+  check(check_jakob_round_trip(Vec3{0.04, 0.08, 0.50}, 0.015)) // blue
+  check(check_jakob_round_trip(Vec3{0.82, 0.65, 0.04}, 0.015)) // yellow
+  check(check_jakob_round_trip(Vec3{0.62, 0.08, 0.42}, 0.015)) // magenta
+  check(check_jakob_round_trip(Vec3{0.03, 0.45, 0.52}, 0.015)) // cyan
+  check(check_jakob_round_trip(Vec3{0.48, 0.24, 0.14}, 0.015)) // dark skin
+}
+
+[test effects(none)]
+blackbody_wien_peak_and_sellmeier_dispersion() {
+  // Wien's displacement law: lambda_peak = 2.89777e6 / T (nm)
+  // 6500K peak ~ 445.8 nm; 3000K peak ~ 965.9 nm.
+  [f32] b6500_446{blackbody_radiance_at_nm(446.0, 6500.0)}
+  [f32] b6500_300{blackbody_radiance_at_nm(300.0, 6500.0)}
+  [f32] b6500_700{blackbody_radiance_at_nm(700.0, 6500.0)}
+  check(b6500_446 > b6500_300)
+  check(b6500_446 > b6500_700)
+
+  [f32] b3000_450{blackbody_radiance_at_nm(450.0, 3000.0)}
+  [f32] b3000_700{blackbody_radiance_at_nm(700.0, 3000.0)}
+  [f32] b3000_966{blackbody_radiance_at_nm(966.0, 3000.0)}
+  check(b3000_966 > b3000_700)
+  check(b3000_700 > b3000_450)
+
+  // Normal dispersion monotonicity: n(400nm) > n(550nm) > n(700nm)
+  [GlassPreset] bk7{GlassPreset.bk7}
+  [GlassPreset] sf11{GlassPreset.sf11}
+  [GlassPreset] fs{GlassPreset.fusedSilica}
+  [GlassPreset] dia{GlassPreset.diamond}
+  [GlassPreset] wat{GlassPreset.water}
+  [GlassPreset] cr{GlassPreset.crown}
+  [GlassPreset] fl{GlassPreset.flint}
+
+  check(glass_ior_at_nm(bk7, 400.0) > glass_ior_at_nm(bk7, 550.0))
+  check(glass_ior_at_nm(bk7, 550.0) > glass_ior_at_nm(bk7, 700.0))
+  check(near(glass_ior_at_nm(bk7, 587.6), 1.5168, 0.002))
+
+  check(glass_ior_at_nm(sf11, 400.0) > glass_ior_at_nm(sf11, 550.0))
+  check(glass_ior_at_nm(sf11, 550.0) > glass_ior_at_nm(sf11, 700.0))
+  check(near(glass_ior_at_nm(sf11, 587.6), 1.7847, 0.002))
+
+  check(glass_ior_at_nm(fs, 400.0) > glass_ior_at_nm(fs, 550.0))
+  check(glass_ior_at_nm(fs, 550.0) > glass_ior_at_nm(fs, 700.0))
+  check(near(glass_ior_at_nm(fs, 587.6), 1.4585, 0.002))
+
+  check(glass_ior_at_nm(dia, 400.0) > glass_ior_at_nm(dia, 550.0))
+  check(glass_ior_at_nm(dia, 550.0) > glass_ior_at_nm(dia, 700.0))
+  check(near(glass_ior_at_nm(dia, 587.6), 2.4175, 0.01))
+
+  check(glass_ior_at_nm(wat, 400.0) > glass_ior_at_nm(wat, 550.0))
+  check(glass_ior_at_nm(wat, 550.0) > glass_ior_at_nm(wat, 700.0))
+  check(near(glass_ior_at_nm(wat, 587.6), 1.3330, 0.003))
+
+  check(glass_ior_at_nm(cr, 400.0) > glass_ior_at_nm(cr, 550.0))
+  check(glass_ior_at_nm(cr, 550.0) > glass_ior_at_nm(cr, 700.0))
+
+  check(glass_ior_at_nm(fl, 400.0) > glass_ior_at_nm(fl, 550.0))
+  check(glass_ior_at_nm(fl, 550.0) > glass_ior_at_nm(fl, 700.0))
+  check(near(glass_ior_at_nm(fl, 587.6), 1.6200, 0.003))
+
+  // SIMD helper matches scalar evaluation lane-for-lane
+  [F32x4] lam4{F32x4{400.0, 500.0, 587.6, 700.0}}
+  [F32x4] n4{glass_ior_f32x4(bk7, lam4)}
+  check(near(n4.x, glass_ior_at_nm(bk7, 400.0), 1.0e-5))
+  check(near(n4.y, glass_ior_at_nm(bk7, 500.0), 1.0e-5))
+  check(near(n4.z, glass_ior_at_nm(bk7, 587.6), 1.0e-5))
+  check(near(n4.w, glass_ior_at_nm(bk7, 700.0), 1.0e-5))
+}

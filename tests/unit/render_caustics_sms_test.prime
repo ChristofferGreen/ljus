@@ -1,0 +1,243 @@
+// Unit tests for src/render/manifold_sms.prime
+// (Bernstein bounds for caustics, Zeltner et al. 2020 SMS Newton solver for
+//  1-bounce curved mirror & 2-bounce refractive glass sphere, dispersive
+//  wavelength shift with Sellmeier SF11, unbiased geometric-series reciprocal
+//  probability, and Hong et al. 2025 / ART-MPG 2026 convergence boost).
+import /std/test/*
+import /std/collections/*
+import /std/math/*
+import<"../../src/math/mat4.prime">
+import<"../../src/render/bezier_patch.prime">
+import<"../../src/render/bsdf_dielectric.prime">
+import<"../../src/render/spectrum.prime">
+import<"../../src/render/manifold_sms.prime">
+
+[private return<bool> effects(none)]
+near([f32] a, [f32] b, [f32] eps) {
+  return(/std/math/abs(a - b) <= eps)
+}
+
+// Concave parabolic mirror patch centered at (0, 0, 0) facing +Y.
+[private return<BicubicBezierPatch> effects(heap_alloc)]
+make_mirror_patch() {
+  [vector<Vec3> mut] cp{vector<Vec3>()}
+  for([i32 mut] j{0}; j < 4; ++j) {
+    [f32] v{convert<f32>(j) / 3.0}
+    [f32] z{(v - 0.5) * 2.0}
+    for([i32 mut] i{0}; i < 4; ++i) {
+      [f32] u{convert<f32>(i) / 3.0}
+      [f32] x{(u - 0.5) * 2.0}
+      [f32] y{0.18 * (x * x + z * z)}
+      cp.push(Vec3{x, y, z})
+    }
+  }
+  return(bezier_patch_from_cp(cp, 1, 1, Vec2{0.0, 0.0}, Vec2{1.0, 1.0}))
+}
+
+// Sideways tilted patch facing +X (cannot reflect overhead light to overhead receiver).
+[private return<BicubicBezierPatch> effects(heap_alloc)]
+make_side_wall_patch() {
+  [vector<Vec3> mut] cp{vector<Vec3>()}
+  for([i32 mut] j{0}; j < 4; ++j) {
+    [f32] v{convert<f32>(j) / 3.0}
+    [f32] z{(v - 0.5) * 1.2}
+    for([i32 mut] i{0}; i < 4; ++i) {
+      [f32] u{convert<f32>(i) / 3.0}
+      [f32] y{1.0 + (u - 0.5) * 1.2}
+      [f32] x{3.0 + 0.05 * (y - 1.0) * (y - 1.0)}
+      cp.push(Vec3{x, y, z})
+    }
+  }
+  return(bezier_patch_from_cp(cp, 2, 1, Vec2{0.0, 0.0}, Vec2{1.0, 1.0}))
+}
+
+[test return<void> effects(heap_alloc)]
+test_bernstein_caustic_patch_pruning() {
+  [BicubicBezierPatch] mirror{make_mirror_patch()}
+  [BernsteinCausticBound] mirrorBound{bernstein_caustic_bound_from_patch(mirror)}
+  assert(mirrorBound.normalConeCosHalfAngle > 0.5)
+
+  [Vec3] lightP{Vec3{0.4, 3.0, -0.3}}
+  [Vec3] recvP{Vec3{-0.5, 2.5, 0.4}}
+  assert(bernstein_patch_can_cast_caustic(mirrorBound, recvP, lightP, 1.0, true))
+
+  // Zero false negatives: every sample point on the patch that reflects a ray from
+  // lightP to a receiver along the reflected ray must be accepted by the bound.
+  for([i32 mut] j{0}; j < 4; ++j) {
+    [f32] v{0.15 + convert<f32>(j) * 0.23}
+    for([i32 mut] i{0}; i < 4; ++i) {
+      [f32] u{0.15 + convert<f32>(i) * 0.23}
+      [SubdivEval] ev{eval_bezier_patch(mirror, u, v)}
+      [Vec3] wi{vec3_normalize(lightP.sub(ev.p))}
+      [Vec3] wr{ev.n.mulScalar(2.0 * wi.dot(ev.n)).sub(wi)}
+      [Vec3] hitRecv{ev.p.add(wr.mulScalar(2.5))}
+      assert(bernstein_patch_can_cast_caustic(mirrorBound, hitRecv, lightP, 1.0, true))
+    }
+  }
+
+  // Side wall facing +X cannot reflect between overhead light and receiver near x=0.
+  [BicubicBezierPatch] side{make_side_wall_patch()}
+  [BernsteinCausticBound] sideBound{bernstein_caustic_bound_from_patch(side)}
+  assert(sideBound.normalConeCosHalfAngle > 0.9)
+  assert(!bernstein_patch_can_cast_caustic(sideBound, Vec3{-0.5, 2.5, 0.0}, Vec3{0.2, 3.5, 0.0}, 1.0, true))
+}
+
+[test return<void> effects(heap_alloc)]
+test_sms_1bounce_curved_mirror_convergence() {
+  [BicubicBezierPatch] mirror{make_mirror_patch()}
+  [Vec3] lightP{Vec3{0.6, 3.2, -0.4}}
+  [Vec3] recvP{Vec3{-0.4, 2.4, 0.35}}
+
+  [SmsChainResult] res{sms_solve_1bounce_patch(mirror, recvP, lightP, 0.3, 0.7, 1.0, false, 12, 1.0e-5)}
+  assert(res.converged)
+  assert(res.residual < 1.0e-5)
+  assert(res.iters < 12)
+  assert(res.jacobianDet > 0.0)
+  assert(res.throughput > 0.0)
+
+  // Verify exact law of reflection at the converged manifold vertex.
+  [ManifoldVertex] mv{manifold_vertex_from_patch(mirror, res.u1, res.v1, 1.0, false)}
+  [f32] reflErr{sms_snell_residual(mv, recvP, lightP)}
+  assert(reflErr < 1.0e-5)
+  [Vec3] wo{vec3_normalize(recvP.sub(mv.p))}
+  [Vec3] wi{vec3_normalize(lightP.sub(mv.p))}
+  assert(near(wo.dot(mv.n), wi.dot(mv.n), 1.0e-4))
+}
+
+[test return<void> effects(heap_alloc)]
+test_sms_2bounce_glass_sphere_convergence_and_snell() {
+  [Vec3] center{Vec3{0.0, 1.0, 0.0}}
+  [f32] radius{0.5}
+  [f32] ior{1.5}
+  [Vec3] lightP{Vec3{0.2, 3.0, 0.0}}
+  [Vec3] recvP{Vec3{-0.15, 0.0, 0.08}}
+
+  // Seed near lower hemisphere (u1 ~ 0.85, facing receiver) and upper hemisphere (u2 ~ 0.15, facing light).
+  [SmsChainResult] res{sms_solve_2bounce_sphere(
+    center, radius, ior, recvP, lightP, 0.85, 0.45, 0.15, 0.1, 12, 1.0e-5
+  )}
+  assert(res.converged)
+  assert(res.residual < 1.0e-5)
+  assert(res.iters < 12)
+  assert(res.jacobianDet > 0.0)
+  assert(res.throughput > 0.0)
+
+  // Both vertices lie on the sphere surface.
+  assert(near(vec3_length(res.p1.sub(center)), radius, 1.0e-4))
+  assert(near(vec3_length(res.p2.sub(center)), radius, 1.0e-4))
+
+  // Verify Snell's law at both entry and exit interfaces.
+  [ManifoldVertex] mv1{manifold_vertex_from_sphere(center, radius, res.u1, res.v1, ior, true)}
+  [ManifoldVertex] mv2{manifold_vertex_from_sphere(center, radius, res.u2, res.v2, ior, true)}
+  assert(sms_snell_residual(mv1, recvP, mv2.p) < 1.0e-5)
+  assert(sms_snell_residual(mv2, mv1.p, lightP) < 1.0e-5)
+}
+
+[test return<void> effects(heap_alloc)]
+test_sms_dispersive_sf11_wavelength_shift() {
+  [Vec3] center{Vec3{0.0, 1.0, 0.0}}
+  [f32] radius{0.5}
+  [f32] iorBlue{glass_ior_at_nm(GlassPreset.sf11, 450.0)}
+  [f32] iorRed{glass_ior_at_nm(GlassPreset.sf11, 650.0)}
+  assert(iorBlue > iorRed + 0.04)
+
+  // Off-axis light and receiver so refraction angle depends strongly on wavelength.
+  [Vec3] lightP{Vec3{0.45, 3.0, 0.0}}
+  [Vec3] recvP{Vec3{-0.22, 0.0, 0.0}}
+
+  [SmsChainResult] resBlue{sms_solve_2bounce_sphere(
+    center, radius, iorBlue, recvP, lightP, 0.85, 0.5, 0.15, 0.0, 16, 1.0e-5
+  )}
+  [SmsChainResult] resRed{sms_solve_2bounce_sphere(
+    center, radius, iorRed, recvP, lightP, 0.85, 0.5, 0.15, 0.0, 16, 1.0e-5
+  )}
+  assert(resBlue.converged)
+  assert(resRed.converged)
+  assert(resBlue.residual < 1.0e-5)
+  assert(resRed.residual < 1.0e-5)
+
+  // Higher IOR (blue 450 nm) shifts the converged entry/exit points distinctly from red (650 nm).
+  [f32] shiftP1{vec3_length(resBlue.p1.sub(resRed.p1))}
+  [f32] shiftP2{vec3_length(resBlue.p2.sub(resRed.p2))}
+  assert(shiftP1 > 1.0e-3)
+  assert(shiftP2 > 1.0e-3)
+
+  // Verify exit-ray focal distance is shorter for blue (stronger bending) than for red.
+  [Vec3] dBlue{vec3_normalize(resBlue.p1.sub(resBlue.p2))}
+  [Vec3] dRed{vec3_normalize(resRed.p1.sub(resRed.p2))}
+  assert(/std/math/abs(dBlue.x - dRed.x) > 1.0e-3)
+}
+
+[test return<void> effects(heap_alloc)]
+test_art_mpg_guiding_boost_and_unbiased_inv_pdf() {
+  [Vec3] center{Vec3{0.0, 1.0, 0.0}}
+  [f32] radius{0.5}
+  [f32] ior{1.5}
+  [Vec3] lightP{Vec3{0.25, 3.0, 0.0}}
+  [Vec3] recvP{Vec3{-0.12, 0.0, 0.06}}
+
+  // First find the ground-truth specular chain to train the ART-MPG guide.
+  [SmsChainResult] gt{sms_solve_2bounce_sphere(
+    center, radius, ior, recvP, lightP, 0.85, 0.45, 0.15, 0.1, 16, 1.0e-5
+  )}
+  assert(gt.converged)
+
+  [ArtMpgGuide mut] guide{art_mpg_new(4, 4)}
+  for([i32 mut] k{0}; k < 8; ++k) {
+    art_mpg_record_hit(guide, gt.u1, gt.v1, gt.u2, gt.v2, 1.0)
+  }
+
+  // Compare convergence rate: blind uniform vs. ART-MPG partitioned autoregressive seeds.
+  [i32] trials{64}
+  [i32 mut] uniformHits{0}
+  [i32 mut] guidedHits{0}
+  [u64 mut] rngU{123456789u64}
+  [u64 mut] rngG{987654321u64}
+
+  for([i32 mut] i{0}; i < trials; ++i) {
+    rngU = sms_rng_step(rngU)
+    [f32] u1{sms_rng_f32(rngU)}
+    rngU = sms_rng_step(rngU)
+    [f32] v1{sms_rng_f32(rngU)}
+    rngU = sms_rng_step(rngU)
+    [f32] u2{sms_rng_f32(rngU)}
+    rngU = sms_rng_step(rngU)
+    [f32] v2{sms_rng_f32(rngU)}
+    [SmsChainResult] ru{sms_solve_2bounce_sphere(
+      center, radius, ior, recvP, lightP, u1, v1, u2, v2, 12, 1.0e-4
+    )}
+    if(ru.converged && vec3_length(ru.p1.sub(gt.p1)) < 0.02) {
+      uniformHits = uniformHits + 1
+    }
+
+    rngG = sms_rng_step(rngG)
+    [f32] rb{sms_rng_f32(rngG)}
+    rngG = sms_rng_step(rngG)
+    [f32] gu1{sms_rng_f32(rngG)}
+    rngG = sms_rng_step(rngG)
+    [f32] gv1{sms_rng_f32(rngG)}
+    rngG = sms_rng_step(rngG)
+    [f32] gu2{sms_rng_f32(rngG)}
+    rngG = sms_rng_step(rngG)
+    [f32] gv2{sms_rng_f32(rngG)}
+    [SmsSeed4] gs{sample_sms_partitioned_seed(guide, rb, gu1, gv1, gu2, gv2)}
+    [SmsChainResult] rg{sms_solve_2bounce_sphere(
+      center, radius, ior, recvP, lightP, gs.u1, gs.v1, gs.u2, gs.v2, 12, 1.0e-4
+    )}
+    if(rg.converged && vec3_length(rg.p1.sub(gt.p1)) < 0.02) {
+      guidedHits = guidedHits + 1
+    }
+  }
+
+  // ART-MPG guided sampling must achieve > 2x higher convergence rate than blind uniform.
+  assert(guidedHits > uniformHits * 2)
+  assert(guidedHits > trials / 3)
+
+  // Verify geometric-series reciprocal probability estimator is positive and finite.
+  [u64 mut] rngP{42424242u64}
+  [f32] invPdf{sms_unbiased_inv_pdf(
+    center, radius, ior, recvP, lightP, gt.p1, gt.p2, 0.03, 64, rngP
+  )}
+  assert(invPdf >= 1.0)
+  assert(invPdf <= 64.0)
+}

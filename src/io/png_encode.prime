@@ -1,0 +1,184 @@
+// Pure-PrimeStruct PNG Encoder (RFC 2083 / RFC 1951 stored DEFLATE blocks).
+// Encodes RGBA i32 pixel arrays (4 * width * height, values 0..255) as 24-bit RGB PNG bytes.
+// Zero bitwise operators (pure arithmetic mod 2^32) and zero /std/ui/* or FFI imports.
+import /std/collections/*
+
+[private return<u64> effects(none)]
+png_mod32([u64] x) {
+  [u64] two32{4294967296u64}
+  return(x - (x / two32) * two32)
+}
+
+[private return<u64> effects(none)]
+png_xor32([u64] aIn, [u64] bIn) {
+  [u64 mut] a{png_mod32(aIn)}
+  [u64 mut] b{png_mod32(bIn)}
+  [u64 mut] res{0u64}
+  [u64 mut] bit{1u64}
+  for([i32 mut] i{0}; i < 32; ++i) {
+    [u64] ab{a - (a / 2u64) * 2u64}
+    [u64] bb{b - (b / 2u64) * 2u64}
+    if(ab != bb) { res = res + bit }
+    a = a / 2u64
+    b = b / 2u64
+    bit = bit * 2u64
+  }
+  return(res)
+}
+
+[private return<u64> effects(none)]
+png_crc32_update([u64] crcIn, [u64] byteVal) {
+  [u64 mut] c{png_xor32(crcIn, byteVal - (byteVal / 256u64) * 256u64)}
+  [u64] poly{3988292384u64} // 0xEDB88320
+  for([i32 mut] k{0}; k < 8; ++k) {
+    [u64] lsb{c - (c / 2u64) * 2u64}
+    c = c / 2u64
+    if(lsb == 1u64) {
+      c = png_xor32(c, poly)
+    }
+  }
+  return(c)
+}
+
+[private return<u64> effects(none)]
+png_crc32_range([vector<u8>] buf, [i32] start, [i32] count) {
+  [u64 mut] c{4294967295u64} // 0xFFFFFFFF
+  for([i32 mut] i{0}; i < count; ++i) {
+    c = png_crc32_update(c, convert<u64>(buf[start + i]))
+  }
+  return(png_xor32(c, 4294967295u64))
+}
+
+[private return<void> effects(heap_alloc)]
+png_push_u8([vector<u8> mut] out, [i32] v) {
+  [i32 mut] c{v}
+  if(c < 0) { c = 0 }
+  if(c > 255) { c = 255 }
+  out.push(convert<u8>(c))
+}
+
+[private return<void> effects(heap_alloc)]
+png_push_u32_be([vector<u8> mut] out, [u64] vIn) {
+  [u64] v{png_mod32(vIn)}
+  [u64] b0{v / 16777216u64}
+  [u64] r0{v - b0 * 16777216u64}
+  [u64] b1{r0 / 65536u64}
+  [u64] r1{r0 - b1 * 65536u64}
+  [u64] b2{r1 / 256u64}
+  [u64] b3{r1 - b2 * 256u64}
+  out.push(convert<u8>(b0))
+  out.push(convert<u8>(b1))
+  out.push(convert<u8>(b2))
+  out.push(convert<u8>(b3))
+}
+
+[private return<void> effects(heap_alloc)]
+png_push_u16_le([vector<u8> mut] out, [i32] v) {
+  [i32] lo{v - (v / 256) * 256}
+  [i32] hi{(v / 256) - ((v / 256) / 256) * 256}
+  out.push(convert<u8>(lo))
+  out.push(convert<u8>(hi))
+}
+
+[private return<void> effects(heap_alloc)]
+png_write_chunk(
+  [vector<u8> mut] out,
+  [i32] t0, [i32] t1, [i32] t2, [i32] t3,
+  [vector<u8>] data
+) {
+  png_push_u32_be(out, convert<u64>(data.count()))
+  [i32] typeStart{out.count()}
+  out.push(convert<u8>(t0))
+  out.push(convert<u8>(t1))
+  out.push(convert<u8>(t2))
+  out.push(convert<u8>(t3))
+  for([i32 mut] i{0}; i < data.count(); ++i) {
+    out.push(data[i])
+  }
+  [u64] crc{png_crc32_range(out, typeStart, 4 + data.count())}
+  png_push_u32_be(out, crc)
+}
+
+// Encodes RGBA i32 bytes (4 * width * height, values 0..255) into a 24-bit RGB PNG byte vector.
+[public return<vector<u8>> effects(heap_alloc)]
+encode_png_rgba_as_rgb([vector<i32>] rgba, [i32] width, [i32] height) {
+  [vector<u8> mut] out{vector<u8>()}
+  if(width <= 0 || height <= 0 || rgba.count() < width * height * 4) {
+    return(out)
+  }
+
+  // 8-byte PNG signature: 137 80 78 71 13 10 26 10
+  out.push(convert<u8>(137)); out.push(convert<u8>(80))
+  out.push(convert<u8>(78));  out.push(convert<u8>(71))
+  out.push(convert<u8>(13));  out.push(convert<u8>(10))
+  out.push(convert<u8>(26));  out.push(convert<u8>(10))
+
+  // IHDR chunk (13 bytes): width, height, bitDepth=8, colorType=2 (RGB), compression=0, filter=0, interlace=0
+  [vector<u8> mut] ihdr{vector<u8>()}
+  png_push_u32_be(ihdr, convert<u64>(width))
+  png_push_u32_be(ihdr, convert<u64>(height))
+  ihdr.push(convert<u8>(8)) // bit depth
+  ihdr.push(convert<u8>(2)) // truecolor RGB
+  ihdr.push(convert<u8>(0)) // deflate
+  ihdr.push(convert<u8>(0)) // adaptive filtering
+  ihdr.push(convert<u8>(0)) // no interlace
+  png_write_chunk(out, 73, 72, 68, 82, ihdr) // "IHDR"
+
+  // Build filtered scanlines (filter type 0 = None per row) and compute Adler-32.
+  [i32] rowStride{1 + width * 3}
+  [i32] rawLen{rowStride * height}
+  [vector<u8> mut] zlibData{vector<u8>()}
+  // Zlib header: CMF=0x78 (deflate, 32K window), FLG=0x01 (check bits valid, no preset dict).
+  zlibData.push(convert<u8>(120))
+  zlibData.push(convert<u8>(1))
+
+  [u64 mut] s1{1u64}
+  [u64 mut] s2{0u64}
+  [u64] adlerMod{65521u64}
+  [i32] maxBlock{65535}
+  [i32 mut] rawPos{0}
+  [i32 mut] row{0}
+  [i32 mut] col{0}
+  [i32 mut] ch{0}
+
+  while(rawPos < rawLen) {
+    [i32] rem{rawLen - rawPos}
+    [i32] blockLen{if(rem > maxBlock) { maxBlock } else { rem }}
+    [bool] isFinal{rawPos + blockLen >= rawLen}
+    zlibData.push(convert<u8>(if(isFinal) { 1 } else { 0 }))
+    png_push_u16_le(zlibData, blockLen)
+    png_push_u16_le(zlibData, 65535 - blockLen)
+    for([i32 mut] b{0}; b < blockLen; ++b) {
+      [i32 mut] byteVal{0}
+      if(col == 0) {
+        byteVal = 0 // Filter type None
+      } else {
+        [i32] px{(col - 1) / 3}
+        [i32] cIdx{(col - 1) - px * 3}
+        [i32] srcIdx{(row * width + px) * 4 + cIdx}
+        byteVal = rgba[srcIdx]
+        if(byteVal < 0) { byteVal = 0 }
+        if(byteVal > 255) { byteVal = 255 }
+      }
+      zlibData.push(convert<u8>(byteVal))
+      s1 = s1 + convert<u64>(byteVal)
+      if(s1 >= adlerMod) { s1 = s1 - (s1 / adlerMod) * adlerMod }
+      s2 = s2 + s1
+      if(s2 >= adlerMod) { s2 = s2 - (s2 / adlerMod) * adlerMod }
+      col = col + 1
+      if(col >= rowStride) {
+        col = 0
+        row = row + 1
+      }
+    }
+    rawPos = rawPos + blockLen
+  }
+  [u64] adler{s2 * 65536u64 + s1}
+  png_push_u32_be(zlibData, adler)
+  png_write_chunk(out, 73, 68, 65, 84, zlibData) // "IDAT"
+
+  // IEND chunk (0 bytes)
+  [vector<u8>] iend{vector<u8>()}
+  png_write_chunk(out, 73, 69, 78, 68, iend) // "IEND"
+  return(out)
+}

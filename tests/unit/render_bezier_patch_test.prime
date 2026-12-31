@@ -1,0 +1,89 @@
+// Unit tests for src/render/bezier_patch.prime
+// (Exact Bernstein/Weingarten evaluation, Tejima et al. 2015 Bezier clipping,
+//  and analytic projective displacement mapping — zero Heuristics dependencies).
+import /std/test/*
+import /std/collections/*
+import /std/math/*
+import<"../../src/math/mat4.prime">
+import<"../../src/math/geometry.prime">
+import<"../../src/render/bezier_patch.prime">
+
+[private return<bool> effects(none)]
+near([f32] a, [f32] b, [f32] eps) {
+  return(/std/math/abs(a - b) <= eps)
+}
+
+[private return<bool> effects(none)]
+near_vec3([Vec3] a, [Vec3] b, [f32] eps) {
+  return(vec3_length(a.sub(b)) <= eps)
+}
+
+[private return<BicubicBezierPatch> effects(heap_alloc)]
+make_dome_patch() {
+  [vector<Vec3> mut] cp{vector<Vec3>()}
+  for([i32 mut] j{0}; j < 4; ++j) {
+    [f32] v{convert<f32>(j) / 3.0}
+    [f32] y{(v - 0.5) * 2.0}
+    for([i32 mut] i{0}; i < 4; ++i) {
+      [f32] u{convert<f32>(i) / 3.0}
+      [f32] x{(u - 0.5) * 2.0}
+      [f32] z{0.45 * (1.0 - x * x) * (1.0 - y * y) + 0.12 * x * y - 0.08 * (x * x - y * y)}
+      cp.push(Vec3{x, y, z})
+    }
+  }
+  return(bezier_patch_from_cp(cp, 7, 3, Vec2{0.0, 0.0}, Vec2{1.0, 1.0}))
+}
+
+[test return<void> effects(heap_alloc)]
+test_eval_bezier_partials_and_weingarten() {
+  [BicubicBezierPatch] patch{make_dome_patch()}
+  [f32] u{0.37}
+  [f32] v{0.61}
+  [f32] eps{1.0e-4}
+  [f32] inv2Eps{0.5 / eps}
+
+  [SubdivEval] ev{eval_bezier_patch(patch, u, v)}
+  [SubdivEval] evUp{eval_bezier_patch(patch, u + eps, v)}
+  [SubdivEval] evUm{eval_bezier_patch(patch, u - eps, v)}
+  [SubdivEval] evVp{eval_bezier_patch(patch, u, v + eps)}
+  [SubdivEval] evVm{eval_bezier_patch(patch, u, v - eps)}
+
+  [Vec3] fdDpdu{evUp.p.sub(evUm.p).mulScalar(inv2Eps)}
+  [Vec3] fdDpdv{evVp.p.sub(evVm.p).mulScalar(inv2Eps)}
+  [Vec3] fdDndu{evUp.n.sub(evUm.n).mulScalar(inv2Eps)}
+  [Vec3] fdDndv{evVp.n.sub(evVm.n).mulScalar(inv2Eps)}
+
+  assert(near(vec3_length(ev.n), 1.0, 1.0e-5))
+  assert(near(ev.n.dot(ev.dpdu), 0.0, 1.0e-5))
+  assert(near(ev.n.dot(ev.dpdv), 0.0, 1.0e-5))
+  assert(near(ev.n.dot(ev.dndu), 0.0, 1.0e-5))
+  assert(near(ev.n.dot(ev.dndv), 0.0, 1.0e-5))
+
+  assert(near_vec3(ev.dpdu, fdDpdu, 5.0e-4))
+  assert(near_vec3(ev.dpdv, fdDpdv, 5.0e-4))
+  assert(near_vec3(ev.dndu, fdDndu, 5.0e-4))
+  assert(near_vec3(ev.dndv, fdDndv, 5.0e-4))
+}
+
+[test return<void> effects(heap_alloc)]
+test_bezier_clipping_hit_and_miss() {
+  [BicubicBezierPatch] patch{make_dome_patch()}
+  [Vec3] target{eval_bezier_patch(patch, 0.42, 0.73).p}
+  [Vec3] targetN{eval_bezier_patch(patch, 0.42, 0.73).n}
+
+  [Vec3] rayOrigin{Vec3{target.x + 0.35, target.y - 0.25, 2.5}}
+  [Vec3] rayDir{vec3_normalize(target.sub(rayOrigin))}
+  [SubdivHit] hit{intersect_bezier_patch(patch, rayOrigin, rayDir, 0.01, 20.0)}
+  assert(hit.hit)
+  assert(hit.patchId == 7)
+  assert(hit.materialId == 3)
+
+  [Vec3] rayP{rayOrigin.add(rayDir.mulScalar(hit.t))}
+  [SubdivEval] checkEv{eval_bezier_patch(patch, hit.u, hit.v)}
+  assert(near_vec3(hit.p, rayP, 1.0e-4))
+  assert(near_vec3(checkEv.p, rayP, 1.0e-4))
+  assert(near_vec3(hit.n, targetN, 1.0e-4))
+
+  [SubdivHit] miss{intersect_bezier_patch(patch, Vec3{5.0, 5.0, 2.0}, Vec3{0.0, 0.0, -1.0}, 0.01, 20.0)}
+  assert(!miss.hit)
+}

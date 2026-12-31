@@ -1,0 +1,350 @@
+// PRISM GPU Wavefront pure-scalar math & optical helpers (zero Buffer ops, zero structs,
+// zero vectors, zero AddressOfLocal) so Metal 3.0 [compute] kernels lower natively with
+// cpu_fallbacks=0 and run identically on the PrimeStruct VM.
+import /std/math/*
+
+[public return<f32> effects(none)] gwf_pi() { return(3.14159265359) }
+[public return<f32> effects(none)] gwf_inv_pi() { return(0.31830988618) }
+[public return<f32> effects(none)] gwf_two_pi() { return(6.28318530718) }
+[public return<f32> effects(none)] gwf_eps() { return(1.0e-3) }
+
+// Bit-flag helpers using pure arithmetic (no bitwise operators).
+[public return<i32> effects(none)] gwf_flag_has([i32] bits, [i32] pow2) {
+  [i32] q{bits / pow2}
+  return(q - (q / 2) * 2)
+}
+
+[public return<i32> effects(none)] gwf_flag_set([i32] bits, [i32] pow2, [i32] val) {
+  [i32] cur{gwf_flag_has(bits, pow2)}
+  if(val != 0 && cur == 0) { return(bits + pow2) }
+  if(val == 0 && cur != 0) { return(bits - pow2) }
+  return(bits)
+}
+
+[public return<f32> effects(none)] gwf_clamp([f32] x, [f32] lo, [f32] hi) {
+  return(/std/gpu/clamp(x, lo, hi))
+}
+
+[public return<f32> effects(none)] gwf_safe_inv([f32] d) {
+  if(/std/gpu/abs(d) < 1.0e-20) {
+    if(d < 0.0) { return(-1.0e20) }
+    return(1.0e20)
+  }
+  return(1.0 / d)
+}
+
+// Overflow-free Park-Miller LCG via Schrage's method (31-bit signed i32 safe on GPU & VM).
+[public return<i32> effects(none)] gwf_rng_next([i32] sIn) {
+  [i32] s{if(sIn <= 0 || sIn >= 2147483647) { 123457 } else { sIn }}
+  [i32] k{s / 44488}
+  [i32 mut] next{48271 * (s - k * 44488) - 3399 * k}
+  if(next <= 0) { next = next + 2147483647 }
+  return(next)
+}
+
+[public return<f32> effects(none)] gwf_rng_f32([i32] s) {
+  [f32] v{convert<f32>(s) / 2147483647.0}
+  return(gwf_clamp(v, 0.0, 0.9999999))
+}
+
+// Strictly overflow-proof non-linear 31-bit hash mix (zero bitwise ops, zero LCG stripes).
+// Using 32768 split: q <= 65535, r <= 32767 -> r*r + q*15401 + 13 <= 2,082,980,837 < 2^31-1.
+[public return<i32> effects(none)] gwf_hash_mix([i32] xIn) {
+  [i32 mut] x{xIn}
+  if(x <= -2147483647) { x = 123457 } else { if(x < 0) { x = -x } }
+  x = (x - (x / 2147483646) * 2147483646) + 1
+  if(x >= 2147483647) { x = 1 }
+  [i32 mut] s{gwf_rng_next(x)}
+  [i32] q1{s / 32768}
+  [i32] r1{s - q1 * 32768}
+  s = gwf_rng_next(r1 * r1 + q1 * 12289 + 1)
+  [i32] q2{s / 32768}
+  [i32] r2{s - q2 * 32768}
+  return(gwf_rng_next(r2 * r2 + q2 * 15401 + 13))
+}
+
+[public return<i32> effects(none)] gwf_seed_pixel([i32] px, [i32] py, [i32] sampleIdx, [i32] baseSeed) {
+  [i32] hBase{gwf_hash_mix(if(baseSeed <= 0) { 1337 } else { baseSeed })}
+  [i32] hS{gwf_hash_mix(sampleIdx * 65537 + (hBase - (hBase / 1000000) * 1000000) + 17)}
+  [i32] hX{gwf_hash_mix(px * 73856 + 193)}
+  [i32] hY{gwf_hash_mix(py * 19349 + 8349)}
+  [i32] crossTerm{(px - (px / 1024) * 1024) * 17 + 1}
+  [i32] crossTerm2{(py - (py / 1024) * 1024) * 31 + 1}
+  [i32] mix1{(hX - (hX / 500000) * 500000) + (hY - (hY / 500000) * 500000) + (hS - (hS / 500000) * 500000) + crossTerm * crossTerm2}
+  return(gwf_hash_mix(mix1))
+}
+
+[public return<f32> effects(none)] gwf_frac01([f32] x) {
+  [f32] f{x - convert<f32>(convert<i32>(x))}
+  if(f < 0.0) { return(f + 1.0) }
+  return(f)
+}
+
+// Loop-free full 31-bit bijective photon seed mixer (zero % 500000 truncation, >2B streams).
+[public return<i32> effects(none)] gwf_photon_seed([i32] pOffset, [i32] localIdx, [i32] baseSeed) {
+  [i32] a{if(pOffset <= -2147483647) { 1 } else { if(pOffset < 0) { -pOffset } else { pOffset } }}
+  [i32] b{if(localIdx <= -2147483647) { 1 } else { if(localIdx < 0) { -localIdx } else { localIdx } }}
+  [i32] c{if(baseSeed <= 0) { 1337 } else { baseSeed }}
+  [i32] aq{a / 32768}; [i32] ar{a - aq * 32768}
+  [i32] bq{b / 32768}; [i32] br{b - bq * 32768}
+  [i32] cq{c / 32768}; [i32] cr{c - cq * 32768}
+  [i32] h1{gwf_hash_mix(ar * 27941 + aq * 12289 + 193)}
+  [i32] h2{gwf_hash_mix(br * 19349 + bq * 15401 + 8349)}
+  [i32] h3{gwf_hash_mix(cr * 17903 + cq * 22481 + 65537)}
+  [i32] m1{if(h1 < 2147483647 - h2) { h1 + h2 } else { h1 - (2147483647 - h2) }}
+  [i32] h12{gwf_hash_mix(m1)}
+  [i32] m2{if(h12 < 2147483647 - h3) { h12 + h3 } else { h12 - (2147483647 - h3) }}
+  return(gwf_hash_mix(m2))
+}
+
+// Loop-free screen-space blue-noise low-discrepancy QMC (Heitz & Belcour 2019 + Jimenez IGN + R2/Weyl).
+[public return<f32> effects(none)] gwf_blue_qmc([i32] px, [i32] py, [i32] sampleIdx, [i32] dim, [i32] baseSeed) {
+  [i32] seedOffX{baseSeed - (baseSeed / 997) * 997}
+  [i32] seedOffY{baseSeed - (baseSeed / 991) * 991}
+  [f32] fx{convert<f32>(px) + convert<f32>(dim * 17 + seedOffX)}
+  [f32] fy{convert<f32>(py) + convert<f32>(dim * 31 + seedOffY)}
+  [f32] ign{gwf_frac01(52.9829189f32 * gwf_frac01(0.06711056f32 * fx + 0.00583715f32 * fy))}
+  [f32 mut] slope{0.7548776662f32}
+  if(dim == 1) { slope = 0.5698402909f32 }
+  else {
+    if(dim == 2) { slope = 0.6180339887f32 }
+    else {
+      if(dim == 3) { slope = 0.4142135624f32 }
+      else {
+        if(dim == 4) { slope = 0.7320508076f32 }
+        else {
+          if(dim == 5) { slope = 0.2360679775f32 }
+          else {
+            if(dim == 6) { slope = 0.6457513111f32 }
+            else {
+              if(dim == 7) { slope = 0.3166247904f32 }
+              else {
+                if(dim == 8) { slope = 0.8191725134f32 }
+                else {
+                  if(dim >= 9) { slope = 0.6710436067f32 }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return(gwf_clamp(gwf_frac01(ign + slope * convert<f32>(sampleIdx + 1)), 0.0f32, 0.9999999f32))
+}
+
+[public return<f32> effects(none)] gwf_clamp_spec([f32] x, [f32] hi) {
+  [f32] c{gwf_clamp(x, 0.0, hi)}
+  if(c != c) { return(0.0) }
+  return(c)
+}
+
+// 1-cycle Metal SFU hardware exp(x) clamped for finite inputs.
+[public return<f32> effects(none)] gwf_exp([f32] x) {
+  return(/std/gpu/exp(/std/gpu/clamp(x, -85.0f32, 85.0f32)))
+}
+
+// 1-cycle Metal SFU hardware sqrt(x) clamped to non-negative inputs.
+[public return<f32> effects(none)] gwf_sqrt([f32] x) {
+  return(/std/gpu/sqrt(/std/gpu/max(0.0f32, x)))
+}
+
+// 1-cycle Metal SFU hardware log2(x) guarded for non-positive inputs.
+[public return<f32> effects(none)] gwf_log2([f32] x) {
+  if(x <= 0.0f32) { return(-126.0f32) }
+  return(/std/gpu/log2(x))
+}
+
+// 1-cycle Metal SFU hardware exp2(x) clamped for finite inputs.
+[public return<f32> effects(none)] gwf_exp2([f32] x) {
+  return(/std/gpu/exp2(/std/gpu/clamp(x, -126.0f32, 126.0f32)))
+}
+
+// 1-cycle Metal SFU hardware pow(base, exp) guarded for non-positive base / zero exp.
+[public return<f32> effects(none)] gwf_pow([f32] base, [f32] exp) {
+  if(exp == 0.0f32) { return(1.0f32) }
+  if(base <= 0.0f32) { return(0.0f32) }
+  return(/std/gpu/pow(base, exp))
+}
+
+[public return<f32> effects(none)] gwf_jh([f32] c0, [f32] c1, [f32] c2, [f32] lam) {
+  [f32] x{(c0 * lam + c1) * lam + c2}
+  return(0.5f32 + x / (2.0f32 * gwf_sqrt(1.0f32 + x * x)))
+}
+
+[public return<f32> effects(none)] gwf_sellmeier_n2([f32] u, [f32] b1, [f32] c1, [f32] b2, [f32] c2, [f32] b3, [f32] c3) {
+  [f32] l2{u * u}
+  [f32 mut] n2{1.0}
+  if(b1 != 0.0) { n2 = n2 + (b1 * l2) / (l2 - c1) }
+  if(b2 != 0.0) { n2 = n2 + (b2 * l2) / (l2 - c2) }
+  if(b3 != 0.0) { n2 = n2 + (b3 * l2) / (l2 - c3) }
+  return(/std/gpu/max(1.0, n2))
+}
+
+[public return<f32> effects(none)] gwf_glass_ior([i32] preset, [f32] lamNm, [f32] fallbackIor) {
+  if(preset < 0) { return(/std/gpu/max(1.0, fallbackIor)) }
+  [f32] u{gwf_clamp(lamNm, 300.0, 2000.0) * 0.001}
+  if(preset == 4) { return(1.3242 + 0.003046 / (u * u)) }
+  [f32 mut] n2{1.0}
+  if(preset == 0) { n2 = gwf_sellmeier_n2(u, 1.03961212, 0.00600069867, 0.231792344, 0.0200179144, 1.01046945, 103.560653) }
+  else {
+    if(preset == 1) { n2 = gwf_sellmeier_n2(u, 1.73759695, 0.013188707, 0.313747346, 0.0623068142, 1.89878101, 155.23629) }
+    else {
+      if(preset == 2) { n2 = gwf_sellmeier_n2(u, 0.6961663, 0.00467914826, 0.4079426, 0.0135120631, 0.8974794, 97.9340025) }
+      else {
+        if(preset == 3) { n2 = gwf_sellmeier_n2(u, 0.3306, 0.030625, 4.3356, 0.011236, 0.0, 0.0) }
+        else {
+          if(preset == 5) { n2 = gwf_sellmeier_n2(u, 1.15226755, 0.0072719164, 0.123523285, 0.0246007016, 0.903819937, 102.775313) }
+          else { n2 = gwf_sellmeier_n2(u, 1.34533359, 0.00997743871, 0.209073176, 0.0470450767, 0.937357162, 111.886764) }
+        }
+      }
+    }
+  }
+  return(gwf_sqrt(n2))
+}
+
+[public return<f32> effects(none)] gwf_fresnel_diel([f32] cosIn, [f32] etaIn) {
+  [f32 mut] cosI{gwf_clamp(cosIn, -1.0, 1.0)}
+  [f32 mut] eta{etaIn}
+  if(eta <= 1.0e-6) { return(1.0) }
+  if(cosI < 0.0) { cosI = -cosI; eta = 1.0 / eta }
+  [f32] s2t{/std/gpu/max(0.0, 1.0 - cosI * cosI) / (eta * eta)}
+  if(s2t >= 1.0) { return(1.0) }
+  [f32] cosT{gwf_sqrt(/std/gpu/max(0.0, 1.0 - s2t))}
+  [f32] rp{(eta * cosI - cosT) / (eta * cosI + cosT)}
+  [f32] rs{(cosI - eta * cosT) / (cosI + eta * cosT)}
+  return(0.5 * (rp * rp + rs * rs))
+}
+
+[public return<f32> effects(none)] gwf_mis_power([f32] pdfA, [f32] pdfB) {
+  [f32] a2{pdfA * pdfA}
+  [f32] den{a2 + pdfB * pdfB}
+  if(den <= 1.0e-18) { return(0.0) }
+  return(a2 / den)
+}
+
+// Loop-free physical Airy two-beam thin-film interference modulation in [0, 1].
+[public return<f32> effects(none)] gwf_thin_film([f32] cosI, [f32] thicknessNm, [f32] filmIor, [f32] lamNm) {
+  [f32] c{gwf_clamp(/std/gpu/abs(cosI), 0.0f32, 1.0f32)}
+  [f32] nf{/std/gpu/max(1.0f32, filmIor)}
+  [f32] s2t{(1.0f32 - c * c) / (nf * nf)}
+  [f32] cosT{gwf_sqrt(/std/gpu/max(0.0f32, 1.0f32 - s2t))}
+  [f32] phase{12.5663706f32 * nf * /std/gpu/max(0.0f32, thicknessNm) * cosT / /std/gpu/max(360.0f32, lamNm) + 3.14159265f32}
+  return(0.5f32 - 0.5f32 * /std/gpu/cos(phase))
+}
+
+// Loop-free GGX normal distribution function D(h) and Smith G1(mu).
+[public return<f32> effects(none)] gwf_ggx_ndf([f32] cosH, [f32] alpha) {
+  [f32] c{/std/gpu/max(0.0f32, cosH)}
+  [f32] a2{alpha * alpha}
+  [f32] d{(a2 - 1.0f32) * c * c + 1.0f32}
+  return(a2 / /std/gpu/max(1.0e-10f32, gwf_pi() * d * d))
+}
+
+[public return<f32> effects(none)] gwf_ggx_g1([f32] mu, [f32] alpha) {
+  [f32] m{/std/gpu/max(1.0e-6f32, mu)}
+  [f32] a2{alpha * alpha}
+  return((2.0f32 * m) / (m + gwf_sqrt(a2 + (1.0f32 - a2) * m * m)))
+}
+
+[public return<f32> effects(none)] gwf_thin_film_mod([f32] cosI, [f32] tfW, [f32] tfNm, [f32] tfIor, [f32] lamNm) {
+  if(tfW <= 0.01f32) { return(1.0f32) }
+  return((1.0f32 - tfW) + tfW * (0.35f32 + 1.15f32 * gwf_thin_film(cosI, tfNm, tfIor, lamNm)))
+}
+
+// Loop-free spectral Beer-Lambert extinction coefficient interpolation by wavelength (nm).
+[public return<f32> effects(none)] gwf_sigma_at_nm([f32] sigR, [f32] sigG, [f32] sigB, [f32] lamNm) {
+  if(lamNm <= 460.0f32) { return(sigB) }
+  if(lamNm < 545.0f32) {
+    [f32] t{(lamNm - 460.0f32) * 0.011764706f32}
+    return(sigB * (1.0f32 - t) + sigG * t)
+  }
+  if(lamNm < 630.0f32) {
+    [f32] t{(lamNm - 545.0f32) * 0.011764706f32}
+    return(sigG * (1.0f32 - t) + sigR * t)
+  }
+  return(sigR)
+}
+
+[public return<f32> effects(none)] gwf_checker([f32] px, [f32] pz, [f32] u, [f32] v, [f32] scale, [i32] useWorldXZ) {
+  [f32] s{/std/gpu/max(0.05, scale)}
+  [f32] su{if(useWorldXZ != 0) { px * s } else { u * s }}
+  [f32] sv{if(useWorldXZ != 0) { pz * s } else { v * s }}
+  [i32] sum{convert<i32>(/std/gpu/floor(su)) + convert<i32>(/std/gpu/floor(sv))}
+  [i32] m{sum - (sum / 2) * 2}
+  if(m != 0) { return(1.0) }
+  return(0.0)
+}
+
+[public return<f32> effects(none)] gwf_axis([f32] x, [f32] y, [f32] z, [i32] axis) {
+  if(axis == 0) { return(x) }
+  if(axis == 1) { return(y) }
+  return(z)
+}
+
+[public return<f32> effects(none)] gwf_bh1([f32] d) {
+  [f32] ad{/std/gpu/abs(d)}
+  if(ad >= 2.0) { return(0.0) }
+  [f32] t{ad * 0.5}
+  [f32] pi{gwf_pi()}
+  return(0.35875f32 + 0.48829f32 * /std/gpu/cos(pi * t) + 0.14128f32 * /std/gpu/cos(2.0f32 * pi * t) + 0.01168f32 * /std/gpu/cos(3.0f32 * pi * t))
+}
+
+// Pure-scalar watertight ray-triangle intersection (zero Buffer ops -> MSL inline safe).
+[public return<f32> effects(none)] gwf_tri_t_scalar(
+  [f32] ox, [f32] oy, [f32] oz,
+  [f32] dx, [f32] dy, [f32] dz,
+  [f32] tMin, [f32] tMax,
+  [f32] v0x, [f32] v0y, [f32] v0z,
+  [f32] v1x, [f32] v1y, [f32] v1z,
+  [f32] v2x, [f32] v2y, [f32] v2z
+) {
+  [f32] axD{/std/gpu/abs(dx)}; [f32] ayD{/std/gpu/abs(dy)}; [f32] azD{/std/gpu/abs(dz)}
+  [i32 mut] kz{2}
+  if(axD >= ayD && axD >= azD) { kz = 0 } else { if(ayD >= axD && ayD >= azD) { kz = 1 } }
+  [f32] dkz{gwf_axis(dx, dy, dz, kz)}
+  if(dkz == 0.0) { return(-1.0) }
+  [i32 mut] kx{kz + 1}; if(kx == 3) { kx = 0 }
+  [i32 mut] ky{kx + 1}; if(ky == 3) { ky = 0 }
+  if(dkz < 0.0) { [i32] tmp{kx}; kx = ky; ky = tmp }
+  [f32] sz{1.0 / dkz}
+  [f32] sx{gwf_axis(dx, dy, dz, kx) * sz}
+  [f32] sy{gwf_axis(dx, dy, dz, ky) * sz}
+  [f32] aX0{v0x - ox}; [f32] aY0{v0y - oy}; [f32] aZ0{v0z - oz}
+  [f32] bX0{v1x - ox}; [f32] bY0{v1y - oy}; [f32] bZ0{v1z - oz}
+  [f32] cX0{v2x - ox}; [f32] cY0{v2y - oy}; [f32] cZ0{v2z - oz}
+  [f32] akz{gwf_axis(aX0, aY0, aZ0, kz)}
+  [f32] bkz{gwf_axis(bX0, bY0, bZ0, kz)}
+  [f32] ckz{gwf_axis(cX0, cY0, cZ0, kz)}
+  [f32] ax{gwf_axis(aX0, aY0, aZ0, kx) - sx * akz}; [f32] ay{gwf_axis(aX0, aY0, aZ0, ky) - sy * akz}
+  [f32] bx{gwf_axis(bX0, bY0, bZ0, kx) - sx * bkz}; [f32] by{gwf_axis(bX0, bY0, bZ0, ky) - sy * bkz}
+  [f32] cx{gwf_axis(cX0, cY0, cZ0, kx) - sx * ckz}; [f32] cy{gwf_axis(cX0, cY0, cZ0, ky) - sy * ckz}
+  [f32] u{cx * by - cy * bx}; [f32] v{ax * cy - ay * cx}; [f32] w{bx * ay - by * ax}
+  if((u < 0.0 || v < 0.0 || w < 0.0) && (u > 0.0 || v > 0.0 || w > 0.0)) { return(-1.0) }
+  [f32] det{u + v + w}
+  if(det == 0.0) { return(-1.0) }
+  [f32] tScaled{sz * (u * akz + v * bkz + w * ckz)}
+  if(det < 0.0) {
+    if(tScaled > tMin * det || tScaled < tMax * det) { return(-1.0) }
+  } else {
+    if(tScaled < tMin * det || tScaled > tMax * det) { return(-1.0) }
+  }
+  return(tScaled / det)
+}
+
+// Pure-scalar CWBVH quantized child AABB slab test (zero Buffer ops).
+[public return<f32> effects(none)] gwf_slab_t_scalar(
+  [f32] minX, [f32] maxX, [f32] minY, [f32] maxY, [f32] minZ, [f32] maxZ,
+  [f32] ox, [f32] oy, [f32] oz,
+  [f32] idx, [f32] idy, [f32] idz,
+  [f32] tMin, [f32] tMax
+) {
+  [f32] tx0{(minX - ox) * idx}; [f32] tx1{(maxX - ox) * idx}
+  [f32] ty0{(minY - oy) * idy}; [f32] ty1{(maxY - oy) * idy}
+  [f32] tz0{(minZ - oz) * idz}; [f32] tz1{(maxZ - oz) * idz}
+  [f32] tNear{/std/gpu/max(/std/gpu/max(/std/gpu/min(tx0, tx1), /std/gpu/min(ty0, ty1)), /std/gpu/max(/std/gpu/min(tz0, tz1), tMin))}
+  [f32] tFarRaw{/std/gpu/min(/std/gpu/min(/std/gpu/max(tx0, tx1), /std/gpu/max(ty0, ty1)), /std/gpu/min(/std/gpu/max(tz0, tz1), tMax))}
+  [f32] tFar{tFarRaw + /std/gpu/max(tFarRaw * 1.0e-5, 1.0e-5)}
+  if(tNear <= tFar) { return(tNear) }
+  return(-1.0)
+}

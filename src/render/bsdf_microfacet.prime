@@ -1,0 +1,609 @@
+// PRISM Microfacet BSDFs: Anisotropic Smith-GGX, Dupuy-Benyoub (2023) Spherical-Cap
+// VNDF, Tokuyoshi-Eto (2023) Bounded VNDF, Multiple-Scattering Smith Energy-Conserving
+// Closure (Kulla-Conty / Heitz-d'Eon), Minimal Retroreflective Microfacet Lobe, and
+// Deliot-Belcour (2023) Anisotropic Distributed Binomial Glints with Position-Normal
+// Manifold Stepping.
+//
+// Pure domain module (zero /std/ui/* or FFI imports) so primec --test runs on the VM.
+import /std/math/*
+import /std/simd/*
+import<"../math/mat4.prime">
+import<"spectrum.prime">
+
+[private return<f32> effects(none)]
+mf_pi() { return(3.14159265359) }
+
+[private return<f32> effects(none)]
+mf_inv_pi() { return(0.31830988618) }
+
+[private return<f32> effects(none)]
+mf_two_pi() { return(6.28318530718) }
+
+[private return<f32> effects(none)]
+mf_clamp_alpha([f32] a) {
+  return(/std/math/clamp(a, 1.0e-4, 1.0))
+}
+
+[public return<Vec3> effects(none)]
+mf_reflect([Vec3] wi, [Vec3] wh) {
+  [f32] d{wi.dot(wh)}
+  return(wh.mulScalar(2.0 * d).sub(wi))
+}
+
+// ---------------------------------------------------------------------------
+// Anisotropic Smith-GGX NDF & Masking-Shadowing
+// ---------------------------------------------------------------------------
+
+[public return<f32> effects(none)]
+ggx_d([Vec3] wh, [f32] ax, [f32] ay) {
+  if(wh.z <= 0.0) {
+    return(0.0)
+  }
+  [f32] aX{mf_clamp_alpha(ax)}
+  [f32] aY{mf_clamp_alpha(ay)}
+  [f32] tx{wh.x / aX}
+  [f32] ty{wh.y / aY}
+  [f32] e{tx * tx + ty * ty + wh.z * wh.z}
+  [f32] denom{mf_pi() * aX * aY * e * e}
+  if(denom <= 1.0e-18) {
+    return(0.0)
+  }
+  return(1.0 / denom)
+}
+
+[public return<f32> effects(none)]
+ggx_lambda([Vec3] w, [f32] ax, [f32] ay) {
+  if(w.z <= 1.0e-7) {
+    return(1.0e6)
+  }
+  [f32] aX{mf_clamp_alpha(ax)}
+  [f32] aY{mf_clamp_alpha(ay)}
+  [f32] tx{aX * w.x}
+  [f32] ty{aY * w.y}
+  [f32] alpha2Tan2{(tx * tx + ty * ty) / (w.z * w.z)}
+  return(0.5 * (math_sqrt(1.0 + alpha2Tan2) - 1.0))
+}
+
+[public return<f32> effects(none)]
+ggx_g1([Vec3] w, [f32] ax, [f32] ay) {
+  if(w.z <= 0.0) {
+    return(0.0)
+  }
+  return(1.0 / (1.0 + ggx_lambda(w, ax, ay)))
+}
+
+// Height-correlated Smith masking-shadowing function G2(wi, wo).
+[public return<f32> effects(none)]
+ggx_g2([Vec3] wi, [Vec3] wo, [f32] ax, [f32] ay) {
+  if(wi.z <= 0.0 || wo.z <= 0.0) {
+    return(0.0)
+  }
+  return(1.0 / (1.0 + ggx_lambda(wi, ax, ay) + ggx_lambda(wo, ax, ay)))
+}
+
+// Unbounded Smith-GGX VNDF reflection PDF in outgoing direction wo space.
+[public return<f32> effects(none)]
+pdf_ggx_vndf_unbounded([Vec3] wi, [Vec3] wh, [f32] ax, [f32] ay) {
+  if(wi.z <= 0.0 || wh.z <= 0.0) {
+    return(0.0)
+  }
+  return(ggx_g1(wi, ax, ay) * ggx_d(wh, ax, ay) / (4.0 * wi.z))
+}
+
+// ---------------------------------------------------------------------------
+// Dupuy & Benyoub (EGSR 2023) Spherical-Cap VNDF Sampling
+// ---------------------------------------------------------------------------
+
+[public return<Vec3> effects(none)]
+sample_ggx_vndf_spherical_cap([Vec3] wi, [f32] ax, [f32] ay, [f32] u1, [f32] u2) {
+  [f32] aX{mf_clamp_alpha(ax)}
+  [f32] aY{mf_clamp_alpha(ay)}
+  [Vec3] v{vec3_normalize(Vec3{aX * wi.x, aY * wi.y, wi.z})}
+  [f32] phi{mf_two_pi() * /std/math/clamp(u1, 0.0, 1.0)}
+  [f32] z{(1.0 - /std/math/clamp(u2, 0.0, 1.0)) * (1.0 + v.z) - v.z}
+  [f32] sinTheta{math_sqrt(/std/math/max(0.0, 1.0 - z * z))}
+  [Vec3] c{Vec3{sinTheta * /std/math/cos(phi), sinTheta * /std/math/sin(phi), z}}
+  [Vec3] h{c.add(v)}
+  return(vec3_normalize(Vec3{aX * h.x, aY * h.y, /std/math/max(0.0, h.z)}))
+}
+
+// ---------------------------------------------------------------------------
+// Tokuyoshi & Eto (SIGGRAPH Asia 2023) Bounded VNDF Sampling
+// ---------------------------------------------------------------------------
+
+[private return<f32> effects(none)]
+ggx_bounded_k([Vec3] wi, [f32] ax, [f32] ay) {
+  [f32] a{/std/math/clamp(/std/math/min(ax, ay), 0.0, 1.0)}
+  [f32] a2{a * a}
+  [f32] s{1.0 + math_sqrt(/std/math/max(0.0, wi.x * wi.x + wi.y * wi.y))}
+  [f32] s2{s * s}
+  return((1.0 - a2) * s2 / (s2 + a2 * wi.z * wi.z))
+}
+
+[public return<Vec3> effects(none)]
+sample_ggx_vndf_bounded([Vec3] wi, [f32] ax, [f32] ay, [f32] u1, [f32] u2) {
+  [f32] aX{mf_clamp_alpha(ax)}
+  [f32] aY{mf_clamp_alpha(ay)}
+  [Vec3] v{vec3_normalize(Vec3{aX * wi.x, aY * wi.y, wi.z})}
+  [f32] k{ggx_bounded_k(wi, aX, aY)}
+  [f32] b{if(wi.z > 0.0) { k * v.z } else { v.z }}
+  [f32] phi{mf_two_pi() * /std/math/clamp(u1, 0.0, 1.0)}
+  [f32] z{(1.0 - /std/math/clamp(u2, 0.0, 1.0)) * (1.0 + b) - b}
+  [f32] sinTheta{math_sqrt(/std/math/max(0.0, 1.0 - z * z))}
+  [Vec3] c{Vec3{sinTheta * /std/math/cos(phi), sinTheta * /std/math/sin(phi), z}}
+  [Vec3] h{c.add(v)}
+  return(vec3_normalize(Vec3{aX * h.x, aY * h.y, /std/math/max(0.0, h.z)}))
+}
+
+// Bounded VNDF reflection PDF in outgoing direction wo space.
+// Always >= pdf_ggx_vndf_unbounded(wi, wh, ax, ay) for upper-hemisphere reflections.
+[public return<f32> effects(none)]
+pdf_ggx_vndf_bounded([Vec3] wi, [Vec3] wh, [f32] ax, [f32] ay) {
+  if(wi.z <= 0.0 || wh.z <= 0.0) {
+    return(0.0)
+  }
+  [f32] aX{mf_clamp_alpha(ax)}
+  [f32] aY{mf_clamp_alpha(ay)}
+  [f32] d{ggx_d(wh, aX, aY)}
+  [f32] k{ggx_bounded_k(wi, aX, aY)}
+  [f32] t{math_sqrt(aX * aX * wi.x * wi.x + aY * aY * wi.y * wi.y + wi.z * wi.z)}
+  [f32] denom{2.0 * (k * wi.z + t)}
+  if(denom <= 1.0e-12) {
+    return(0.0)
+  }
+  return(d / denom)
+}
+
+// ---------------------------------------------------------------------------
+// Complex Conductor Fresnel (F32x4 spectral lanes)
+// ---------------------------------------------------------------------------
+
+[private return<f32> effects(none)]
+fresnel_conductor_scalar([f32] cosThetaI, [f32] eta, [f32] k) {
+  if(k > 1.0e3) {
+    return(1.0)
+  }
+  [f32] c{/std/math/clamp(cosThetaI, 0.0, 1.0)}
+  [f32] cos2{c * c}
+  [f32] sin2{/std/math/max(0.0, 1.0 - cos2)}
+  [f32] eta2{eta * eta}
+  [f32] k2{k * k}
+  [f32] t0{eta2 - k2 - sin2}
+  [f32] a2plusb2{math_sqrt(/std/math/max(0.0, t0 * t0 + 4.0 * eta2 * k2))}
+  [f32] t1{a2plusb2 + cos2}
+  [f32] a{math_sqrt(/std/math/max(0.0, 0.5 * (a2plusb2 + t0)))}
+  [f32] t2{2.0 * c * a}
+  [f32] rs{(t1 - t2) / /std/math/max(1.0e-12, t1 + t2)}
+  [f32] t3{cos2 * a2plusb2 + sin2 * sin2}
+  [f32] t4{t2 * sin2}
+  [f32] rp{rs * (t3 - t4) / /std/math/max(1.0e-12, t3 + t4)}
+  return(/std/math/clamp(0.5 * (rs + rp), 0.0, 1.0))
+}
+
+[public return<F32x4> effects(none)]
+fresnel_conductor_f32x4([f32] cosThetaI, [F32x4] eta, [F32x4] k) {
+  return(F32x4{
+    fresnel_conductor_scalar(cosThetaI, eta.x, k.x),
+    fresnel_conductor_scalar(cosThetaI, eta.y, k.y),
+    fresnel_conductor_scalar(cosThetaI, eta.z, k.z),
+    fresnel_conductor_scalar(cosThetaI, eta.w, k.w)
+  })
+}
+
+// Average Fresnel reflectance over the hemisphere for multi-scatter conductor compensation.
+[private return<f32> effects(none)]
+fresnel_conductor_avg_scalar([f32] eta, [f32] k) {
+  if(k > 1.0e3) {
+    return(1.0)
+  }
+  [i32] n{8}
+  [f32 mut] sum{0.0}
+  for([i32 mut] i{0}; i < n; ++i) {
+    [f32] mu{(convert<f32>(i) + 0.5) / convert<f32>(n)}
+    sum = sum + 2.0 * mu * fresnel_conductor_scalar(mu, eta, k)
+  }
+  return(/std/math/clamp(sum / convert<f32>(n), 0.0, 1.0))
+}
+
+[public return<F32x4> effects(none)]
+fresnel_conductor_avg_f32x4([F32x4] eta, [F32x4] k) {
+  return(F32x4{
+    fresnel_conductor_avg_scalar(eta.x, k.x),
+    fresnel_conductor_avg_scalar(eta.y, k.y),
+    fresnel_conductor_avg_scalar(eta.z, k.z),
+    fresnel_conductor_avg_scalar(eta.w, k.w)
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Multiple-Scattering Smith Energy-Conserving Closure (Kulla-Conty / Heitz-d'Eon)
+// ---------------------------------------------------------------------------
+
+// Precomputed 9x9 LUT indexed by linear roughness r = sqrt(alpha) in [0, 1] and
+// cosine mu in [0, 1] for height-correlated Smith-GGX directional albedo E(mu, alpha).
+[private return<f32> effects(none)]
+ggx_e_lut([i32] ir, [i32] im) {
+  if(ir <= 0) { return(1.0) }
+  if(ir == 1) {
+    if(im == 0) { return(0.98719) } if(im == 1) { return(0.99066) } if(im == 2) { return(0.99889) }
+    if(im == 3) { return(0.99961) } if(im == 4) { return(0.99981) } if(im == 5) { return(0.99990) }
+    if(im == 6) { return(0.99995) } if(im == 7) { return(0.99998) } return(1.00000)
+  }
+  if(ir == 2) {
+    if(im == 0) { return(0.99679) } if(im == 1) { return(0.91215) } if(im == 2) { return(0.96359) }
+    if(im == 3) { return(0.98271) } if(im == 4) { return(0.99062) } if(im == 5) { return(0.99352) }
+    if(im == 6) { return(0.99605) } if(im == 7) { return(0.99934) } return(0.99988)
+  }
+  if(ir == 3) {
+    if(im == 0) { return(0.99835) } if(im == 1) { return(0.87843) } if(im == 2) { return(0.88578) }
+    if(im == 3) { return(0.91430) } if(im == 4) { return(0.93619) } if(im == 5) { return(0.95180) }
+    if(im == 6) { return(0.96203) } if(im == 7) { return(0.96923) } return(0.97644)
+  }
+  if(ir == 4) {
+    if(im == 0) { return(0.99852) } if(im == 1) { return(0.87750) } if(im == 2) { return(0.84043) }
+    if(im == 3) { return(0.84049) } if(im == 4) { return(0.85590) } if(im == 5) { return(0.87473) }
+    if(im == 6) { return(0.89174) } if(im == 7) { return(0.90560) } return(0.91623)
+  }
+  if(ir == 5) {
+    if(im == 0) { return(0.99814) } if(im == 1) { return(0.85992) } if(im == 2) { return(0.79923) }
+    if(im == 3) { return(0.77174) } if(im == 4) { return(0.76260) } if(im == 5) { return(0.76539) }
+    if(im == 6) { return(0.77327) } if(im == 7) { return(0.78399) } return(0.79544)
+  }
+  if(ir == 6) {
+    if(im == 0) { return(0.99741) } if(im == 1) { return(0.82583) } if(im == 2) { return(0.74420) }
+    if(im == 3) { return(0.69470) } if(im == 4) { return(0.66316) } if(im == 5) { return(0.64376) }
+    if(im == 6) { return(0.63291) } if(im == 7) { return(0.62785) } return(0.62660)
+  }
+  if(ir == 7) {
+    if(im == 0) { return(0.99640) } if(im == 1) { return(0.77932) } if(im == 2) { return(0.67500) }
+    if(im == 3) { return(0.60623) } if(im == 4) { return(0.55693) } if(im == 5) { return(0.51991) }
+    if(im == 6) { return(0.49160) } if(im == 7) { return(0.46947) } return(0.45208)
+  }
+  if(im == 0) { return(0.99517) } if(im == 1) { return(0.72530) } if(im == 2) { return(0.59753) }
+  if(im == 3) { return(0.51285) } if(im == 4) { return(0.45077) } if(im == 5) { return(0.40268) }
+  if(im == 6) { return(0.36442) } if(im == 7) { return(0.33305) } return(0.30691)
+}
+
+// Directional albedo E(mu, alpha) of the height-correlated single-scatter Smith-GGX lobe
+// for unit Fresnel (F = 1), evaluated via a precomputed 9x9 bilinear LUT in (sqrt(alpha), mu).
+[public return<f32> effects(none)]
+ggx_e([f32] mu, [f32] alpha) {
+  [f32] r{math_sqrt(/std/math/clamp(alpha, 0.0, 1.0))}
+  [f32] m{/std/math/clamp(mu, 0.0, 1.0)}
+  [f32] fr{r * 8.0}
+  [f32] fm{m * 8.0}
+  [i32] ir0{/std/math/clamp(convert<i32>(fr), 0, 7)}
+  [i32] im0{/std/math/clamp(convert<i32>(fm), 0, 7)}
+  [f32] tr{/std/math/clamp(fr - convert<f32>(ir0), 0.0, 1.0)}
+  [f32] tm{/std/math/clamp(fm - convert<f32>(im0), 0.0, 1.0)}
+  [f32] v00{ggx_e_lut(ir0, im0)}
+  [f32] v01{ggx_e_lut(ir0, im0 + 1)}
+  [f32] v10{ggx_e_lut(ir0 + 1, im0)}
+  [f32] v11{ggx_e_lut(ir0 + 1, im0 + 1)}
+  [f32] v0{v00 + (v01 - v00) * tm}
+  [f32] v1{v10 + (v11 - v10) * tm}
+  return(/std/math/clamp(v0 + (v1 - v0) * tr, 0.01, 1.0))
+}
+
+// Cosine-weighted hemispherical average albedo E_avg(alpha) = 2 * int_0^1 E(mu, alpha) mu dmu,
+// evaluated directly from the ggx_e LUT via 4-point quadrature (~40 FLOPs, exact consistency).
+[public return<f32> effects(none)]
+ggx_e_avg([f32] alpha) {
+  [f32] s0{2.0 * 0.125 * ggx_e(0.125, alpha)}
+  [f32] s1{2.0 * 0.375 * ggx_e(0.375, alpha)}
+  [f32] s2{2.0 * 0.625 * ggx_e(0.625, alpha)}
+  [f32] s3{2.0 * 0.875 * ggx_e(0.875, alpha)}
+  return(/std/math/clamp(0.25 * (s0 + s1 + s2 + s3), 0.01, 0.9999))
+}
+
+// Evaluates single-scatter GGX BRDF * F(wi.wh) (without cosine factor wo.z).
+[public return<F32x4> effects(none)]
+eval_ggx_single_scatter_conductor([Vec3] wi, [Vec3] wo, [f32] ax, [f32] ay, [F32x4] eta, [F32x4] k) {
+  if(wi.z <= 0.0 || wo.z <= 0.0) {
+    return(f32x4_splat(0.0))
+  }
+  [Vec3] wh{vec3_normalize(wi.add(wo))}
+  if(wh.z <= 0.0) {
+    return(f32x4_splat(0.0))
+  }
+  [f32] d{ggx_d(wh, ax, ay)}
+  [f32] g2{ggx_g2(wi, wo, ax, ay)}
+  [f32] spec{d * g2 / (4.0 * wi.z * wo.z)}
+  [F32x4] f{fresnel_conductor_f32x4(wi.dot(wh), eta, k)}
+  return(F32x4{f.x * spec, f.y * spec, f.z * spec, f.w * spec})
+}
+
+// Evaluates energy-conserving multiple-scattering Smith-GGX conductor BRDF (without wo.z).
+[public return<F32x4> effects(none)]
+eval_ggx_multiscatter_conductor([Vec3] wi, [Vec3] wo, [f32] ax, [f32] ay, [F32x4] eta, [F32x4] k) {
+  if(wi.z <= 0.0 || wo.z <= 0.0) {
+    return(f32x4_splat(0.0))
+  }
+  [F32x4] ss{eval_ggx_single_scatter_conductor(wi, wo, ax, ay, eta, k)}
+  [f32] alphaEff{math_sqrt(mf_clamp_alpha(ax) * mf_clamp_alpha(ay))}
+  [f32] eWi{ggx_e(wi.z, alphaEff)}
+  [f32] eWo{ggx_e(wo.z, alphaEff)}
+  [f32] eAvg{ggx_e_avg(alphaEff)}
+  [f32] oneMinusEAvg{/std/math/max(1.0e-5, 1.0 - eAvg)}
+  [f32] msBase{(1.0 - eWi) * (1.0 - eWo) * mf_inv_pi() / oneMinusEAvg}
+  [F32x4] fAvg{fresnel_conductor_avg_f32x4(eta, k)}
+  [f32] fmsX{fAvg.x * fAvg.x * eAvg / /std/math/max(1.0e-5, 1.0 - fAvg.x * (1.0 - eAvg))}
+  [f32] fmsY{fAvg.y * fAvg.y * eAvg / /std/math/max(1.0e-5, 1.0 - fAvg.y * (1.0 - eAvg))}
+  [f32] fmsZ{fAvg.z * fAvg.z * eAvg / /std/math/max(1.0e-5, 1.0 - fAvg.z * (1.0 - eAvg))}
+  [f32] fmsW{fAvg.w * fAvg.w * eAvg / /std/math/max(1.0e-5, 1.0 - fAvg.w * (1.0 - eAvg))}
+  return(F32x4{
+    ss.x + msBase * fmsX,
+    ss.y + msBase * fmsY,
+    ss.z + msBase * fmsZ,
+    ss.w + msBase * fmsW
+  })
+}
+
+[public struct]
+BsdfSample() {
+  [public Vec3] wo{Vec3{0.0, 0.0, 1.0}}
+  [public F32x4] weight{F32x4{}}
+  [public f32] pdf{0.0}
+  [public bool] valid{false}
+}
+
+// Samples the energy-conserving multi-scatter Smith-GGX conductor BSDF using bounded VNDF
+// for the single-scatter lobe and cosine-weighted hemisphere sampling for the multi-scatter lobe.
+[public return<BsdfSample> effects(none)]
+sample_ggx_multiscatter_conductor(
+  [Vec3] wi,
+  [f32] ax,
+  [f32] ay,
+  [F32x4] eta,
+  [F32x4] k,
+  [f32] uLobe,
+  [f32] u1,
+  [f32] u2
+) {
+  if(wi.z <= 0.0) {
+    return(BsdfSample{})
+  }
+  [f32] alphaEff{math_sqrt(mf_clamp_alpha(ax) * mf_clamp_alpha(ay))}
+  [f32] eWi{ggx_e(wi.z, alphaEff)}
+  [f32] pSpec{/std/math/clamp(eWi, 0.1, 0.99)}
+  [f32] pDiff{1.0 - pSpec}
+
+  [Vec3 mut] wo{Vec3{0.0, 0.0, 1.0}}
+  [Vec3 mut] wh{Vec3{0.0, 0.0, 1.0}}
+  if(uLobe < pSpec) {
+    wh = sample_ggx_vndf_bounded(wi, ax, ay, u1, u2)
+    wo = mf_reflect(wi, wh)
+  } else {
+    [f32] r{math_sqrt(/std/math/clamp(u1, 0.0, 1.0))}
+    [f32] phi{mf_two_pi() * /std/math/clamp(u2, 0.0, 1.0)}
+    [f32] x{r * /std/math/cos(phi)}
+    [f32] y{r * /std/math/sin(phi)}
+    [f32] z{math_sqrt(/std/math/max(0.0, 1.0 - x * x - y * y))}
+    wo = Vec3{x, y, z}
+    wh = vec3_normalize(wi.add(wo))
+  }
+  if(wo.z <= 0.0 || wh.z <= 0.0) {
+    return(BsdfSample{})
+  }
+  [f32] pdfSpec{pdf_ggx_vndf_bounded(wi, wh, ax, ay)}
+  [f32] pdfDiff{wo.z * mf_inv_pi()}
+  [f32] pdf{pSpec * pdfSpec + pDiff * pdfDiff}
+  if(pdf <= 1.0e-12) {
+    return(BsdfSample{})
+  }
+  [F32x4] f{eval_ggx_multiscatter_conductor(wi, wo, ax, ay, eta, k)}
+  [f32] scale{wo.z / pdf}
+  return(BsdfSample{
+    [wo] wo,
+    [weight] F32x4{f.x * scale, f.y * scale, f.z * scale, f.w * scale},
+    [pdf] pdf,
+    [valid] true
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Minimal Retroreflective Microfacet Lobe (2026 backscattering extension)
+// ---------------------------------------------------------------------------
+
+// Smooth backscattering microfacet lobe for velvet, lunar regolith, and micro-corner
+// surfaces. Peaks strictly when wi == wo (wi.dot(wo) == 1.0).
+[public return<f32> effects(none)]
+eval_retroreflective_lobe([Vec3] wi, [Vec3] wo, [f32] roughness, [f32] strength) {
+  if(wi.z <= 0.0 || wo.z <= 0.0 || strength <= 0.0) {
+    return(0.0)
+  }
+  [f32] a{mf_clamp_alpha(roughness)}
+  [f32] a2{a * a}
+  [f32] cosBeta{/std/math/clamp(wi.dot(wo), -1.0, 1.0)}
+  [f32] oneMinusCos{/std/math/max(0.0, 1.0 - cosBeta)}
+  // Backscattering GGX-like angular distribution centered at wi == wo.
+  [f32] denom{1.0 + (2.0 * oneMinusCos) / a2}
+  [f32] lobe{mf_inv_pi() / (a2 * denom * denom)}
+  [f32] mask{ggx_g1(wi, a, a) * ggx_g1(wo, a, a)}
+  return(strength * lobe * mask)
+}
+
+// ---------------------------------------------------------------------------
+// Deliot & Belcour (2023) Anisotropic Distributed Binomial Glints
+// ---------------------------------------------------------------------------
+
+[public struct]
+GlintParams() {
+  [public f32] logMicrofacetDensity{18.0}
+  [public f32] microfacetRoughness{0.02}
+  [public f32] densityRandomization{0.5}
+  [public f32] ax{0.25}
+  [public f32] ay{0.25}
+}
+
+[private return<i64> effects(none)]
+glint_mod_i64([i64] x, [i64] m) {
+  [i64] r{x - (x / m) * m}
+  if(r < 0i64) {
+    return(r + m)
+  }
+  return(r)
+}
+
+// Pure-arithmetic deterministic hash mapping integer cell + pyramid level to [0, 1).
+// Zero bitwise operators: uses multiplicative congruential mixing in i64.
+[private return<f32> effects(none)]
+glint_hash_01([i32] cx, [i32] cy, [i32] level, [i32] salt) {
+  [i64] modulus{2147483647i64}
+  [i64 mut] h{glint_mod_i64(
+    convert<i64>(cx) * 73856093i64 +
+    convert<i64>(cy) * 19349663i64 +
+    convert<i64>(level) * 83492791i64 +
+    convert<i64>(salt) * 2971215073i64,
+    modulus
+  )}
+  // Two rounds of LCG mixing for spatial decorrelation.
+  h = glint_mod_i64(h * 48271i64 + 12345i64, modulus)
+  h = glint_mod_i64(h * 16807i64 + 67891i64, modulus)
+  return(convert<f32>(h) / convert<f32>(modulus))
+}
+
+// Box-Muller normal sample in N(0, 1) from two deterministic uniform values.
+[private return<f32> effects(none)]
+glint_normal_from_uv([f32] u1, [f32] u2) {
+  [f32] s{/std/math/clamp(u1, 1.0e-5, 0.99999)}
+  // Approximate -2*ln(s) via polynomial around s using integer power-of-2 reduction.
+  [f32 mut] v{s}
+  [i32 mut] exp2{0}
+  for([i32 mut] i{0}; i < 20; ++i) {
+    if(v < 0.5) {
+      v = v * 2.0
+      exp2 = exp2 - 1
+    } else {
+      i = 20
+    }
+  }
+  // Now v in [0.5, 1.0]; let t = (v - 1) / (v + 1).
+  [f32] t{(v - 1.0) / (v + 1.0)}
+  [f32] t2{t * t}
+  [f32] lnV{2.0 * t * (1.0 + t2 * (0.33333333 + t2 * (0.2 + t2 * 0.14285714)))}
+  [f32] lnS{lnV + convert<f32>(exp2) * 0.69314718056}
+  [f32] r{math_sqrt(/std/math/max(0.0, -2.0 * lnS))}
+  return(r * /std/math/cos(mf_two_pi() * u2))
+}
+
+// Evaluates a single discrete pyramid cell's binomial glint NDF estimate.
+[private return<f32> effects(none)]
+eval_glint_cell(
+  [i32] cx,
+  [i32] cy,
+  [i32] level,
+  [f32] macroD,
+  [f32] nMicrofacets,
+  [f32] densityRand,
+  [f32] microRoughness
+) {
+  [f32] u0{glint_hash_01(cx, cy, level, 1)}
+  [f32] u1{glint_hash_01(cx, cy, level, 2)}
+  [f32] u2{glint_hash_01(cx, cy, level, 3)}
+  // Solid-angle acceptance probability of a microfacet glint for half-vector wh.
+  [f32] r{mf_clamp_alpha(microRoughness)}
+  [f32] coneArea{/std/math/max(1.0e-5, r * r * mf_pi())}
+  [f32] p{/std/math/clamp(macroD * coneArea, 0.0, 1.0)}
+  [f32] nRand{nMicrofacets * (1.0 + densityRand * (u0 - 0.5) * 0.5)}
+  [f32] nEff{/std/math/max(1.0, nRand)}
+  [f32] mean{nEff * p}
+  [f32] variance{/std/math/max(0.0, mean * (1.0 - p))}
+  [f32] z{glint_normal_from_uv(u1, u2)}
+  [f32] count{/std/math/max(0.0, mean + z * math_sqrt(variance))}
+  [f32] norm{/std/math/max(1.0e-8, nEff * coneArea)}
+  return(count / norm)
+}
+
+// Deliot & Belcour (2023) anisotropic distributed binomial glint NDF evaluation.
+// Converges smoothly to ggx_d(wh, ax, ay) as logMicrofacetDensity increases.
+[public return<f32> effects(none)]
+eval_binomial_glints(
+  [Vec3] wh,
+  [f32] u,
+  [f32] v,
+  [f32] duDx,
+  [f32] dvDx,
+  [f32] duDy,
+  [f32] dvDy,
+  [GlintParams] params
+) {
+  if(wh.z <= 0.0) {
+    return(0.0)
+  }
+  [f32] macroD{ggx_d(wh, params.ax, params.ay)}
+  [f32] lenX{math_sqrt(duDx * duDx + dvDx * dvDx)}
+  [f32] lenY{math_sqrt(duDy * duDy + dvDy * dvDy)}
+  [f32] majorLen{/std/math/max(1.0e-6, /std/math/max(lenX, lenY))}
+  [f32] minorLen{/std/math/max(1.0e-6, /std/math/min(lenX, lenY))}
+  [f32] anisoArea{/std/math/max(1.0e-10, majorLen * minorLen)}
+
+  // Pyramid level selected from major footprint axis via pure arithmetic halving.
+  [i32 mut] level{0}
+  [f32 mut] cellSize{1.0}
+  for([i32 mut] i{0}; i < 16; ++i) {
+    if(cellSize > majorLen) {
+      cellSize = cellSize * 0.5
+      level = level + 1
+    } else {
+      i = 16
+    }
+  }
+  [f32] invCell{1.0 / /std/math/max(1.0e-6, cellSize)}
+  [f32] gx{u * invCell}
+  [f32] gy{v * invCell}
+  [i32] cx{convert<i32>(/std/math/floor(gx))}
+  [i32] cy{convert<i32>(/std/math/floor(gy))}
+  [f32] fx{gx - convert<f32>(cx)}
+  [f32] fy{gy - convert<f32>(cy)}
+
+  // Total microfacets inside the anisotropic pixel footprint.
+  [f32] density{spectral_exp(/std/math/clamp(params.logMicrofacetDensity, 0.0, 32.0))}
+  [f32] nFootprint{/std/math/max(1.0, density * anisoArea)}
+
+  // Bilinear blend across 4 neighboring pyramid cells for continuity.
+  [f32] d00{eval_glint_cell(cx,     cy,     level, macroD, nFootprint, params.densityRandomization, params.microfacetRoughness)}
+  [f32] d10{eval_glint_cell(cx + 1, cy,     level, macroD, nFootprint, params.densityRandomization, params.microfacetRoughness)}
+  [f32] d01{eval_glint_cell(cx,     cy + 1, level, macroD, nFootprint, params.densityRandomization, params.microfacetRoughness)}
+  [f32] d11{eval_glint_cell(cx + 1, cy + 1, level, macroD, nFootprint, params.densityRandomization, params.microfacetRoughness)}
+  [f32] d0{d00 * (1.0 - fx) + d10 * fx}
+  [f32] d1{d01 * (1.0 - fx) + d11 * fx}
+  return(d0 * (1.0 - fy) + d1 * fy)
+}
+
+// ---------------------------------------------------------------------------
+// Position-Normal Manifold Glint Helper (Newton step in UV space)
+// ---------------------------------------------------------------------------
+
+// Solves J^T J * [du, dv] = J^T * (targetWh - currentN) where J = [dnDu, dnDv],
+// returning the UV step clamped to maxStep to locate sharp specular glints on
+// high-resolution normal fields.
+[public return<Vec2> effects(none)]
+glint_manifold_step(
+  [Vec3] currentN,
+  [Vec3] targetWh,
+  [Vec3] dnDu,
+  [Vec3] dnDv,
+  [f32] maxStep
+) {
+  [Vec3] err{targetWh.sub(currentN)}
+  [f32] a{dnDu.dot(dnDu)}
+  [f32] b{dnDu.dot(dnDv)}
+  [f32] c{dnDv.dot(dnDv)}
+  [f32] det{a * c - b * b}
+  if(/std/math/abs(det) <= 1.0e-12) {
+    return(Vec2{0.0, 0.0})
+  }
+  [f32] rhsU{dnDu.dot(err)}
+  [f32] rhsV{dnDv.dot(err)}
+  [f32] invDet{1.0 / det}
+  [f32] du{(c * rhsU - b * rhsV) * invDet}
+  [f32] dv{(a * rhsV - b * rhsU) * invDet}
+  [f32] stepLen{math_sqrt(du * du + dv * dv)}
+  [f32] limit{/std/math/max(0.0, maxStep)}
+  if(stepLen > limit && stepLen > 1.0e-12) {
+    [f32] scale{limit / stepLen}
+    return(Vec2{du * scale, dv * scale})
+  }
+  return(Vec2{du, dv})
+}

@@ -1,0 +1,247 @@
+// PRISM GPU Polygonal-Aperture Depth of Field & .exr HDRI Environment Importance Sampling Tests.
+// Runs directly on the PrimeStruct VM via: primec --test tests/unit/render_gpu_dof_hdri_test.prime
+import /std/test/*
+import /std/math/*
+import /std/collections/*
+import<"../../src/math/mat4.prime">
+import<"../../src/io/exr.prime">
+import<"../../src/render/film_color.prime">
+import<"../../src/render/bvh_cwbvh.prime">
+import<"../../src/render/bsdf_layered.prime">
+import<"../../src/render/integrator_wavefront.prime">
+import<"../../src/render/gpu_env_dof.prime">
+import<"../../src/render/gpu_scene.prime">
+import<"../../src/render/gpu_wavefront_math.prime">
+import<"../../src/render/gpu_wavefront.prime">
+
+[private return<bool> effects(none)]
+is_finite_f32([f32] x) {
+  return(x == x && x > -1.0e20 && x < 1.0e20)
+}
+
+[private return<f32> effects(none)]
+mean_film_lum([RenderFilm] film) {
+  [f32 mut] sum{0.0}
+  [i32] total{film.width * film.height}
+  for([i32 mut] y{0}; y < film.height; ++y) {
+    for([i32 mut] x{0}; x < film.width; ++x) {
+      sum = sum + acescg_luminance(film_pixel_rgb(film, x, y))
+    }
+  }
+  if(total <= 0) { return(0.0) }
+  return(sum / convert<f32>(total))
+}
+
+[private return<RenderScene> effects(heap_alloc)]
+build_dof_test_scene([f32] apRadius, [f32] focusDist, [i32] blades, [f32] anaRatio) {
+  [RenderScene mut] sc{RenderScene{}}
+  sc.hasSky = false
+  sc.envIntensity = 1.0
+
+  // Mat 0: Bright warm emitter disc (background bokeh target)
+  [OpenPbrMaterial mut] mEmit{openpbr_default()}
+  mEmit.baseColor = Vec3{1.0, 0.9, 0.75}
+  mEmit.emissionColor = Vec3{1.0, 0.85, 0.6}
+  mEmit.emissionLuminance = 18.0
+  scene_add_material(sc, mEmit, RenderMaterialMeta{})
+
+  // Mat 1: Matte grey plane/sphere (focus target)
+  [OpenPbrMaterial mut] mGrey{openpbr_default()}
+  mGrey.baseColor = Vec3{0.6, 0.6, 0.62}
+  scene_add_material(sc, mGrey, RenderMaterialMeta{})
+
+  [vector<RenderTri> mut] tris{vector<RenderTri>()}
+  // Small bright quad in background at z = -4.0 (distance 7.0 from eye at z = 3.0)
+  push_smooth_sphere_tris(tris, Vec3{0.0, 0.0, -4.0}, 0.18, 12, 8, 0)
+  // Small grey sphere at z = 0.0 (distance 3.0 from eye at z = 3.0) offset to the side
+  push_smooth_sphere_tris(tris, Vec3{-0.75, 0.0, 0.0}, 0.25, 12, 8, 1)
+
+  [CwbvhBlas] blas{cwbvh_blas_build(tris)}
+  [vector<TlasInstance> mut] insts{vector<TlasInstance>()}
+  insts.push(tlas_instance_new(0, 0, mat4_identity(), blas.bounds))
+  [vector<CwbvhBlas> mut] blases{vector<CwbvhBlas>()}
+  blases.push(blas)
+  sc.tlas = cwbvh_tlas_build(blases, insts)
+
+  sc.camera = RenderCamera{
+    [eye] Vec3{0.0, 0.0, 3.0},
+    [target] Vec3{0.0, 0.0, 0.0},
+    [up] Vec3{0.0, 1.0, 0.0},
+    [fovYDeg] 38.0,
+    [aspect] 1.0,
+    [apertureRadius] apRadius,
+    [focusDistance] focusDist,
+    [apertureBlades] blades,
+    [apertureRotation] 0.0,
+    [anamorphicRatio] anaRatio
+  }
+  scene_prepare_env(sc)
+  return(sc)
+}
+
+[private return<RenderScene> effects(heap_alloc)]
+build_hdri_sphere_scene([EnvMapHdri copy] env) {
+  [RenderScene mut] sc{RenderScene{}}
+  sc.hasSky = false
+  sc.envIntensity = 1.0
+  sc.envMap = env
+
+  [OpenPbrMaterial mut] mDiff{openpbr_default()}
+  mDiff.baseColor = Vec3{0.78, 0.78, 0.80}
+  mDiff.specularRoughness = 0.35
+  mDiff.specularWeight = 0.5
+  scene_add_material(sc, mDiff, RenderMaterialMeta{})
+
+  [OpenPbrMaterial mut] mMetal{openpbr_default()}
+  mMetal.baseColor = Vec3{0.92, 0.80, 0.55}
+  mMetal.baseMetalness = 1.0
+  mMetal.specularRoughness = 0.22
+  scene_add_material(sc, mMetal, RenderMaterialMeta{})
+
+  [vector<RenderTri> mut] tris{vector<RenderTri>()}
+  push_smooth_sphere_tris(tris, Vec3{-0.55, 0.0, 0.0}, 0.5, 16, 12, 0)
+  push_smooth_sphere_tris(tris, Vec3{0.55, 0.0, 0.0}, 0.5, 16, 12, 1)
+
+  [CwbvhBlas] blas{cwbvh_blas_build(tris)}
+  [vector<TlasInstance> mut] insts{vector<TlasInstance>()}
+  insts.push(tlas_instance_new(0, 0, mat4_identity(), blas.bounds))
+  [vector<CwbvhBlas> mut] blases{vector<CwbvhBlas>()}
+  blases.push(blas)
+  sc.tlas = cwbvh_tlas_build(blases, insts)
+
+  sc.camera = RenderCamera{
+    [eye] Vec3{0.0, 0.2, 3.0},
+    [target] Vec3{0.0, 0.0, 0.0},
+    [up] Vec3{0.0, 1.0, 0.0},
+    [fovYDeg] 38.0,
+    [aspect] 1.0
+  }
+  scene_prepare_env(sc)
+  return(sc)
+}
+
+[test effects(heap_alloc) return<void>]
+test_polygonal_iris_and_anamorphic_bounds() {
+  // 6-blade regular hexagon has apothem cos(pi/6) = 0.8660254 and circumradius 1.0.
+  [f32] apothem{0.8660254f32}
+  [f32 mut] maxHexX{0.0f32}
+  [f32 mut] maxHexY{0.0f32}
+  [f32 mut] maxAnaX{0.0f32}
+  [f32 mut] maxAnaY{0.0f32}
+
+  for([i32 mut] i{0}; i < 200; ++i) {
+    [f32] u0{gwf_blue_qmc(i, 3, i, 8, 42)}
+    [f32] u1{gwf_blue_qmc(i, 3, i, 9, 42)}
+    [ApertureSample] hex{gwf_sample_aperture(u0, u1, 6, 0.0f32, 1.0f32, 1.0f32)}
+    [f32] r2{hex.x * hex.x + hex.y * hex.y}
+    assert(r2 <= 1.0001f32)
+    // Exact hexagon half-plane check (rotated flat-top check: max |y| <= apothem).
+    assert(/std/math/abs(hex.y) <= apothem + 1.0e-3f32)
+    if(/std/math/abs(hex.x) > maxHexX) { maxHexX = /std/math/abs(hex.x) }
+    if(/std/math/abs(hex.y) > maxHexY) { maxHexY = /std/math/abs(hex.y) }
+
+    // Circular disk (blades = 0)
+    [ApertureSample] disk{gwf_sample_aperture(u0, u1, 0, 0.0f32, 1.0f32, 1.0f32)}
+    assert(disk.x * disk.x + disk.y * disk.y <= 1.0001f32)
+
+    // Anamorphic 2x X-squeeze halves horizontal extent relative to vertical.
+    [ApertureSample] ana{gwf_sample_aperture(u0, u1, 0, 0.0f32, 1.0f32, 2.0f32)}
+    if(/std/math/abs(ana.x) > maxAnaX) { maxAnaX = /std/math/abs(ana.x) }
+    if(/std/math/abs(ana.y) > maxAnaY) { maxAnaY = /std/math/abs(ana.y) }
+  }
+  assert(maxHexX > 0.85f32 && maxHexY > 0.70f32)
+  assert(maxAnaX <= 0.51f32)
+  assert(maxAnaY > 0.85f32)
+}
+
+[test effects(heap_alloc, gpu_dispatch) return<void>]
+test_dof_pinhole_parity_and_defocus_flux() {
+  [RenderConfig] cfg{RenderConfig{[width] 24, [height] 24, [spp] 8, [maxBounces] 2, [baseSeed] 777u64}}
+
+  // Pinhole parity: apertureRadius = 0.0 should match default camera bit-exactly.
+  [RenderScene] scA{build_dof_test_scene(0.0f32, 3.0f32, 6, 1.0f32)}
+  [RenderScene] scB{build_dof_test_scene(0.0f32, 7.0f32, 0, 2.0f32)}
+  [RenderFilm] filmA{render_scene_to_film_gpu(scA, cfg)}
+  [RenderFilm] filmB{render_scene_to_film_gpu(scB, cfg)}
+  for([i32 mut] i{0}; i < 24 * 24; ++i) {
+    assert(filmA.rgbR[i] == filmB.rgbR[i])
+    assert(filmA.rgbG[i] == filmB.rgbG[i])
+    assert(filmA.rgbB[i] == filmB.rgbB[i])
+  }
+
+  // Defocused background emitter with 6-blade bokeh aperture spreads flux over more pixels.
+  [RenderScene] scDof{build_dof_test_scene(0.28f32, 3.0f32, 6, 1.0f32)}
+  [RenderFilm] filmDof{render_scene_to_film_gpu(scDof, cfg)}
+  [i32 mut] litPin{0}
+  [i32 mut] litDof{0}
+  for([i32 mut] y{0}; y < 24; ++y) {
+    for([i32 mut] x{0}; x < 24; ++x) {
+      [f32] lP{acescg_luminance(film_pixel_rgb(filmA, x, y))}
+      [f32] lD{acescg_luminance(film_pixel_rgb(filmDof, x, y))}
+      assert(is_finite_f32(lD))
+      if(lP > 0.25f32) { litPin = litPin + 1 }
+      if(lD > 0.25f32) { litDof = litDof + 1 }
+    }
+  }
+  [f32] fluxPin{mean_film_lum(filmA)}
+  [f32] fluxDof{mean_film_lum(filmDof)}
+  assert(fluxPin > 0.05f32)
+  assert(fluxDof > 0.05f32)
+  assert(litDof > litPin)
+}
+
+[test effects(heap_alloc, gpu_dispatch) return<void>]
+test_exr_hdri_roundtrip_cdf_and_ibl_render() {
+  // 1. Generate a studio HDRI probe and round-trip through OpenEXR 2.0 encode/decode.
+  [i32] w{32}
+  [i32] h{16}
+  [EnvMapHdri] probe{make_studio_hdri_probe(w, h, 1.0f32)}
+  assert(probe.enabled && probe.width == w && probe.height == h)
+
+  [vector<f32> mut] chR{vector<f32>()}
+  [vector<f32> mut] chG{vector<f32>()}
+  [vector<f32> mut] chB{vector<f32>()}
+  for([i32 mut] i{0}; i < w * h; ++i) {
+    chR.push(probe.rgbF32[i * 3 + 0])
+    chG.push(probe.rgbF32[i * 3 + 1])
+    chB.push(probe.rgbF32[i * 3 + 2])
+  }
+  [ExrImage mut] exr{exr_image_new(w, h)}
+  exr_add_channel(exr, "R", chR)
+  exr_add_channel(exr, "G", chG)
+  exr_add_channel(exr, "B", chB)
+  [vector<i32>] exrBytes{exr_encode_bytes(exr)}
+  assert(exrBytes.count() > 64)
+
+  [EnvMapHdri] env{env_map_from_exr_i32_bytes(exrBytes, 1.0f32, 0.0f32)}
+  assert(env.enabled && env.width == w && env.height == h)
+
+  // 2. Verify 2D marginal + conditional CDF normalization.
+  [vector<f32>] table{build_gpu_env_table(env)}
+  [i32] wh{w * h}
+  assert(table.count() == 2 * h + 5 * wh)
+  assert(/std/math/abs(table[h - 1] - 1.0f32) < 1.0e-5f32)
+  [f32 mut] pdfSum{0.0f32}
+  for([i32 mut] y{0}; y < h; ++y) {
+    pdfSum = pdfSum + table[h + y]
+    [f32] rowEnd{table[2 * h + y * w + (w - 1)]}
+    assert(/std/math/abs(rowEnd - 1.0f32) < 1.0e-5f32)
+  }
+  assert(/std/math/abs(pdfSum - 1.0f32) < 1.0e-4f32)
+
+  // 3. Verify spectral upsampling neutrality on (1, 1, 1).
+  assert(/std/math/abs(gwf_hdr_rgb_at_nm(1.0f32, 1.0f32, 1.0f32, 550.0f32, 100.0f32) - 100.0f32) < 1.0e-3f32)
+
+  // 4. Render diffuse + gold sphere under decoded HDRI probe via GPU wavefront path tracer.
+  [RenderScene] sc{build_hdri_sphere_scene(env)}
+  [RenderConfig] cfg{RenderConfig{[width] 24, [height] 24, [spp] 4, [maxBounces] 3, [baseSeed] 2026u64}}
+  [RenderFilm] film{render_scene_to_film_gpu(sc, cfg)}
+  [f32] lum{mean_film_lum(film)}
+  assert(is_finite_f32(lum))
+  assert(lum > 0.05f32)
+  // Verify spheres actually receive non-zero lighting from the HDRI probe.
+  [Vec3] leftCenter{film_pixel_rgb(film, 9, 12)}
+  [Vec3] rightCenter{film_pixel_rgb(film, 15, 12)}
+  assert(acescg_luminance(leftCenter) > 0.01f32)
+  assert(acescg_luminance(rightCenter) > 0.01f32)
+}

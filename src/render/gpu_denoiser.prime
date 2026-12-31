@@ -1,0 +1,720 @@
+// PRISM GPU Post-Processing & Variance Reduction (100% Pure PrimeStruct, Metal 3.0 [compute] + VM):
+// - Per-pixel 5-bucket Adaptive Gini Median-of-Means (G-MoN, Buisine et al. 2021)
+// - Variance-gated joint-bilateral À-Trous AOV filter (normal, depth, albedo, SVGF luminance)
+// - Surface-aware 3x3 caustic micro-smoothing gated by primaryDepth + normal + intensity
+//
+// Pure domain module (zero /std/ui/* or FFI imports) so primec --test runs on the VM.
+// Zero structs, zero vectors, zero arrays, zero AddressOfLocal inside [compute].
+import /std/collections/*
+import /std/math/*
+import<"film_color.prime">
+import<"integrator_wavefront.prime">
+import<"prism_caustics.prime">
+import<"gpu_scene.prime">
+import<"gpu_wavefront_math.prime">
+import<"gpu_wavefront.prime">
+
+// Kernel 1: Per-pixel 5-bucket Adaptive Gini Median-of-Means (G-MoN) resolve
+[compute workgroup_size(64, 1, 1)]
+/gpu_gmon_resolve_5(
+  [Buffer<f32>] r0B, [Buffer<f32>] g0B, [Buffer<f32>] b0B, [Buffer<f32>] w0B,
+  [Buffer<f32>] r1B, [Buffer<f32>] g1B, [Buffer<f32>] b1B, [Buffer<f32>] w1B,
+  [Buffer<f32>] r2B, [Buffer<f32>] g2B, [Buffer<f32>] b2B, [Buffer<f32>] w2B,
+  [Buffer<f32>] r3B, [Buffer<f32>] g3B, [Buffer<f32>] b3B, [Buffer<f32>] w3B,
+  [Buffer<f32>] r4B, [Buffer<f32>] g4B, [Buffer<f32>] b4B, [Buffer<f32>] w4B,
+  [Buffer<f32>] outR, [Buffer<f32>] outG, [Buffer<f32>] outB,
+  [i32] numPixels
+) {
+  [i32] gid{/std/gpu/global_id_x()}
+  if(gid >= numPixels) { return() }
+  [f32] w0{/std/gpu/buffer_load(w0B, gid)}; [f32] w1{/std/gpu/buffer_load(w1B, gid)}
+  [f32] w2{/std/gpu/buffer_load(w2B, gid)}; [f32] w3{/std/gpu/buffer_load(w3B, gid)}
+  [f32] w4{/std/gpu/buffer_load(w4B, gid)}
+  [f32] sumW{w0 + w1 + w2 + w3 + w4}
+  if(sumW <= 1.0e-8f32) {
+    /std/gpu/buffer_store(outR, gid, 0.0f32)
+    /std/gpu/buffer_store(outG, gid, 0.0f32)
+    /std/gpu/buffer_store(outB, gid, 0.0f32)
+    return()
+  }
+  [f32] sr0{/std/gpu/buffer_load(r0B, gid)}; [f32] sg0{/std/gpu/buffer_load(g0B, gid)}; [f32] sb0{/std/gpu/buffer_load(b0B, gid)}
+  [f32] sr1{/std/gpu/buffer_load(r1B, gid)}; [f32] sg1{/std/gpu/buffer_load(g1B, gid)}; [f32] sb1{/std/gpu/buffer_load(b1B, gid)}
+  [f32] sr2{/std/gpu/buffer_load(r2B, gid)}; [f32] sg2{/std/gpu/buffer_load(g2B, gid)}; [f32] sb2{/std/gpu/buffer_load(b2B, gid)}
+  [f32] sr3{/std/gpu/buffer_load(r3B, gid)}; [f32] sg3{/std/gpu/buffer_load(g3B, gid)}; [f32] sb3{/std/gpu/buffer_load(b3B, gid)}
+  [f32] sr4{/std/gpu/buffer_load(r4B, gid)}; [f32] sg4{/std/gpu/buffer_load(g4B, gid)}; [f32] sb4{/std/gpu/buffer_load(b4B, gid)}
+
+  [f32] invSumW{1.0f32 / sumW}
+  [f32] meanR{(sr0 + sr1 + sr2 + sr3 + sr4) * invSumW}
+  [f32] meanG{(sg0 + sg1 + sg2 + sg3 + sg4) * invSumW}
+  [f32] meanB{(sb0 + sb1 + sb2 + sb3 + sb4) * invSumW}
+
+  [f32] iw0{1.0f32 / /std/gpu/max(1.0e-6f32, w0)}
+  [f32] iw1{1.0f32 / /std/gpu/max(1.0e-6f32, w1)}
+  [f32] iw2{1.0f32 / /std/gpu/max(1.0e-6f32, w2)}
+  [f32] iw3{1.0f32 / /std/gpu/max(1.0e-6f32, w3)}
+  [f32] iw4{1.0f32 / /std/gpu/max(1.0e-6f32, w4)}
+  [f32 mut] r0{sr0 * iw0}; [f32 mut] g0{sg0 * iw0}; [f32 mut] b0{sb0 * iw0}
+  [f32 mut] r1{sr1 * iw1}; [f32 mut] g1{sg1 * iw1}; [f32 mut] b1{sb1 * iw1}
+  [f32 mut] r2{sr2 * iw2}; [f32 mut] g2{sg2 * iw2}; [f32 mut] b2{sb2 * iw2}
+  [f32 mut] r3{sr3 * iw3}; [f32 mut] g3{sg3 * iw3}; [f32 mut] b3{sb3 * iw3}
+  [f32 mut] r4{sr4 * iw4}; [f32 mut] g4{sg4 * iw4}; [f32 mut] b4{sb4 * iw4}
+
+  [f32 mut] y0{0.2722287f32 * r0 + 0.6740818f32 * g0 + 0.0536895f32 * b0}
+  [f32 mut] y1{0.2722287f32 * r1 + 0.6740818f32 * g1 + 0.0536895f32 * b1}
+  [f32 mut] y2{0.2722287f32 * r2 + 0.6740818f32 * g2 + 0.0536895f32 * b2}
+  [f32 mut] y3{0.2722287f32 * r3 + 0.6740818f32 * g3 + 0.0536895f32 * b3}
+  [f32 mut] y4{0.2722287f32 * r4 + 0.6740818f32 * g4 + 0.0536895f32 * b4}
+
+  // Optimal 9-comparator sorting network for 5 scalar tuples ascending by luminance.
+  [f32 mut] ty{0.0f32}; [f32 mut] tr{0.0f32}; [f32 mut] tg{0.0f32}; [f32 mut] tb{0.0f32}
+  if(y0 > y1) { ty = y0; y0 = y1; y1 = ty; tr = r0; r0 = r1; r1 = tr; tg = g0; g0 = g1; g1 = tg; tb = b0; b0 = b1; b1 = tb }
+  if(y3 > y4) { ty = y3; y3 = y4; y4 = ty; tr = r3; r3 = r4; r4 = tr; tg = g3; g3 = g4; g4 = tg; tb = b3; b3 = b4; b4 = tb }
+  if(y2 > y4) { ty = y2; y2 = y4; y4 = ty; tr = r2; r2 = r4; r4 = tr; tg = g2; g2 = g4; g4 = tg; tb = b2; b2 = b4; b4 = tb }
+  if(y2 > y3) { ty = y2; y2 = y3; y3 = ty; tr = r2; r2 = r3; r3 = tr; tg = g2; g2 = g3; g3 = tg; tb = b2; b2 = b3; b3 = tb }
+  if(y1 > y4) { ty = y1; y1 = y4; y4 = ty; tr = r1; r1 = r4; r4 = tr; tg = g1; g1 = g4; g4 = tg; tb = b1; b1 = b4; b4 = tb }
+  if(y0 > y3) { ty = y0; y0 = y3; y3 = ty; tr = r0; r0 = r3; r3 = tr; tg = g0; g0 = g3; g3 = tg; tb = b0; b0 = b3; b3 = tb }
+  if(y0 > y2) { ty = y0; y0 = y2; y2 = ty; tr = r0; r0 = r2; r2 = tr; tg = g0; g0 = g2; g2 = tg; tb = b0; b0 = b2; b2 = tb }
+  if(y1 > y3) { ty = y1; y1 = y3; y3 = ty; tr = r1; r1 = r3; r3 = tr; tg = g1; g1 = g3; g3 = tg; tb = b1; b1 = b3; b3 = tb }
+  if(y1 > y2) { ty = y1; y1 = y2; y2 = ty; tr = r1; r1 = r2; r2 = tr; tg = g1; g1 = g2; g2 = tg; tb = b1; b1 = b2; b2 = tb }
+
+  [f32] momR{(r1 + r2 + r3) * 0.33333334f32}
+  [f32] momG{(g1 + g2 + g3) * 0.33333334f32}
+  [f32] momB{(b1 + b2 + b3) * 0.33333334f32}
+  [f32] sumY{y0 + y1 + y2 + y3 + y4}
+  [f32 mut] gini{0.0f32}
+  if(sumY > 1.0e-6f32) {
+    gini = (-4.0f32 * y0 - 2.0f32 * y1 + 2.0f32 * y3 + 4.0f32 * y4) / (5.0f32 * sumY)
+  }
+  [f32] alpha{gwf_clamp((gini - 0.22f32) / 0.30f32, 0.0f32, 1.0f32)}
+  /std/gpu/buffer_store(outR, gid, (meanR * (1.0f32 - alpha) + momR * alpha) * sumW)
+  /std/gpu/buffer_store(outG, gid, (meanG * (1.0f32 - alpha) + momG * alpha) * sumW)
+  /std/gpu/buffer_store(outB, gid, (meanB * (1.0f32 - alpha) + momB * alpha) * sumW)
+}
+
+// Kernel 2: 5x5 B3-spline variance-gated joint-bilateral À-Trous AOV filter
+[compute workgroup_size(64, 1, 1)]
+/gpu_atrous_aov_pass(
+  [Buffer<f32>] inR, [Buffer<f32>] inG, [Buffer<f32>] inB,
+  [Buffer<f32>] albR, [Buffer<f32>] albG, [Buffer<f32>] albB,
+  [Buffer<f32>] nrmX, [Buffer<f32>] nrmY, [Buffer<f32>] nrmZ,
+  [Buffer<f32>] depthB, [Buffer<f32>] varB, [Buffer<f32>] cntB,
+  [Buffer<f32>] outR, [Buffer<f32>] outG, [Buffer<f32>] outB,
+  [i32] width, [i32] height, [i32] stepWidth
+) {
+  [i32] gid{/std/gpu/global_id_x()}
+  [i32] numPixels{width * height}
+  if(gid >= numPixels) { return() }
+  [i32] py{gid / width}; [i32] px{gid - py * width}
+
+  [f32] cR{/std/gpu/buffer_load(inR, gid)}; [f32] cG{/std/gpu/buffer_load(inG, gid)}; [f32] cB{/std/gpu/buffer_load(inB, gid)}
+  [f32] lumP{0.2722287f32 * cR + 0.6740818f32 * cG + 0.0536895f32 * cB}
+  [f32] dP{/std/gpu/buffer_load(depthB, gid)}
+  [f32] arP{/std/gpu/buffer_load(albR, gid)}; [f32] agP{/std/gpu/buffer_load(albG, gid)}; [f32] abP{/std/gpu/buffer_load(albB, gid)}
+  [f32] nxP{/std/gpu/buffer_load(nrmX, gid)}; [f32] nyP{/std/gpu/buffer_load(nrmY, gid)}; [f32] nzP{/std/gpu/buffer_load(nrmZ, gid)}
+
+  // Local 3x3 variance estimate (SVGF) divided by sampleCount for true standard error of the mean.
+  [f32 mut] vSum{0.0f32}; [f32 mut] vW{0.0f32}
+  for([i32 mut] vy{-1}; vy <= 1; ++vy) {
+    [i32] qy{py + vy}
+    if(qy >= 0 && qy < height) {
+      for([i32 mut] vx{-1}; vx <= 1; ++vx) {
+        [i32] qx{px + vx}
+        if(qx >= 0 && qx < width) {
+          [i32] qi{qy * width + qx}
+          [f32] kw{if(vx == 0 && vy == 0) { 0.25f32 } else { if(vx == 0 || vy == 0) { 0.125f32 } else { 0.0625f32 } }}
+          [f32] vq{/std/gpu/buffer_load(varB, qi) / /std/gpu/max(1.0f32, /std/gpu/buffer_load(cntB, qi))}
+          vSum = vSum + vq * kw
+          vW = vW + kw
+        }
+      }
+    }
+  }
+  [f32] varP{if(vW > 0.0f32) { vSum / vW } else { 0.0f32 }}
+  [f32] sigL{2.5f32 * gwf_sqrt(/std/gpu/max(0.0f32, varP)) + 1.0e-3f32}
+  [f32] invSigL{1.0f32 / sigL}
+  [f32] dzDen{1.0f32 / /std/gpu/max(1.0e-3f32, 0.015f32 * dP + 1.0e-3f32)}
+
+  [f32 mut] accR{0.0f32}; [f32 mut] accG{0.0f32}; [f32 mut] accB{0.0f32}; [f32 mut] wSum{0.0f32}
+  for([i32 mut] oy{-2}; oy <= 2; ++oy) {
+    [i32] qy{py + oy * stepWidth}
+    if(qy >= 0 && qy < height) {
+      [f32] ky{if(oy == 0) { 0.375f32 } else { if(oy == -1 || oy == 1) { 0.25f32 } else { 0.0625f32 } }}
+      for([i32 mut] ox{-2}; ox <= 2; ++ox) {
+        [i32] qx{px + ox * stepWidth}
+        if(qx >= 0 && qx < width) {
+          [f32] kx{if(ox == 0) { 0.375f32 } else { if(ox == -1 || ox == 1) { 0.25f32 } else { 0.0625f32 } }}
+          [i32] qi{qy * width + qx}
+          [f32] qR{/std/gpu/buffer_load(inR, qi)}; [f32] qG{/std/gpu/buffer_load(inG, qi)}; [f32] qB{/std/gpu/buffer_load(inB, qi)}
+          [f32] lumQ{0.2722287f32 * qR + 0.6740818f32 * qG + 0.0536895f32 * qB}
+          [f32] dotN{/std/gpu/max(0.0f32, nxP * /std/gpu/buffer_load(nrmX, qi) + nyP * /std/gpu/buffer_load(nrmY, qi) + nzP * /std/gpu/buffer_load(nrmZ, qi))}
+          [f32 mut] wN{dotN * dotN}
+          wN = wN * wN; wN = wN * wN; wN = wN * wN; wN = wN * wN // dotN^32
+          [f32] relDz{/std/gpu/abs(dP - /std/gpu/buffer_load(depthB, qi)) * dzDen}
+          [f32] wZ{gwf_exp(-relDz * relDz)}
+          [f32] daR{arP - /std/gpu/buffer_load(albR, qi)}; [f32] daG{agP - /std/gpu/buffer_load(albG, qi)}; [f32] daB{abP - /std/gpu/buffer_load(albB, qi)}
+          [f32] wA{gwf_exp(-(daR * daR + daG * daG + daB * daB) * 64.0f32)}
+          [f32] wL{gwf_exp(-/std/gpu/abs(lumP - lumQ) * invSigL)}
+          [f32] w{kx * ky * wN * wZ * wA * wL}
+          accR = accR + qR * w; accG = accG + qG * w; accB = accB + qB * w
+          wSum = wSum + w
+        }
+      }
+    }
+  }
+  if(wSum > 1.0e-8f32) {
+    [f32] invW{1.0f32 / wSum}
+    /std/gpu/buffer_store(outR, gid, accR * invW)
+    /std/gpu/buffer_store(outG, gid, accG * invW)
+    /std/gpu/buffer_store(outB, gid, accB * invW)
+  } else {
+    /std/gpu/buffer_store(outR, gid, cR)
+    /std/gpu/buffer_store(outG, gid, cG)
+    /std/gpu/buffer_store(outB, gid, cB)
+  }
+}
+
+// Kernel 3: Gentle 1-pass 3x3 Gaussian caustic micro-smoothing gated by depth + normal + intensity
+[compute workgroup_size(64, 1, 1)]
+/gpu_atrous_caustic_pass(
+  [Buffer<f32>] inR, [Buffer<f32>] inG, [Buffer<f32>] inB,
+  [Buffer<f32>] nrmX, [Buffer<f32>] nrmY, [Buffer<f32>] nrmZ,
+  [Buffer<f32>] depthB,
+  [Buffer<f32>] outR, [Buffer<f32>] outG, [Buffer<f32>] outB,
+  [i32] width, [i32] height
+) {
+  [i32] gid{/std/gpu/global_id_x()}
+  [i32] numPixels{width * height}
+  if(gid >= numPixels) { return() }
+  [i32] py{gid / width}; [i32] px{gid - py * width}
+  [f32] cR{/std/gpu/buffer_load(inR, gid)}; [f32] cG{/std/gpu/buffer_load(inG, gid)}; [f32] cB{/std/gpu/buffer_load(inB, gid)}
+  [f32] lumP{0.2722287f32 * cR + 0.6740818f32 * cG + 0.0536895f32 * cB}
+  [f32] dP{/std/gpu/buffer_load(depthB, gid)}
+  [f32] nxP{/std/gpu/buffer_load(nrmX, gid)}; [f32] nyP{/std/gpu/buffer_load(nrmY, gid)}; [f32] nzP{/std/gpu/buffer_load(nrmZ, gid)}
+  [f32] dzDen{1.0f32 / /std/gpu/max(1.0e-3f32, 0.015f32 * dP + 1.0e-3f32)}
+  [f32] invSigL{1.0f32 / /std/gpu/max(0.12f32, 0.55f32 * lumP + 0.12f32)}
+
+  [f32 mut] accR{0.0f32}; [f32 mut] accG{0.0f32}; [f32 mut] accB{0.0f32}; [f32 mut] wSum{0.0f32}
+  for([i32 mut] oy{-1}; oy <= 1; ++oy) {
+    [i32] qy{py + oy}
+    if(qy >= 0 && qy < height) {
+      [f32] ky{if(oy == 0) { 0.5f32 } else { 0.25f32 }}
+      for([i32 mut] ox{-1}; ox <= 1; ++ox) {
+        [i32] qx{px + ox}
+        if(qx >= 0 && qx < width) {
+          [f32] kx{if(ox == 0) { 0.5f32 } else { 0.25f32 }}
+          [i32] qi{qy * width + qx}
+          [f32] qR{/std/gpu/buffer_load(inR, qi)}; [f32] qG{/std/gpu/buffer_load(inG, qi)}; [f32] qB{/std/gpu/buffer_load(inB, qi)}
+          [f32] lumQ{0.2722287f32 * qR + 0.6740818f32 * qG + 0.0536895f32 * qB}
+          [f32] dotN{/std/gpu/max(0.0f32, nxP * /std/gpu/buffer_load(nrmX, qi) + nyP * /std/gpu/buffer_load(nrmY, qi) + nzP * /std/gpu/buffer_load(nrmZ, qi))}
+          [f32 mut] wN{dotN * dotN}
+          wN = wN * wN; wN = wN * wN; wN = wN * wN; wN = wN * wN // dotN^32
+          [f32] relDz{/std/gpu/abs(dP - /std/gpu/buffer_load(depthB, qi)) * dzDen}
+          [f32] wZ{gwf_exp(-relDz * relDz)}
+          [f32] wL{gwf_exp(-/std/gpu/abs(lumP - lumQ) * invSigL)}
+          [f32] w{kx * ky * wN * wZ * wL}
+          accR = accR + qR * w; accG = accG + qG * w; accB = accB + qB * w
+          wSum = wSum + w
+        }
+      }
+    }
+  }
+  if(wSum > 1.0e-8f32) {
+    [f32] invW{1.0f32 / wSum}
+    /std/gpu/buffer_store(outR, gid, accR * invW)
+    /std/gpu/buffer_store(outG, gid, accG * invW)
+    /std/gpu/buffer_store(outB, gid, accB * invW)
+  } else {
+    /std/gpu/buffer_store(outR, gid, cR)
+    /std/gpu/buffer_store(outG, gid, cG)
+    /std/gpu/buffer_store(outB, gid, cB)
+  }
+}
+
+// Kernel 4: Geometry-only 5x5 B3-spline À-Trous density estimation for soft AreaLight caustics
+// (no wL intensity stopper so sparse single-photon hits diffuse smoothly across coplanar surfaces
+// while stopping sharply at object silhouettes and normal creases).
+[compute workgroup_size(64, 1, 1)]
+/gpu_atrous_arealight_caustic_pass(
+  [Buffer<f32>] inR, [Buffer<f32>] inG, [Buffer<f32>] inB,
+  [Buffer<f32>] nrmX, [Buffer<f32>] nrmY, [Buffer<f32>] nrmZ,
+  [Buffer<f32>] depthB,
+  [Buffer<f32>] outR, [Buffer<f32>] outG, [Buffer<f32>] outB,
+  [i32] width, [i32] height, [i32] stepWidth
+) {
+  [i32] gid{/std/gpu/global_id_x()}
+  [i32] numPixels{width * height}
+  if(gid >= numPixels) { return() }
+  [i32] py{gid / width}; [i32] px{gid - py * width}
+  [f32] dP{/std/gpu/buffer_load(depthB, gid)}
+  [f32] nxP{/std/gpu/buffer_load(nrmX, gid)}; [f32] nyP{/std/gpu/buffer_load(nrmY, gid)}; [f32] nzP{/std/gpu/buffer_load(nrmZ, gid)}
+  [f32] dzDen{1.0f32 / /std/gpu/max(1.0e-3f32, 0.015f32 * dP + 1.0e-3f32)}
+
+  [f32 mut] accR{0.0f32}; [f32 mut] accG{0.0f32}; [f32 mut] accB{0.0f32}; [f32 mut] wSum{0.0f32}
+  for([i32 mut] oy{-2}; oy <= 2; ++oy) {
+    [i32] qy{py + oy * stepWidth}
+    if(qy >= 0 && qy < height) {
+      [f32] ky{if(oy == 0) { 0.375f32 } else { if(oy == -1 || oy == 1) { 0.25f32 } else { 0.0625f32 } }}
+      for([i32 mut] ox{-2}; ox <= 2; ++ox) {
+        [i32] qx{px + ox * stepWidth}
+        if(qx >= 0 && qx < width) {
+          [f32] kx{if(ox == 0) { 0.375f32 } else { if(ox == -1 || ox == 1) { 0.25f32 } else { 0.0625f32 } }}
+          [i32] qi{qy * width + qx}
+          [f32] dotN{/std/gpu/max(0.0f32, nxP * /std/gpu/buffer_load(nrmX, qi) + nyP * /std/gpu/buffer_load(nrmY, qi) + nzP * /std/gpu/buffer_load(nrmZ, qi))}
+          [f32 mut] wN{dotN * dotN}
+          wN = wN * wN; wN = wN * wN; wN = wN * wN; wN = wN * wN // dotN^32
+          [f32] relDz{/std/gpu/abs(dP - /std/gpu/buffer_load(depthB, qi)) * dzDen}
+          [f32] wZ{gwf_exp(-relDz * relDz)}
+          [f32] w{kx * ky * wN * wZ}
+          accR = accR + /std/gpu/buffer_load(inR, qi) * w
+          accG = accG + /std/gpu/buffer_load(inG, qi) * w
+          accB = accB + /std/gpu/buffer_load(inB, qi) * w
+          wSum = wSum + w
+        }
+      }
+    }
+  }
+  if(wSum > 1.0e-8f32) {
+    [f32] invW{1.0f32 / wSum}
+    /std/gpu/buffer_store(outR, gid, accR * invW)
+    /std/gpu/buffer_store(outG, gid, accG * invW)
+    /std/gpu/buffer_store(outB, gid, accB * invW)
+  } else {
+    /std/gpu/buffer_store(outR, gid, /std/gpu/buffer_load(inR, gid))
+    /std/gpu/buffer_store(outG, gid, /std/gpu/buffer_load(inG, gid))
+    /std/gpu/buffer_store(outB, gid, /std/gpu/buffer_load(inB, gid))
+  }
+}
+
+// Host entry: resolves 5 RenderFilms into `dst` RGB using per-pixel Adaptive G-MoN.
+[public return<void> effects(heap_alloc, gpu_dispatch)]
+gpu_gmon_resolve_films_5(
+  [RenderFilm] f0, [RenderFilm] f1, [RenderFilm] f2, [RenderFilm] f3, [RenderFilm] f4,
+  [RenderFilm mut] dst
+) {
+  [i32] numPixels{dst.width * dst.height}
+  if(numPixels <= 0) { return() }
+  [vector<f32>] r0V{f0.rgbR}; [vector<f32>] g0V{f0.rgbG}; [vector<f32>] b0V{f0.rgbB}; [vector<f32>] w0V{f0.weightSum}
+  [vector<f32>] r1V{f1.rgbR}; [vector<f32>] g1V{f1.rgbG}; [vector<f32>] b1V{f1.rgbB}; [vector<f32>] w1V{f1.weightSum}
+  [vector<f32>] r2V{f2.rgbR}; [vector<f32>] g2V{f2.rgbG}; [vector<f32>] b2V{f2.rgbB}; [vector<f32>] w2V{f2.weightSum}
+  [vector<f32>] r3V{f3.rgbR}; [vector<f32>] g3V{f3.rgbG}; [vector<f32>] b3V{f3.rgbB}; [vector<f32>] w3V{f3.weightSum}
+  [vector<f32>] r4V{f4.rgbR}; [vector<f32>] g4V{f4.rgbG}; [vector<f32>] b4V{f4.rgbB}; [vector<f32>] w4V{f4.weightSum}
+  [Buffer<f32>] r0B{/std/gpu/upload(r0V)}; [Buffer<f32>] g0B{/std/gpu/upload(g0V)}; [Buffer<f32>] b0B{/std/gpu/upload(b0V)}; [Buffer<f32>] w0B{/std/gpu/upload(w0V)}
+  [Buffer<f32>] r1B{/std/gpu/upload(r1V)}; [Buffer<f32>] g1B{/std/gpu/upload(g1V)}; [Buffer<f32>] b1B{/std/gpu/upload(b1V)}; [Buffer<f32>] w1B{/std/gpu/upload(w1V)}
+  [Buffer<f32>] r2B{/std/gpu/upload(r2V)}; [Buffer<f32>] g2B{/std/gpu/upload(g2V)}; [Buffer<f32>] b2B{/std/gpu/upload(b2V)}; [Buffer<f32>] w2B{/std/gpu/upload(w2V)}
+  [Buffer<f32>] r3B{/std/gpu/upload(r3V)}; [Buffer<f32>] g3B{/std/gpu/upload(g3V)}; [Buffer<f32>] b3B{/std/gpu/upload(b3V)}; [Buffer<f32>] w3B{/std/gpu/upload(w3V)}
+  [Buffer<f32>] r4B{/std/gpu/upload(r4V)}; [Buffer<f32>] g4B{/std/gpu/upload(g4V)}; [Buffer<f32>] b4B{/std/gpu/upload(b4V)}; [Buffer<f32>] w4B{/std/gpu/upload(w4V)}
+  [Buffer<f32>] outR{/std/gpu/buffer<f32>(numPixels)}
+  [Buffer<f32>] outG{/std/gpu/buffer<f32>(numPixels)}
+  [Buffer<f32>] outB{/std/gpu/buffer<f32>(numPixels)}
+  /std/gpu/dispatch(/gpu_gmon_resolve_5, numPixels, 1, 1,
+    r0B, g0B, b0B, w0B, r1B, g1B, b1B, w1B, r2B, g2B, b2B, w2B,
+    r3B, g3B, b3B, w3B, r4B, g4B, b4B, w4B, outR, outG, outB, numPixels)
+  [vector<f32>] resR{/std/gpu/readback_vector(outR)}
+  [vector<f32>] resG{/std/gpu/readback_vector(outG)}
+  [vector<f32>] resB{/std/gpu/readback_vector(outB)}
+  for([i32 mut] i{0}; i < numPixels; ++i) {
+    dst.rgbR[i] = resR[i]
+    dst.rgbG[i] = resG[i]
+    dst.rgbB[i] = resB[i]
+  }
+}
+
+// Host entry: renders `cfg.spp` split across 5 G-MoN sub-batches (falls back to single batch if spp < 10).
+[public return<RenderFilm> effects(heap_alloc, gpu_dispatch)]
+render_scene_gpu_gmon([RenderScene] sc, [GpuScene] gpuSc, [RenderConfig] cfg, [bool] forwardCausticsActive) {
+  [i32] totalSpp{/std/math/max(1, cfg.spp)}
+  if(totalSpp < 10) {
+    [RenderFilm mut] single{film_new(cfg.width, cfg.height)}
+    render_scene_gpu_spp_batch_ex(sc, gpuSc, cfg, single, 0, totalSpp, forwardCausticsActive)
+    return(single)
+  }
+  [i32] base{totalSpp / 5}
+  [i32] rem{totalSpp - base * 5}
+  [i32] s0{base + (if(rem > 0) { 1 } else { 0 })}
+  [i32] s1{base + (if(rem > 1) { 1 } else { 0 })}
+  [i32] s2{base + (if(rem > 2) { 1 } else { 0 })}
+  [i32] s3{base + (if(rem > 3) { 1 } else { 0 })}
+  [i32] s4{base}
+  [RenderFilm mut] f0{film_new(cfg.width, cfg.height)}
+  [RenderFilm mut] f1{film_new(cfg.width, cfg.height)}
+  [RenderFilm mut] f2{film_new(cfg.width, cfg.height)}
+  [RenderFilm mut] f3{film_new(cfg.width, cfg.height)}
+  [RenderFilm mut] f4{film_new(cfg.width, cfg.height)}
+  render_scene_gpu_spp_batch_ex(sc, gpuSc, cfg, f0, 0, s0, forwardCausticsActive)
+  render_scene_gpu_spp_batch_ex(sc, gpuSc, cfg, f1, s0, s1, forwardCausticsActive)
+  render_scene_gpu_spp_batch_ex(sc, gpuSc, cfg, f2, s0 + s1, s2, forwardCausticsActive)
+  render_scene_gpu_spp_batch_ex(sc, gpuSc, cfg, f3, s0 + s1 + s2, s3, forwardCausticsActive)
+  render_scene_gpu_spp_batch_ex(sc, gpuSc, cfg, f4, s0 + s1 + s2 + s3, s4, forwardCausticsActive)
+  [RenderFilm mut] out{film_new(cfg.width, cfg.height)}
+  film_merge(out, f0); film_merge(out, f1); film_merge(out, f2); film_merge(out, f3); film_merge(out, f4)
+  gpu_gmon_resolve_films_5(f0, f1, f2, f3, f4, out)
+  return(out)
+}
+
+// Host entry: runs `passes` iterations of 5x5 variance-gated joint-bilateral À-Trous filter on camera film.
+[public return<void> effects(heap_alloc, gpu_dispatch)]
+gpu_filter_camera_film_aov([RenderFilm mut] film, [i32] passes) {
+  [i32] numPixels{film.width * film.height}
+  if(numPixels <= 0 || passes <= 0) { return() }
+  [vector<f32> mut] rV{vector<f32>()}; [vector<f32> mut] gV{vector<f32>()}; [vector<f32> mut] bV{vector<f32>()}
+  [vector<f32> mut] arV{vector<f32>()}; [vector<f32> mut] agV{vector<f32>()}; [vector<f32> mut] abV{vector<f32>()}
+  [vector<f32> mut] nxV{vector<f32>()}; [vector<f32> mut] nyV{vector<f32>()}; [vector<f32> mut] nzV{vector<f32>()}
+  for([i32 mut] i{0}; i < numPixels; ++i) {
+    [f32] ws{film.weightSum[i]}
+    [f32] invW{if(ws > 0.0f32) { 1.0f32 / ws } else { 0.0f32 }}
+    rV.push(film.rgbR[i] * invW); gV.push(film.rgbG[i] * invW); bV.push(film.rgbB[i] * invW)
+    arV.push(film.albedoR[i] * invW); agV.push(film.albedoG[i] * invW); abV.push(film.albedoB[i] * invW)
+    [f32] nx{film.normalX[i] * invW}; [f32] ny{film.normalY[i] * invW}; [f32] nz{film.normalZ[i] * invW}
+    [f32] nl{/std/math/sqrt(nx * nx + ny * ny + nz * nz)}
+    [f32] invN{if(nl > 1.0e-6f32) { 1.0f32 / nl } else { 0.0f32 }}
+    nxV.push(nx * invN); nyV.push(ny * invN); nzV.push(nz * invN)
+  }
+  [vector<f32>] dV{film.primaryDepth}; [vector<f32>] vV{film.variance}; [vector<f32>] cV{film.sampleCount}
+  [Buffer<f32>] bufR0{/std/gpu/upload(rV)}; [Buffer<f32>] bufG0{/std/gpu/upload(gV)}; [Buffer<f32>] bufB0{/std/gpu/upload(bV)}
+  [Buffer<f32>] bufR1{/std/gpu/buffer<f32>(numPixels)}; [Buffer<f32>] bufG1{/std/gpu/buffer<f32>(numPixels)}; [Buffer<f32>] bufB1{/std/gpu/buffer<f32>(numPixels)}
+  [Buffer<f32>] albR{/std/gpu/upload(arV)}; [Buffer<f32>] albG{/std/gpu/upload(agV)}; [Buffer<f32>] albB{/std/gpu/upload(abV)}
+  [Buffer<f32>] nrmX{/std/gpu/upload(nxV)}; [Buffer<f32>] nrmY{/std/gpu/upload(nyV)}; [Buffer<f32>] nrmZ{/std/gpu/upload(nzV)}
+  [Buffer<f32>] depthB{/std/gpu/upload(dV)}; [Buffer<f32>] varB{/std/gpu/upload(vV)}; [Buffer<f32>] cntB{/std/gpu/upload(cV)}
+
+  [i32 mut] stepW{1}
+  for([i32 mut] p{0}; p < passes; ++p) {
+    [i32] odd{p - (p / 2) * 2}
+    if(odd == 0) {
+      /std/gpu/dispatch(/gpu_atrous_aov_pass, numPixels, 1, 1,
+        bufR0, bufG0, bufB0, albR, albG, albB, nrmX, nrmY, nrmZ, depthB, varB, cntB,
+        bufR1, bufG1, bufB1, film.width, film.height, stepW)
+    } else {
+      /std/gpu/dispatch(/gpu_atrous_aov_pass, numPixels, 1, 1,
+        bufR1, bufG1, bufB1, albR, albG, albB, nrmX, nrmY, nrmZ, depthB, varB, cntB,
+        bufR0, bufG0, bufB0, film.width, film.height, stepW)
+    }
+    stepW = stepW * 2
+  }
+  [i32] outOdd{passes - (passes / 2) * 2}
+  [vector<f32> mut] outR{vector<f32>()}; [vector<f32> mut] outG{vector<f32>()}; [vector<f32> mut] outB{vector<f32>()}
+  if(outOdd == 1) {
+    outR = /std/gpu/readback_vector(bufR1)
+    outG = /std/gpu/readback_vector(bufG1)
+    outB = /std/gpu/readback_vector(bufB1)
+  } else {
+    outR = /std/gpu/readback_vector(bufR0)
+    outG = /std/gpu/readback_vector(bufG0)
+    outB = /std/gpu/readback_vector(bufB0)
+  }
+  for([i32 mut] i{0}; i < numPixels; ++i) {
+    [f32] ws{film.weightSum[i]}
+    if(ws > 0.0f32) {
+      film.rgbR[i] = outR[i] * ws
+      film.rgbG[i] = outG[i] * ws
+      film.rgbB[i] = outB[i] * ws
+    }
+  }
+}
+
+// Host entry: multi-pass surface-aware 3x3 caustic micro-smoothing for dense beam caustics.
+[public return<void> effects(heap_alloc, gpu_dispatch)]
+gpu_smooth_caustic_accum([RenderFilm] refFilm, [CausticAccum mut] acc) {
+  [i32] numPixels{refFilm.width * refFilm.height}
+  if(numPixels <= 0 || acc.r.count() != numPixels) { return() }
+  [vector<f32> mut] nxV{vector<f32>()}; [vector<f32> mut] nyV{vector<f32>()}; [vector<f32> mut] nzV{vector<f32>()}
+  for([i32 mut] i{0}; i < numPixels; ++i) {
+    [f32] ws{refFilm.weightSum[i]}
+    [f32] invW{if(ws > 0.0f32) { 1.0f32 / ws } else { 0.0f32 }}
+    [f32] nx{refFilm.normalX[i] * invW}; [f32] ny{refFilm.normalY[i] * invW}; [f32] nz{refFilm.normalZ[i] * invW}
+    [f32] nl{/std/math/sqrt(nx * nx + ny * ny + nz * nz)}
+    [f32] invN{if(nl > 1.0e-6f32) { 1.0f32 / nl } else { 0.0f32 }}
+    nxV.push(nx * invN); nyV.push(ny * invN); nzV.push(nz * invN)
+  }
+  [vector<f32>] inRV{acc.r}; [vector<f32>] inGV{acc.g}; [vector<f32>] inBV{acc.b}; [vector<f32>] dV{refFilm.primaryDepth}
+  [Buffer<f32>] bufR0{/std/gpu/upload(inRV)}; [Buffer<f32>] bufG0{/std/gpu/upload(inGV)}; [Buffer<f32>] bufB0{/std/gpu/upload(inBV)}
+  [Buffer<f32>] bufR1{/std/gpu/buffer<f32>(numPixels)}; [Buffer<f32>] bufG1{/std/gpu/buffer<f32>(numPixels)}; [Buffer<f32>] bufB1{/std/gpu/buffer<f32>(numPixels)}
+  [Buffer<f32>] nrmX{/std/gpu/upload(nxV)}; [Buffer<f32>] nrmY{/std/gpu/upload(nyV)}; [Buffer<f32>] nrmZ{/std/gpu/upload(nzV)}
+  [Buffer<f32>] depthB{/std/gpu/upload(dV)}
+  /std/gpu/dispatch(/gpu_atrous_caustic_pass, numPixels, 1, 1,
+    bufR0, bufG0, bufB0, nrmX, nrmY, nrmZ, depthB, bufR1, bufG1, bufB1, refFilm.width, refFilm.height)
+  /std/gpu/dispatch(/gpu_atrous_caustic_pass, numPixels, 1, 1,
+    bufR1, bufG1, bufB1, nrmX, nrmY, nrmZ, depthB, bufR0, bufG0, bufB0, refFilm.width, refFilm.height)
+  [vector<f32>] resR{/std/gpu/readback_vector(bufR0)}
+  [vector<f32>] resG{/std/gpu/readback_vector(bufG0)}
+  [vector<f32>] resB{/std/gpu/readback_vector(bufB0)}
+  for([i32 mut] i{0}; i < numPixels; ++i) {
+    acc.r[i] = resR[i]
+    acc.g[i] = resG[i]
+    acc.b[i] = resB[i]
+  }
+}
+
+// Host entry: geometry-only multi-pass 5x5 B3-spline density estimation for soft AreaLight caustics.
+[public return<void> effects(heap_alloc, gpu_dispatch)]
+gpu_smooth_arealight_caustic_accum([RenderFilm] refFilm, [CausticAccum mut] acc, [i32] passes) {
+  [i32] numPixels{refFilm.width * refFilm.height}
+  if(numPixels <= 0 || passes <= 0 || acc.r.count() != numPixels) { return() }
+  [vector<f32> mut] nxV{vector<f32>()}; [vector<f32> mut] nyV{vector<f32>()}; [vector<f32> mut] nzV{vector<f32>()}
+  for([i32 mut] i{0}; i < numPixels; ++i) {
+    [f32] ws{refFilm.weightSum[i]}
+    [f32] invW{if(ws > 0.0f32) { 1.0f32 / ws } else { 0.0f32 }}
+    [f32] nx{refFilm.normalX[i] * invW}; [f32] ny{refFilm.normalY[i] * invW}; [f32] nz{refFilm.normalZ[i] * invW}
+    [f32] nl{/std/math/sqrt(nx * nx + ny * ny + nz * nz)}
+    [f32] invN{if(nl > 1.0e-6f32) { 1.0f32 / nl } else { 0.0f32 }}
+    nxV.push(nx * invN); nyV.push(ny * invN); nzV.push(nz * invN)
+  }
+  [vector<f32>] inRV{acc.r}; [vector<f32>] inGV{acc.g}; [vector<f32>] inBV{acc.b}; [vector<f32>] dV{refFilm.primaryDepth}
+  [Buffer<f32>] bufR0{/std/gpu/upload(inRV)}; [Buffer<f32>] bufG0{/std/gpu/upload(inGV)}; [Buffer<f32>] bufB0{/std/gpu/upload(inBV)}
+  [Buffer<f32>] bufR1{/std/gpu/buffer<f32>(numPixels)}; [Buffer<f32>] bufG1{/std/gpu/buffer<f32>(numPixels)}; [Buffer<f32>] bufB1{/std/gpu/buffer<f32>(numPixels)}
+  [Buffer<f32>] nrmX{/std/gpu/upload(nxV)}; [Buffer<f32>] nrmY{/std/gpu/upload(nyV)}; [Buffer<f32>] nrmZ{/std/gpu/upload(nzV)}
+  [Buffer<f32>] depthB{/std/gpu/upload(dV)}
+  [i32 mut] stepW{1}
+  for([i32 mut] p{0}; p < passes; ++p) {
+    [i32] odd{p - (p / 2) * 2}
+    if(odd == 0) {
+      /std/gpu/dispatch(/gpu_atrous_arealight_caustic_pass, numPixels, 1, 1,
+        bufR0, bufG0, bufB0, nrmX, nrmY, nrmZ, depthB, bufR1, bufG1, bufB1, refFilm.width, refFilm.height, stepW)
+    } else {
+      /std/gpu/dispatch(/gpu_atrous_arealight_caustic_pass, numPixels, 1, 1,
+        bufR1, bufG1, bufB1, nrmX, nrmY, nrmZ, depthB, bufR0, bufG0, bufB0, refFilm.width, refFilm.height, stepW)
+    }
+    stepW = stepW * 2
+  }
+  [i32] outOdd{passes - (passes / 2) * 2}
+  [vector<f32> mut] resR{vector<f32>()}; [vector<f32> mut] resG{vector<f32>()}; [vector<f32> mut] resB{vector<f32>()}
+  if(outOdd == 1) {
+    resR = /std/gpu/readback_vector(bufR1); resG = /std/gpu/readback_vector(bufG1); resB = /std/gpu/readback_vector(bufB1)
+  } else {
+    resR = /std/gpu/readback_vector(bufR0); resG = /std/gpu/readback_vector(bufG0); resB = /std/gpu/readback_vector(bufB0)
+  }
+  for([i32 mut] i{0}; i < numPixels; ++i) {
+    acc.r[i] = resR[i]
+    acc.g[i] = resG[i]
+    acc.b[i] = resB[i]
+  }
+}
+
+// Kernel 5: Fused 100% GPU-resident 5-bucket merge + Adaptive G-MoN + AOV normalization.
+// Reads the 5 raw filmAccumF32 buffers (21 * numPixels each) directly without CPU round-trips.
+[compute workgroup_size(64, 1, 1)]
+/gpu_gmon_merge_and_resolve_5(
+  [Buffer<f32>] a0, [Buffer<f32>] a1, [Buffer<f32>] a2, [Buffer<f32>] a3, [Buffer<f32>] a4,
+  [Buffer<f32>] outR, [Buffer<f32>] outG, [Buffer<f32>] outB, [Buffer<f32>] outW,
+  [Buffer<f32>] outAlbR, [Buffer<f32>] outAlbG, [Buffer<f32>] outAlbB,
+  [Buffer<f32>] outNrmX, [Buffer<f32>] outNrmY, [Buffer<f32>] outNrmZ,
+  [Buffer<f32>] outDepth, [Buffer<f32>] outVar, [Buffer<f32>] outCnt,
+  [i32] numPixels
+) {
+  [i32] gid{/std/gpu/global_id_x()}
+  if(gid >= numPixels) { return() }
+  [f32] w0{/std/gpu/buffer_load(a0, 3 * numPixels + gid)}
+  [f32] w1{/std/gpu/buffer_load(a1, 3 * numPixels + gid)}
+  [f32] w2{/std/gpu/buffer_load(a2, 3 * numPixels + gid)}
+  [f32] w3{/std/gpu/buffer_load(a3, 3 * numPixels + gid)}
+  [f32] w4{/std/gpu/buffer_load(a4, 3 * numPixels + gid)}
+  [f32] sumW{w0 + w1 + w2 + w3 + w4}
+  /std/gpu/buffer_store(outW, gid, sumW)
+  if(sumW <= 1.0e-8f32) {
+    /std/gpu/buffer_store(outR, gid, 0.0f32); /std/gpu/buffer_store(outG, gid, 0.0f32); /std/gpu/buffer_store(outB, gid, 0.0f32)
+    /std/gpu/buffer_store(outAlbR, gid, 0.0f32); /std/gpu/buffer_store(outAlbG, gid, 0.0f32); /std/gpu/buffer_store(outAlbB, gid, 0.0f32)
+    /std/gpu/buffer_store(outNrmX, gid, 0.0f32); /std/gpu/buffer_store(outNrmY, gid, 0.0f32); /std/gpu/buffer_store(outNrmZ, gid, 0.0f32)
+    /std/gpu/buffer_store(outDepth, gid, 1.0e20f32)
+    /std/gpu/buffer_store(outVar, gid, 0.0f32); /std/gpu/buffer_store(outCnt, gid, 0.0f32)
+    return()
+  }
+
+  [f32] sr0{/std/gpu/buffer_load(a0, 0 * numPixels + gid)}; [f32] sg0{/std/gpu/buffer_load(a0, 1 * numPixels + gid)}; [f32] sb0{/std/gpu/buffer_load(a0, 2 * numPixels + gid)}
+  [f32] sr1{/std/gpu/buffer_load(a1, 0 * numPixels + gid)}; [f32] sg1{/std/gpu/buffer_load(a1, 1 * numPixels + gid)}; [f32] sb1{/std/gpu/buffer_load(a1, 2 * numPixels + gid)}
+  [f32] sr2{/std/gpu/buffer_load(a2, 0 * numPixels + gid)}; [f32] sg2{/std/gpu/buffer_load(a2, 1 * numPixels + gid)}; [f32] sb2{/std/gpu/buffer_load(a2, 2 * numPixels + gid)}
+  [f32] sr3{/std/gpu/buffer_load(a3, 0 * numPixels + gid)}; [f32] sg3{/std/gpu/buffer_load(a3, 1 * numPixels + gid)}; [f32] sb3{/std/gpu/buffer_load(a3, 2 * numPixels + gid)}
+  [f32] sr4{/std/gpu/buffer_load(a4, 0 * numPixels + gid)}; [f32] sg4{/std/gpu/buffer_load(a4, 1 * numPixels + gid)}; [f32] sb4{/std/gpu/buffer_load(a4, 2 * numPixels + gid)}
+
+  [f32] invSumW{1.0f32 / sumW}
+  [f32] meanR{(sr0 + sr1 + sr2 + sr3 + sr4) * invSumW}
+  [f32] meanG{(sg0 + sg1 + sg2 + sg3 + sg4) * invSumW}
+  [f32] meanB{(sb0 + sb1 + sb2 + sb3 + sb4) * invSumW}
+
+  [f32] iw0{1.0f32 / /std/gpu/max(1.0e-6f32, w0)}; [f32] iw1{1.0f32 / /std/gpu/max(1.0e-6f32, w1)}
+  [f32] iw2{1.0f32 / /std/gpu/max(1.0e-6f32, w2)}; [f32] iw3{1.0f32 / /std/gpu/max(1.0e-6f32, w3)}
+  [f32] iw4{1.0f32 / /std/gpu/max(1.0e-6f32, w4)}
+  [f32 mut] r0{sr0 * iw0}; [f32 mut] g0{sg0 * iw0}; [f32 mut] b0{sb0 * iw0}
+  [f32 mut] r1{sr1 * iw1}; [f32 mut] g1{sg1 * iw1}; [f32 mut] b1{sb1 * iw1}
+  [f32 mut] r2{sr2 * iw2}; [f32 mut] g2{sg2 * iw2}; [f32 mut] b2{sb2 * iw2}
+  [f32 mut] r3{sr3 * iw3}; [f32 mut] g3{sg3 * iw3}; [f32 mut] b3{sb3 * iw3}
+  [f32 mut] r4{sr4 * iw4}; [f32 mut] g4{sg4 * iw4}; [f32 mut] b4{sb4 * iw4}
+  [f32 mut] y0{0.2722287f32 * r0 + 0.6740818f32 * g0 + 0.0536895f32 * b0}
+  [f32 mut] y1{0.2722287f32 * r1 + 0.6740818f32 * g1 + 0.0536895f32 * b1}
+  [f32 mut] y2{0.2722287f32 * r2 + 0.6740818f32 * g2 + 0.0536895f32 * b2}
+  [f32 mut] y3{0.2722287f32 * r3 + 0.6740818f32 * g3 + 0.0536895f32 * b3}
+  [f32 mut] y4{0.2722287f32 * r4 + 0.6740818f32 * g4 + 0.0536895f32 * b4}
+
+  [f32 mut] ty{0.0f32}; [f32 mut] tr{0.0f32}; [f32 mut] tg{0.0f32}; [f32 mut] tb{0.0f32}
+  if(y0 > y1) { ty = y0; y0 = y1; y1 = ty; tr = r0; r0 = r1; r1 = tr; tg = g0; g0 = g1; g1 = tg; tb = b0; b0 = b1; b1 = tb }
+  if(y3 > y4) { ty = y3; y3 = y4; y4 = ty; tr = r3; r3 = r4; r4 = tr; tg = g3; g3 = g4; g4 = tg; tb = b3; b3 = b4; b4 = tb }
+  if(y2 > y4) { ty = y2; y2 = y4; y4 = ty; tr = r2; r2 = r4; r4 = tr; tg = g2; g2 = g4; g4 = tg; tb = b2; b2 = b4; b4 = tb }
+  if(y2 > y3) { ty = y2; y2 = y3; y3 = ty; tr = r2; r2 = r3; r3 = tr; tg = g2; g2 = g3; g3 = tg; tb = b2; b2 = b3; b3 = tb }
+  if(y1 > y4) { ty = y1; y1 = y4; y4 = ty; tr = r1; r1 = r4; r4 = tr; tg = g1; g1 = g4; g4 = tg; tb = b1; b1 = b4; b4 = tb }
+  if(y0 > y3) { ty = y0; y0 = y3; y3 = ty; tr = r0; r0 = r3; r3 = tr; tg = g0; g0 = g3; g3 = tg; tb = b0; b0 = b3; b3 = tb }
+  if(y0 > y2) { ty = y0; y0 = y2; y2 = ty; tr = r0; r0 = r2; r2 = tr; tg = g0; g0 = g2; g2 = tg; tb = b0; b0 = b2; b2 = tb }
+  if(y1 > y3) { ty = y1; y1 = y3; y3 = ty; tr = r1; r1 = r3; r3 = tr; tg = g1; g1 = g3; g3 = tg; tb = b1; b1 = b3; b3 = tb }
+  if(y1 > y2) { ty = y1; y1 = y2; y2 = ty; tr = r1; r1 = r2; r2 = tr; tg = g1; g1 = g2; g2 = tg; tb = b1; b1 = b2; b2 = tb }
+
+  [f32] momR{(r1 + r2 + r3) * 0.33333334f32}
+  [f32] momG{(g1 + g2 + g3) * 0.33333334f32}
+  [f32] momB{(b1 + b2 + b3) * 0.33333334f32}
+  [f32] sumY{y0 + y1 + y2 + y3 + y4}
+  [f32 mut] gini{0.0f32}
+  if(sumY > 1.0e-6f32) {
+    gini = (-4.0f32 * y0 - 2.0f32 * y1 + 2.0f32 * y3 + 4.0f32 * y4) / (5.0f32 * sumY)
+  }
+  [f32] alpha{gwf_clamp((gini - 0.22f32) / 0.30f32, 0.0f32, 1.0f32)}
+  /std/gpu/buffer_store(outR, gid, meanR * (1.0f32 - alpha) + momR * alpha)
+  /std/gpu/buffer_store(outG, gid, meanG * (1.0f32 - alpha) + momG * alpha)
+  /std/gpu/buffer_store(outB, gid, meanB * (1.0f32 - alpha) + momB * alpha)
+
+  // Normalized albedo & unit normal.
+  /std/gpu/buffer_store(outAlbR, gid, (/std/gpu/buffer_load(a0, 7 * numPixels + gid) + /std/gpu/buffer_load(a1, 7 * numPixels + gid) + /std/gpu/buffer_load(a2, 7 * numPixels + gid) + /std/gpu/buffer_load(a3, 7 * numPixels + gid) + /std/gpu/buffer_load(a4, 7 * numPixels + gid)) * invSumW)
+  /std/gpu/buffer_store(outAlbG, gid, (/std/gpu/buffer_load(a0, 8 * numPixels + gid) + /std/gpu/buffer_load(a1, 8 * numPixels + gid) + /std/gpu/buffer_load(a2, 8 * numPixels + gid) + /std/gpu/buffer_load(a3, 8 * numPixels + gid) + /std/gpu/buffer_load(a4, 8 * numPixels + gid)) * invSumW)
+  /std/gpu/buffer_store(outAlbB, gid, (/std/gpu/buffer_load(a0, 9 * numPixels + gid) + /std/gpu/buffer_load(a1, 9 * numPixels + gid) + /std/gpu/buffer_load(a2, 9 * numPixels + gid) + /std/gpu/buffer_load(a3, 9 * numPixels + gid) + /std/gpu/buffer_load(a4, 9 * numPixels + gid)) * invSumW)
+  [f32] nx{(/std/gpu/buffer_load(a0, 10 * numPixels + gid) + /std/gpu/buffer_load(a1, 10 * numPixels + gid) + /std/gpu/buffer_load(a2, 10 * numPixels + gid) + /std/gpu/buffer_load(a3, 10 * numPixels + gid) + /std/gpu/buffer_load(a4, 10 * numPixels + gid)) * invSumW}
+  [f32] ny{(/std/gpu/buffer_load(a0, 11 * numPixels + gid) + /std/gpu/buffer_load(a1, 11 * numPixels + gid) + /std/gpu/buffer_load(a2, 11 * numPixels + gid) + /std/gpu/buffer_load(a3, 11 * numPixels + gid) + /std/gpu/buffer_load(a4, 11 * numPixels + gid)) * invSumW}
+  [f32] nz{(/std/gpu/buffer_load(a0, 12 * numPixels + gid) + /std/gpu/buffer_load(a1, 12 * numPixels + gid) + /std/gpu/buffer_load(a2, 12 * numPixels + gid) + /std/gpu/buffer_load(a3, 12 * numPixels + gid) + /std/gpu/buffer_load(a4, 12 * numPixels + gid)) * invSumW}
+  [f32] nLen{gwf_sqrt(nx * nx + ny * ny + nz * nz)}
+  [f32] invN{if(nLen > 1.0e-6f32) { 1.0f32 / nLen } else { 0.0f32 }}
+  /std/gpu/buffer_store(outNrmX, gid, nx * invN); /std/gpu/buffer_store(outNrmY, gid, ny * invN); /std/gpu/buffer_store(outNrmZ, gid, nz * invN)
+
+  // Min primaryDepth across the 5 buckets.
+  [f32 mut] minD{1.0e20f32}
+  [f32] d0{/std/gpu/buffer_load(a0, 20 * numPixels + gid)}; if(d0 > 0.0f32 && d0 < minD) { minD = d0 }
+  [f32] d1{/std/gpu/buffer_load(a1, 20 * numPixels + gid)}; if(d1 > 0.0f32 && d1 < minD) { minD = d1 }
+  [f32] d2{/std/gpu/buffer_load(a2, 20 * numPixels + gid)}; if(d2 > 0.0f32 && d2 < minD) { minD = d2 }
+  [f32] d3{/std/gpu/buffer_load(a3, 20 * numPixels + gid)}; if(d3 > 0.0f32 && d3 < minD) { minD = d3 }
+  [f32] d4{/std/gpu/buffer_load(a4, 20 * numPixels + gid)}; if(d4 > 0.0f32 && d4 < minD) { minD = d4 }
+  /std/gpu/buffer_store(outDepth, gid, minD)
+
+  // Parallel Chan's Welford variance merge across the 5 buckets.
+  [f32 mut] nA{/std/gpu/buffer_load(a0, 16 * numPixels + gid)}
+  [f32 mut] mA{/std/gpu/buffer_load(a0, 17 * numPixels + gid)}
+  [f32 mut] m2A{/std/gpu/buffer_load(a0, 18 * numPixels + gid)}
+  [f32] n1{/std/gpu/buffer_load(a1, 16 * numPixels + gid)}; if(n1 > 0.0f32) { [f32] nAB{nA + n1}; [f32] del{/std/gpu/buffer_load(a1, 17 * numPixels + gid) - mA}; m2A = m2A + /std/gpu/buffer_load(a1, 18 * numPixels + gid) + del * del * (nA * n1 / nAB); mA = mA + del * (n1 / nAB); nA = nAB }
+  [f32] n2{/std/gpu/buffer_load(a2, 16 * numPixels + gid)}; if(n2 > 0.0f32) { [f32] nAB{nA + n2}; [f32] del{/std/gpu/buffer_load(a2, 17 * numPixels + gid) - mA}; m2A = m2A + /std/gpu/buffer_load(a2, 18 * numPixels + gid) + del * del * (nA * n2 / nAB); mA = mA + del * (n2 / nAB); nA = nAB }
+  [f32] n3{/std/gpu/buffer_load(a3, 16 * numPixels + gid)}; if(n3 > 0.0f32) { [f32] nAB{nA + n3}; [f32] del{/std/gpu/buffer_load(a3, 17 * numPixels + gid) - mA}; m2A = m2A + /std/gpu/buffer_load(a3, 18 * numPixels + gid) + del * del * (nA * n3 / nAB); mA = mA + del * (n3 / nAB); nA = nAB }
+  [f32] n4{/std/gpu/buffer_load(a4, 16 * numPixels + gid)}; if(n4 > 0.0f32) { [f32] nAB{nA + n4}; [f32] del{/std/gpu/buffer_load(a4, 17 * numPixels + gid) - mA}; m2A = m2A + /std/gpu/buffer_load(a4, 18 * numPixels + gid) + del * del * (nA * n4 / nAB); mA = mA + del * (n4 / nAB); nA = nAB }
+  /std/gpu/buffer_store(outCnt, gid, nA)
+  /std/gpu/buffer_store(outVar, gid, if(nA > 1.0f32) { m2A / (nA - 1.0f32) } else { 0.0f32 })
+}
+
+// Host entry: 100% GPU-resident 5-bucket camera + G-MoN + A-Trous pipeline.
+// Eliminates 5 intermediate film_new() allocations, 157.5M-float GPU->CPU readbacks, and CPU film_merge().
+[public return<RenderFilm> effects(heap_alloc, gpu_dispatch)]
+render_scene_gpu_gmon_filtered(
+  [RenderScene] sc, [GpuScene] gpuSc, [RenderConfig] cfg,
+  [bool] forwardCausticsActive, [i32] aovPasses
+) {
+  [i32] totalSpp{/std/math/max(1, cfg.spp)}
+  [bool] useHwRt{/std/gpu/has_raytracing() && gpuSc.hwTriCount > 0}
+  if(totalSpp < 10 || !useHwRt || cfg.width <= 0 || cfg.height <= 0) {
+    [RenderFilm mut] fallback{render_scene_gpu_gmon(sc, gpuSc, cfg, forwardCausticsActive)}
+    gpu_filter_camera_film_aov(fallback, aovPasses)
+    return(fallback)
+  }
+
+  [i32 mut] x0{0}; [i32 mut] y0{0}; [i32 mut] x1{cfg.width - 1}; [i32 mut] y1{cfg.height - 1}
+  if(cfg.useRegion) {
+    x0 = /std/math/clamp(cfg.regX0, 0, cfg.width - 1); y0 = /std/math/clamp(cfg.regY0, 0, cfg.height - 1)
+    x1 = /std/math/clamp(cfg.regX1, x0, cfg.width - 1); y1 = /std/math/clamp(cfg.regY1, y0, cfg.height - 1)
+  }
+  [i32] regW{x1 - x0 + 1}; [i32] regH{y1 - y0 + 1}
+  [i32] tilesX{(regW + 7) / 8}; [i32] tilesY{(regH + 7) / 8}
+  [i32] numPaths{tilesX * tilesY * 64}
+  [i32] numPixels{cfg.width * cfg.height}; [i32] maxB{/std/math/max(1, cfg.maxBounces)}
+  [i32] seedI32{convert<i32>(cfg.baseSeed - (cfg.baseSeed / 2147483646u64) * 2147483646u64)}
+  [i32] suppressC{if(forwardCausticsActive) { 1 } else { 0 }}
+
+  [vector<f32>] ifV{gpuSc.instF32}; [vector<f32>] tfV{gpuSc.triF32}; [vector<i32>] tiV{gpuSc.triI32}
+  [vector<f32>] mfV{gpuSc.matF32}; [vector<i32>] miV{gpuSc.matI32}; [vector<f32>] lfV{gpuSc.lightF32}; [vector<i32>] liV{gpuSc.lightI32}
+  [vector<f32>] gfV{gpuSc.globalsF32}; [vector<f32>] efV{gpuSc.envF32}; [vector<f32>] hvV{gpuSc.hwTriVertsF32}; [vector<i32>] hmV{gpuSc.hwTriMapI32}
+  [Buffer<f32>] instF32{/std/gpu/upload(ifV)}; [Buffer<f32>] triF32{/std/gpu/upload(tfV)}; [Buffer<i32>] triI32{/std/gpu/upload(tiV)}
+  [Buffer<f32>] matF32{/std/gpu/upload(mfV)}; [Buffer<i32>] matI32{/std/gpu/upload(miV)}; [Buffer<f32>] lightF32{/std/gpu/upload(lfV)}; [vector<f32>] dummyEnv{efV}
+  [Buffer<i32>] lightI32{/std/gpu/upload(liV)}; [Buffer<f32>] envF32{/std/gpu/upload(dummyEnv)}
+  [Buffer<f32>] globalsF32{/std/gpu/upload(gfV)}; [Buffer<f32>] hwTriVertsF32{/std/gpu/upload(hvV)}; [Buffer<i32>] hwTriMapI32{/std/gpu/upload(hmV)}
+
+  [Buffer<f32>] pathF32{/std/gpu/buffer<f32>(51 * numPaths)}
+  [Buffer<i32>] pathI32{/std/gpu/buffer<i32>(21 * numPaths)}
+  [Buffer<f32>] hitF32{/std/gpu/buffer<f32>(13 * numPaths)}
+  [Buffer<f32>] shadowF32{/std/gpu/buffer<f32>(12 * numPaths)}
+  [Buffer<i32>] bvhStackIdx{/std/gpu/buffer<i32>(numPaths)}
+  [Buffer<f32>] bvhStackT{/std/gpu/buffer<f32>(3 * numPaths)}
+
+  [Buffer<f32>] acc0{/std/gpu/buffer<f32>(21 * numPixels)}
+  [Buffer<f32>] acc1{/std/gpu/buffer<f32>(21 * numPixels)}
+  [Buffer<f32>] acc2{/std/gpu/buffer<f32>(21 * numPixels)}
+  [Buffer<f32>] acc3{/std/gpu/buffer<f32>(21 * numPixels)}
+  [Buffer<f32>] acc4{/std/gpu/buffer<f32>(21 * numPixels)}
+
+  [i32] base{totalSpp / 5}; [i32] rem{totalSpp - base * 5}
+  [i32 mut] sppCursor{0}
+  for([i32 mut] bucket{0}; bucket < 5; ++bucket) {
+    [i32] bCount{base + (if(rem > bucket) { 1 } else { 0 })}
+    for([i32 mut] s{0}; s < bCount; ++s) {
+      [i32] sampleIdx{sppCursor + s}
+      /std/gpu/dispatch(/gpu_wf_raygen, numPaths, 1, 1, globalsF32, pathF32, pathI32, numPaths, x0, y0, regW, regH, tilesX, cfg.width, cfg.height, sampleIdx, seedI32)
+      for([i32 mut] d{0}; d < maxB; ++d) {
+        /std/gpu/dispatch(/gpu_wf_trace_and_prep_hw, numPaths, 1, 1, hwTriVertsF32, hwTriMapI32, triF32, triI32, instF32, matF32, matI32, lightF32, lightI32, globalsF32, envF32, pathF32, pathI32, hitF32, bvhStackIdx, bvhStackT, numPaths, gpuSc.hwTriCount, gpuSc.matCount, gpuSc.lightCount, suppressC)
+        /std/gpu/dispatch(/gpu_wf_shade_glass, numPaths, 1, 1, matF32, matI32, pathF32, pathI32, hitF32, numPaths, sampleIdx, seedI32)
+        /std/gpu/dispatch(/gpu_wf_shade_opaque, numPaths, 1, 1, matF32, lightF32, globalsF32, envF32, pathF32, pathI32, hitF32, shadowF32, numPaths, gpuSc.lightCount, sampleIdx, seedI32)
+        /std/gpu/dispatch(/gpu_wf_shadow_hw, numPaths, 1, 1, hwTriVertsF32, hwTriMapI32, triI32, matF32, matI32, pathF32, shadowF32, bvhStackIdx, bvhStackT, numPaths, gpuSc.hwTriCount, gpuSc.matCount)
+      }
+      if(bucket == 0) { /std/gpu/dispatch(/gpu_wf_accumulate_film, numPaths, 1, 1, globalsF32, pathF32, pathI32, acc0, numPaths, cfg.width, numPixels) }
+      else { if(bucket == 1) { /std/gpu/dispatch(/gpu_wf_accumulate_film, numPaths, 1, 1, globalsF32, pathF32, pathI32, acc1, numPaths, cfg.width, numPixels) }
+      else { if(bucket == 2) { /std/gpu/dispatch(/gpu_wf_accumulate_film, numPaths, 1, 1, globalsF32, pathF32, pathI32, acc2, numPaths, cfg.width, numPixels) }
+      else { if(bucket == 3) { /std/gpu/dispatch(/gpu_wf_accumulate_film, numPaths, 1, 1, globalsF32, pathF32, pathI32, acc3, numPaths, cfg.width, numPixels) }
+      else { /std/gpu/dispatch(/gpu_wf_accumulate_film, numPaths, 1, 1, globalsF32, pathF32, pathI32, acc4, numPaths, cfg.width, numPixels) } } } }
+    }
+    sppCursor = sppCursor + bCount
+  }
+
+  [Buffer<f32>] bufR0{/std/gpu/buffer<f32>(numPixels)}; [Buffer<f32>] bufG0{/std/gpu/buffer<f32>(numPixels)}; [Buffer<f32>] bufB0{/std/gpu/buffer<f32>(numPixels)}
+  [Buffer<f32>] bufR1{/std/gpu/buffer<f32>(numPixels)}; [Buffer<f32>] bufG1{/std/gpu/buffer<f32>(numPixels)}; [Buffer<f32>] bufB1{/std/gpu/buffer<f32>(numPixels)}
+  [Buffer<f32>] outW{/std/gpu/buffer<f32>(numPixels)}
+  [Buffer<f32>] albR{/std/gpu/buffer<f32>(numPixels)}; [Buffer<f32>] albG{/std/gpu/buffer<f32>(numPixels)}; [Buffer<f32>] albB{/std/gpu/buffer<f32>(numPixels)}
+  [Buffer<f32>] nrmX{/std/gpu/buffer<f32>(numPixels)}; [Buffer<f32>] nrmY{/std/gpu/buffer<f32>(numPixels)}; [Buffer<f32>] nrmZ{/std/gpu/buffer<f32>(numPixels)}
+  [Buffer<f32>] depthB{/std/gpu/buffer<f32>(numPixels)}; [Buffer<f32>] varB{/std/gpu/buffer<f32>(numPixels)}; [Buffer<f32>] cntB{/std/gpu/buffer<f32>(numPixels)}
+
+  /std/gpu/dispatch(/gpu_gmon_merge_and_resolve_5, numPixels, 1, 1,
+    acc0, acc1, acc2, acc3, acc4,
+    bufR0, bufG0, bufB0, outW,
+    albR, albG, albB, nrmX, nrmY, nrmZ, depthB, varB, cntB, numPixels)
+
+  [i32 mut] stepW{1}
+  for([i32 mut] p{0}; p < aovPasses; ++p) {
+    [i32] odd{p - (p / 2) * 2}
+    if(odd == 0) {
+      /std/gpu/dispatch(/gpu_atrous_aov_pass, numPixels, 1, 1,
+        bufR0, bufG0, bufB0, albR, albG, albB, nrmX, nrmY, nrmZ, depthB, varB, cntB,
+        bufR1, bufG1, bufB1, cfg.width, cfg.height, stepW)
+    } else {
+      /std/gpu/dispatch(/gpu_atrous_aov_pass, numPixels, 1, 1,
+        bufR1, bufG1, bufB1, albR, albG, albB, nrmX, nrmY, nrmZ, depthB, varB, cntB,
+        bufR0, bufG0, bufB0, cfg.width, cfg.height, stepW)
+    }
+    stepW = stepW * 2
+  }
+  [i32] outOdd{aovPasses - (aovPasses / 2) * 2}
+  [vector<f32> mut] resR{vector<f32>()}; [vector<f32> mut] resG{vector<f32>()}; [vector<f32> mut] resB{vector<f32>()}
+  if(outOdd == 1) {
+    resR = /std/gpu/readback_vector(bufR1); resG = /std/gpu/readback_vector(bufG1); resB = /std/gpu/readback_vector(bufB1)
+  } else {
+    resR = /std/gpu/readback_vector(bufR0); resG = /std/gpu/readback_vector(bufG0); resB = /std/gpu/readback_vector(bufB0)
+  }
+  [vector<f32>] resW{/std/gpu/readback_vector(outW)}
+  [vector<f32>] resNX{/std/gpu/readback_vector(nrmX)}; [vector<f32>] resNY{/std/gpu/readback_vector(nrmY)}; [vector<f32>] resNZ{/std/gpu/readback_vector(nrmZ)}
+  [vector<f32>] resD{/std/gpu/readback_vector(depthB)}
+
+  [RenderFilm mut] film{film_new(cfg.width, cfg.height)}
+  for([i32 mut] i{0}; i < numPixels; ++i) {
+    [f32] w{resW[i]}
+    if(w > 0.0f32) {
+      film.weightSum[i] = w
+      film.rgbR[i] = resR[i] * w; film.rgbG[i] = resG[i] * w; film.rgbB[i] = resB[i] * w
+      film.normalX[i] = resNX[i] * w; film.normalY[i] = resNY[i] * w; film.normalZ[i] = resNZ[i] * w
+      film.primaryDepth[i] = resD[i]
+    }
+  }
+  return(film)
+}

@@ -1,0 +1,808 @@
+// PRISM Physical Glass & Nested Dielectrics:
+// - Exact unpolarized dielectric Fresnel (including TIR) and Snell refraction
+// - Walter et al. (EGSR 2007) rough GGX dielectric BSDF with Heitz (JCGT 2018) VNDF sampling
+// - Turquin (2019) / Smith multiple-scattering energy compensation
+// - Thin-walled architectural glass vs. solid volumetric glass
+// - Schmidt-Budge (2002) priority-based nested dielectric stack (up to 8 entries)
+// - Beer-Lambert spectral absorption and hero-wavelength collapse on Sellmeier dispersion
+//
+// Pure domain module (zero /std/ui/* or FFI imports) so primec --test runs on the VM.
+import /std/math/*
+import /std/simd/*
+import<"../math/mat4.prime">
+import<"spectrum.prime">
+
+[private return<f32> effects(none)]
+dielectric_pi() { return(3.14159265359) }
+
+[private return<f32> effects(none)]
+dielectric_inv_pi() { return(0.31830988618) }
+
+// ---------------------------------------------------------------------------
+// Core Types
+// ---------------------------------------------------------------------------
+
+[public enum]
+TransportMode() {
+  radiance = 0i32
+  importance
+}
+
+[public struct]
+RefractResult() {
+  [public Vec3] dir{Vec3{0.0, 0.0, 0.0}}
+  [public bool] valid{false}
+}
+
+[public struct]
+DielectricEval() {
+  [public f32] f{0.0}
+  [public f32] pdf{0.0}
+  [public bool] isTransmission{false}
+}
+
+[public struct]
+DielectricSample() {
+  [public Vec3] wi{Vec3{0.0, 0.0, 0.0}}
+  [public f32] f{0.0}
+  [public f32] pdf{0.0}
+  [public bool] isTransmission{false}
+  [public bool] isDelta{false}
+  [public f32] etaI{1.0}
+  [public f32] etaT{1.0}
+  [public bool] valid{false}
+}
+
+[public struct]
+DielectricDispersiveSample() {
+  [public DielectricSample] sample{DielectricSample{}}
+  [public HeroWavelengths] hw{HeroWavelengths{}}
+  [public f32] iorI{1.0}
+  [public f32] iorT{1.0}
+  [public bool] collapsed{false}
+}
+
+// ---------------------------------------------------------------------------
+// Exact Dielectric Fresnel, Snell Refraction & Adjoint Scaling
+// ---------------------------------------------------------------------------
+
+// Exact unpolarized dielectric Fresnel reflectance for relative IOR eta = etaT / etaI.
+// Handles negative cosThetaI (exiting media) by flipping cosine and inverting eta,
+// and returns 1.0 on Total Internal Reflection (TIR).
+[public return<f32> effects(none)]
+fresnel_dielectric([f32] cosThetaI, [f32] eta) {
+  [f32 mut] cosI{/std/math/clamp(cosThetaI, -1.0, 1.0)}
+  [f32 mut] etaRel{eta}
+  if(etaRel <= 1.0e-6) {
+    return(1.0)
+  }
+  if(cosI < 0.0) {
+    cosI = -cosI
+    etaRel = 1.0 / etaRel
+  }
+  [f32] sin2ThetaI{/std/math/max(0.0, 1.0 - cosI * cosI)}
+  [f32] sin2ThetaT{sin2ThetaI / (etaRel * etaRel)}
+  if(sin2ThetaT >= 1.0) {
+    return(1.0)
+  }
+  [f32] cosT{math_sqrt(/std/math/max(0.0, 1.0 - sin2ThetaT))}
+  [f32] rParl{(etaRel * cosI - cosT) / (etaRel * cosI + cosT)}
+  [f32] rPerp{(cosI - etaRel * cosT) / (cosI + etaRel * cosT)}
+  return(0.5 * (rParl * rParl + rPerp * rPerp))
+}
+
+// Thin-walled architectural glass reflectance accounting for infinite internal bounces:
+//   R_thin = R + T^2 * R / (1 - R^2) = 2R / (1 + R)
+[public return<f32> effects(none)]
+fresnel_thin_walled([f32] cosThetaI, [f32] eta) {
+  [f32] r{fresnel_dielectric(cosThetaI, eta)}
+  if(r >= 1.0) {
+    return(1.0)
+  }
+  [f32] t{1.0 - r}
+  [f32] denom{/std/math/max(1.0e-6, 1.0 - r * r)}
+  return(/std/math/clamp(r + (t * t * r) / denom, 0.0, 1.0))
+}
+
+// Exact Snell refraction with explicit validity flag.
+// `wi` points away from the surface, `n` is in the same hemisphere as `wi`,
+// and `eta = etaI / etaT` (incident IOR over transmitted IOR).
+[public return<RefractResult> effects(none)]
+refract_dir_checked([Vec3] wi, [Vec3] n, [f32] eta) {
+  [f32] cosThetaI{wi.dot(n)}
+  [f32] sin2ThetaI{/std/math/max(0.0, 1.0 - cosThetaI * cosThetaI)}
+  [f32] sin2ThetaT{eta * eta * sin2ThetaI}
+  if(sin2ThetaT >= 1.0) {
+    return(RefractResult{[dir] Vec3{0.0, 0.0, 0.0}, [valid] false})
+  }
+  [f32] cosThetaT{math_sqrt(/std/math/max(0.0, 1.0 - sin2ThetaT))}
+  [Vec3] wt{wi.mulScalar(-eta).add(n.mulScalar(eta * cosThetaI - cosThetaT))}
+  return(RefractResult{[dir] vec3_normalize(wt), [valid] true})
+}
+
+// Exact Snell refraction returning zero vector on TIR.
+// `eta = etaI / etaT`.
+[public return<Vec3> effects(none)]
+refract_dir([Vec3] wi, [Vec3] n, [f32] eta) {
+  [RefractResult] res{refract_dir_checked(wi, n, eta)}
+  return(res.dir)
+}
+
+// Non-symmetric adjoint radiance scaling factor across a refractive interface.
+// Scales by (etaI / etaT)^2 for camera rays (TransportMode.radiance) and 1.0 for importance.
+[public return<f32> effects(none)]
+radiance_scale([f32] etaI, [f32] etaT, [TransportMode] mode) {
+  if(mode == TransportMode.radiance) {
+    [f32] ratio{etaI / /std/math/max(1.0e-6, etaT)}
+    return(ratio * ratio)
+  }
+  return(1.0)
+}
+
+[private return<Vec3> effects(none)]
+reflect_about([Vec3] wi, [Vec3] n) {
+  return(wi.mulScalar(-1.0).add(n.mulScalar(2.0 * wi.dot(n))))
+}
+
+// ---------------------------------------------------------------------------
+// GGX Microfacet Distribution, Height-Correlated Smith G & Heitz VNDF Sampling
+// ---------------------------------------------------------------------------
+
+[public return<f32> effects(none)]
+ggx_d([Vec3] wh, [f32] alpha) {
+  [f32] a{/std/math/max(1.0e-4, alpha)}
+  [f32] a2{a * a}
+  [f32] cos2{wh.z * wh.z}
+  [f32] denom{cos2 * (a2 - 1.0) + 1.0}
+  return(a2 / /std/math/max(1.0e-12, dielectric_pi() * denom * denom))
+}
+
+[public return<f32> effects(none)]
+ggx_lambda([Vec3] w, [f32] alpha) {
+  [f32] cos2{w.z * w.z}
+  if(cos2 >= 1.0 - 1.0e-12) {
+    return(0.0)
+  }
+  [f32] absTan2{/std/math/max(0.0, 1.0 - cos2) / /std/math/max(1.0e-12, cos2)}
+  [f32] a{/std/math/max(1.0e-4, alpha)}
+  return(0.5 * (math_sqrt(1.0 + a * a * absTan2) - 1.0))
+}
+
+[public return<f32> effects(none)]
+ggx_g1([Vec3] w, [f32] alpha) {
+  return(1.0 / (1.0 + ggx_lambda(w, alpha)))
+}
+
+[public return<f32> effects(none)]
+ggx_g2([Vec3] wo, [Vec3] wi, [f32] alpha) {
+  return(1.0 / (1.0 + ggx_lambda(wo, alpha) + ggx_lambda(wi, alpha)))
+}
+
+// Heitz (JCGT 2018) Sampling the GGX Distribution of Visible Normals (isotropic).
+// Returns microfacet normal wh in the same hemisphere as wo (usually upper hemisphere).
+[public return<Vec3> effects(none)]
+ggx_sample_vndf([Vec3] wo, [f32] alpha, [f32] u1, [f32] u2) {
+  [f32] a{/std/math/max(1.0e-4, alpha)}
+  [f32] signZ{if(wo.z < 0.0) { -1.0 } else { 1.0 }}
+  [Vec3] ve{Vec3{wo.x * signZ, wo.y * signZ, wo.z * signZ}}
+
+  // Transform view direction to hemisphere configuration.
+  [Vec3] vh{vec3_normalize(Vec3{a * ve.x, a * ve.y, ve.z})}
+
+  // Orthonormal basis around vh.
+  [f32] lensq{vh.x * vh.x + vh.y * vh.y}
+  [Vec3 mut] t1{Vec3{1.0, 0.0, 0.0}}
+  if(lensq > 1.0e-10) {
+    [f32] invLen{1.0 / math_sqrt(lensq)}
+    t1 = Vec3{-vh.y * invLen, vh.x * invLen, 0.0}
+  }
+  [Vec3] t2{vh.cross(t1)}
+
+  // Parameterize projected area.
+  [f32] r{math_sqrt(/std/math/clamp(u1, 0.0, 1.0))}
+  [f32] phi{2.0 * dielectric_pi() * u2}
+  [f32] px{r * /std/math/cos(phi)}
+  [f32 mut] py{r * /std/math/sin(phi)}
+  [f32] s{0.5 * (1.0 + vh.z)}
+  py = (1.0 - s) * math_sqrt(/std/math/max(0.0, 1.0 - px * px)) + s * py
+
+  // Reproject onto hemisphere.
+  [f32] pz{math_sqrt(/std/math/max(0.0, 1.0 - px * px - py * py))}
+  [Vec3] nh{t1.mulScalar(px).add(t2.mulScalar(py)).add(vh.mulScalar(pz))}
+
+  // Transform normal back to ellipsoid configuration.
+  [Vec3] ne{vec3_normalize(Vec3{a * nh.x, a * nh.y, /std/math/max(0.0, nh.z)})}
+  return(Vec3{ne.x * signZ, ne.y * signZ, ne.z * signZ})
+}
+
+[public return<f32> effects(none)]
+ggx_vndf_pdf([Vec3] wo, [Vec3] wh, [f32] alpha) {
+  [f32] absCosO{/std/math/abs(wo.z)}
+  if(absCosO <= 1.0e-8) {
+    return(0.0)
+  }
+  return(ggx_g1(wo, alpha) * /std/math/abs(wo.dot(wh)) * ggx_d(wh, alpha) / absCosO)
+}
+
+// ---------------------------------------------------------------------------
+// Turquin (2019) / Smith Multiple-Scattering Energy Compensation
+// ---------------------------------------------------------------------------
+
+// Estimates single-scattering directional albedo E_ss(wo, alpha, eta) for a rough
+// dielectric over the full sphere using a compact deterministic stratified quadrature
+// over the GGX VNDF (zero allocation, immune to LUT storage overhead).
+[public return<f32> effects(none)]
+dielectric_directional_albedo_ess([f32] absCosThetaO, [f32] alpha, [f32] eta) {
+  [f32] a{/std/math/max(1.0e-4, alpha)}
+  if(a <= 0.005) {
+    return(1.0)
+  }
+  [f32] cosO{/std/math/clamp(absCosThetaO, 0.02, 1.0)}
+  [f32] sinO{math_sqrt(/std/math/max(0.0, 1.0 - cosO * cosO))}
+  [Vec3] wo{Vec3{sinO, 0.0, cosO}}
+  [f32] invG1{1.0 / /std/math/max(1.0e-6, ggx_g1(wo, a))}
+  [f32] invEta{1.0 / /std/math/max(1.0e-6, eta)}
+
+  [i32] nU{6}
+  [i32] nV{8}
+  [f32 mut] sum{0.0}
+  [f32] invN{1.0 / convert<f32>(nU * nV)}
+  for([i32 mut] i{0}; i < nU; ++i) {
+    [f32] u1{(convert<f32>(i) + 0.5) / convert<f32>(nU)}
+    for([i32 mut] j{0}; j < nV; ++j) {
+      [f32] u2{(convert<f32>(j) + 0.5) / convert<f32>(nV)}
+      [Vec3] wh{ggx_sample_vndf(wo, a, u1, u2)}
+      [f32] f{fresnel_dielectric(wo.dot(wh), eta)}
+      [Vec3] wiR{reflect_about(wo, wh)}
+      [f32 mut] contrib{0.0}
+      if(wiR.z > 0.0) {
+        contrib = contrib + f * ggx_g2(wo, wiR, a) * invG1
+      }
+      [RefractResult] tr{refract_dir_checked(wo, wh, invEta)}
+      if(tr.valid && tr.dir.z < 0.0) {
+        contrib = contrib + (1.0 - f) * ggx_g2(wo, tr.dir, a) * invG1
+      }
+      sum = sum + contrib
+    }
+  }
+  return(/std/math/clamp(sum * invN, 0.05, 1.0))
+}
+
+// Turquin (2019) multiplicative energy compensation factor 1 / E_ss(wo, alpha, eta)
+// restoring full energy conservation on rough/frosted dielectrics.
+[public return<f32> effects(none)]
+dielectric_multi_scatter_compensate([f32] absCosThetaO, [f32] alpha, [f32] eta) {
+  [f32] ess{dielectric_directional_albedo_ess(absCosThetaO, alpha, eta)}
+  return(1.0 / /std/math/max(0.05, ess))
+}
+
+// ---------------------------------------------------------------------------
+// Walter et al. (EGSR 2007) Rough GGX Dielectric BSDF + Thin-Walled Mode
+// ---------------------------------------------------------------------------
+
+// Resolves incident/transmitted IOR ordering based on hemisphere sign of wo.z.
+// Assumes etaI is the exterior medium (+z side) and etaT is the interior medium (-z side).
+[private return<f32> effects(none)]
+effective_eta_o([f32] woZ, [f32] etaExt, [f32] etaInt) {
+  if(woZ >= 0.0) { return(etaExt) }
+  return(etaInt)
+}
+
+[private return<f32> effects(none)]
+effective_eta_t([f32] woZ, [f32] etaExt, [f32] etaInt) {
+  if(woZ >= 0.0) { return(etaInt) }
+  return(etaExt)
+}
+
+// Evaluates the Walter et al. (2007) rough GGX dielectric BSDF value f and PDF.
+// `etaI` is the medium on the +z side, `etaT` is the medium on the -z side.
+// When `msCompensate > 0.0`, applies Turquin multiplicative energy compensation.
+[public return<DielectricEval> effects(none)]
+eval_rough_dielectric([Vec3] wo, [Vec3] wi, [f32] alpha, [f32] etaI, [f32] etaT,
+                      [bool] thinWalled, [TransportMode] mode, [f32] msCompensate) {
+  [f32] absCosO{/std/math/abs(wo.z)}
+  [f32] absCosI{/std/math/abs(wi.z)}
+  if(absCosO <= 1.0e-8 || absCosI <= 1.0e-8) {
+    return(DielectricEval{})
+  }
+  [f32] a{/std/math/max(1.0e-4, alpha)}
+  if(a <= 0.002) {
+    // Delta distribution: zero density for arbitrary directions.
+    return(DielectricEval{})
+  }
+
+  [bool] sameHemisphere{wo.z * wi.z > 0.0}
+  [f32] etaO{effective_eta_o(wo.z, etaI, etaT)}
+  [f32] etaIn{effective_eta_t(wo.z, etaI, etaT)}
+  [f32] etaRel{if(thinWalled) { etaT / /std/math/max(1.0e-6, etaI) } else { etaIn / /std/math/max(1.0e-6, etaO) }}
+  [f32] comp{if(msCompensate > 0.0) { msCompensate } else { 1.0 }}
+
+  if(sameHemisphere) {
+    [Vec3 mut] wh{vec3_normalize(wi.add(wo))}
+    if(wh.z < 0.0) {
+      wh = wh.mulScalar(-1.0)
+    }
+    [f32] cosOH{/std/math/abs(wo.dot(wh))}
+    if(cosOH <= 1.0e-8) {
+      return(DielectricEval{})
+    }
+    [f32] f{if(thinWalled) { fresnel_thin_walled(cosOH, etaRel) } else { fresnel_dielectric(cosOH, etaRel) }}
+    [f32] d{ggx_d(wh, a)}
+    [f32] g2{ggx_g2(wo, wi, a)}
+    [f32] fVal{comp * (f * d * g2) / /std/math/max(1.0e-8, 4.0 * absCosI * absCosO)}
+    [f32] pdf{f * ggx_vndf_pdf(wo, wh, a) / /std/math/max(1.0e-8, 4.0 * cosOH)}
+    return(DielectricEval{[f] fVal, [pdf] pdf, [isTransmission] false})
+  }
+
+  // Transmission lobe
+  if(thinWalled) {
+    // Flip wi across z=0 to evaluate thin-walled rough transmission identically to reflection.
+    [Vec3] wiFlip{Vec3{wi.x, wi.y, -wi.z}}
+    [Vec3 mut] wh{vec3_normalize(wiFlip.add(wo))}
+    if(wh.z < 0.0) {
+      wh = wh.mulScalar(-1.0)
+    }
+    [f32] cosOH{/std/math/abs(wo.dot(wh))}
+    if(cosOH <= 1.0e-8) {
+      return(DielectricEval{})
+    }
+    [f32] f{fresnel_thin_walled(cosOH, etaRel)}
+    [f32] d{ggx_d(wh, a)}
+    [f32] g2{ggx_g2(wo, wiFlip, a)}
+    [f32] fVal{comp * ((1.0 - f) * d * g2) / /std/math/max(1.0e-8, 4.0 * absCosI * absCosO)}
+    [f32] pdf{(1.0 - f) * ggx_vndf_pdf(wo, wh, a) / /std/math/max(1.0e-8, 4.0 * cosOH)}
+    return(DielectricEval{[f] fVal, [pdf] pdf, [isTransmission] true})
+  }
+
+  // Solid Walter (2007) rough refraction: wh = normalize(etaO * wo + etaIn * wi)
+  [Vec3 mut] wh{vec3_normalize(wo.mulScalar(etaO).add(wi.mulScalar(etaIn)))}
+  if(wh.z < 0.0) {
+    wh = wh.mulScalar(-1.0)
+  }
+  [f32] woDotH{wo.dot(wh)}
+  [f32] wiDotH{wi.dot(wh)}
+  // Invalid configuration if both directions lie on the same side of the microfacet normal.
+  if(woDotH * wiDotH >= 0.0) {
+    return(DielectricEval{})
+  }
+  [f32] f{fresnel_dielectric(/std/math/abs(woDotH), etaRel)}
+  [f32] d{ggx_d(wh, a)}
+  [f32] g2{ggx_g2(wo, wi, a)}
+  [f32] denom{etaO * woDotH + etaIn * wiDotH}
+  [f32] denom2{denom * denom}
+  if(denom2 <= 1.0e-12) {
+    return(DielectricEval{})
+  }
+  [f32] dwhDwi{(etaIn * etaIn * /std/math/abs(wiDotH)) / denom2}
+  [f32] adj{radiance_scale(etaO, etaIn, mode)}
+  [f32] fVal{comp * adj * (1.0 - f) * d * g2 * /std/math/abs(woDotH) * dwhDwi / /std/math/max(1.0e-8, absCosI * absCosO)}
+  [f32] pdf{(1.0 - f) * ggx_vndf_pdf(wo, wh, a) * dwhDwi}
+  return(DielectricEval{[f] fVal, [pdf] pdf, [isTransmission] true})
+}
+
+[public return<f32> effects(none)]
+pdf_rough_dielectric([Vec3] wo, [Vec3] wi, [f32] alpha, [f32] etaI, [f32] etaT,
+                     [bool] thinWalled, [TransportMode] mode) {
+  [DielectricEval] ev{eval_rough_dielectric(wo, wi, alpha, etaI, etaT, thinWalled, mode, 1.0)}
+  return(ev.pdf)
+}
+
+// Samples the Walter et al. (2007) rough GGX dielectric BSDF (or smooth delta limit when alpha <= 0.002).
+// If `msCompensate <= 0.0`, disables compensation (uses 1.0). Callers may pass
+// `dielectric_multi_scatter_compensate(...)` once per shading point for fast furnace-exact rendering.
+[public return<DielectricSample> effects(none)]
+sample_rough_dielectric([Vec3] wo, [f32] alpha, [f32] etaI, [f32] etaT,
+                        [bool] thinWalled, [TransportMode] mode, [f32] msCompensate,
+                        [f32] uLobe, [f32] u1, [f32] u2) {
+  [f32] absCosO{/std/math/abs(wo.z)}
+  if(absCosO <= 1.0e-8) {
+    return(DielectricSample{})
+  }
+  [f32] etaO{effective_eta_o(wo.z, etaI, etaT)}
+  [f32] etaIn{effective_eta_t(wo.z, etaI, etaT)}
+  [f32] etaRel{if(thinWalled) { etaT / /std/math/max(1.0e-6, etaI) } else { etaIn / /std/math/max(1.0e-6, etaO) }}
+  [f32] a{/std/math/max(1.0e-4, alpha)}
+  [f32] comp{if(msCompensate > 0.0) { msCompensate } else { 1.0 }}
+
+  // Smooth specular / delta limit
+  if(a <= 0.002) {
+    [Vec3 mut] n{Vec3{0.0, 0.0, 1.0}}
+    if(wo.z < 0.0) {
+      n = Vec3{0.0, 0.0, -1.0}
+    }
+    [f32] f{if(thinWalled) { fresnel_thin_walled(absCosO, etaRel) } else { fresnel_dielectric(absCosO, etaRel) }}
+    if(uLobe < f) {
+      [Vec3] wi{Vec3{-wo.x, -wo.y, wo.z}}
+      return(DielectricSample{
+        [wi] wi,
+        [f] f / /std/math/max(1.0e-8, absCosO),
+        [pdf] f,
+        [isTransmission] false,
+        [isDelta] true,
+        [etaI] etaO,
+        [etaT] etaO,
+        [valid] true
+      })
+    }
+    if(thinWalled) {
+      [Vec3] wi{wo.mulScalar(-1.0)}
+      [f32] prob{1.0 - f}
+      return(DielectricSample{
+        [wi] wi,
+        [f] prob / /std/math/max(1.0e-8, absCosO),
+        [pdf] prob,
+        [isTransmission] true,
+        [isDelta] true,
+        [etaI] etaO,
+        [etaT] etaO,
+        [valid] true
+      })
+    }
+    [RefractResult] tr{refract_dir_checked(wo, n, etaO / /std/math/max(1.0e-6, etaIn))}
+    if(!tr.valid) {
+      [Vec3] wi{Vec3{-wo.x, -wo.y, wo.z}}
+      return(DielectricSample{
+        [wi] wi,
+        [f] 1.0 / /std/math/max(1.0e-8, absCosO),
+        [pdf] 1.0,
+        [isTransmission] false,
+        [isDelta] true,
+        [etaI] etaO,
+        [etaT] etaO,
+        [valid] true
+      })
+    }
+    [f32] adj{radiance_scale(etaO, etaIn, mode)}
+    [f32] prob{1.0 - f}
+    return(DielectricSample{
+      [wi] tr.dir,
+      [f] adj * prob / /std/math/max(1.0e-8, /std/math/abs(tr.dir.z)),
+      [pdf] prob,
+      [isTransmission] true,
+      [isDelta] true,
+      [etaI] etaO,
+      [etaT] etaIn,
+      [valid] true
+    })
+  }
+
+  // Rough microfacet GGX VNDF sampling
+  [Vec3] wh{ggx_sample_vndf(wo, a, u1, u2)}
+  [f32] woDotH{wo.dot(wh)}
+  [f32] cosOH{/std/math/abs(woDotH)}
+  if(cosOH <= 1.0e-8) {
+    return(DielectricSample{})
+  }
+  [f32] f{if(thinWalled) { fresnel_thin_walled(cosOH, etaRel) } else { fresnel_dielectric(cosOH, etaRel) }}
+
+  if(uLobe < f) {
+    [Vec3] wi{reflect_about(wo, wh)}
+    if(wi.z * wo.z <= 0.0) {
+      return(DielectricSample{})
+    }
+    [f32] d{ggx_d(wh, a)}
+    [f32] g2{ggx_g2(wo, wi, a)}
+    [f32] fVal{comp * (f * d * g2) / /std/math/max(1.0e-8, 4.0 * /std/math/abs(wi.z) * absCosO)}
+    [f32] pdf{f * ggx_vndf_pdf(wo, wh, a) / /std/math/max(1.0e-8, 4.0 * cosOH)}
+    [bool] isValid{pdf > 0.0}
+    return(DielectricSample{
+      [wi] wi,
+      [f] fVal,
+      [pdf] pdf,
+      [isTransmission] false,
+      [isDelta] false,
+      [etaI] etaO,
+      [etaT] etaO,
+      [valid] isValid
+    })
+  }
+
+  if(thinWalled) {
+    [Vec3] wiRefl{reflect_about(wo, wh)}
+    if(wiRefl.z * wo.z <= 0.0) {
+      return(DielectricSample{})
+    }
+    [Vec3] wi{Vec3{wiRefl.x, wiRefl.y, -wiRefl.z}}
+    [f32] d{ggx_d(wh, a)}
+    [f32] g2{ggx_g2(wo, wiRefl, a)}
+    [f32] prob{1.0 - f}
+    [f32] fVal{comp * (prob * d * g2) / /std/math/max(1.0e-8, 4.0 * /std/math/abs(wi.z) * absCosO)}
+    [f32] pdf{prob * ggx_vndf_pdf(wo, wh, a) / /std/math/max(1.0e-8, 4.0 * cosOH)}
+    [bool] isValid{pdf > 0.0}
+    return(DielectricSample{
+      [wi] wi,
+      [f] fVal,
+      [pdf] pdf,
+      [isTransmission] true,
+      [isDelta] false,
+      [etaI] etaO,
+      [etaT] etaO,
+      [valid] isValid
+    })
+  }
+
+  [Vec3 mut] nMicro{wh}
+  if(woDotH < 0.0) {
+    nMicro = wh.mulScalar(-1.0)
+  }
+  [RefractResult] tr{refract_dir_checked(wo, nMicro, etaO / /std/math/max(1.0e-6, etaIn))}
+  if(!tr.valid || tr.dir.z * wo.z >= 0.0) {
+    return(DielectricSample{})
+  }
+  [Vec3] wi{tr.dir}
+  [f32] wiDotH{wi.dot(wh)}
+  [f32] denom{etaO * woDotH + etaIn * wiDotH}
+  [f32] denom2{denom * denom}
+  if(denom2 <= 1.0e-12) {
+    return(DielectricSample{})
+  }
+  [f32] d{ggx_d(wh, a)}
+  [f32] g2{ggx_g2(wo, wi, a)}
+  [f32] dwhDwi{(etaIn * etaIn * /std/math/abs(wiDotH)) / denom2}
+  [f32] adj{radiance_scale(etaO, etaIn, mode)}
+  [f32] prob{1.0 - f}
+  [f32] fVal{comp * adj * prob * d * g2 * cosOH * dwhDwi / /std/math/max(1.0e-8, /std/math/abs(wi.z) * absCosO)}
+  [f32] pdf{prob * ggx_vndf_pdf(wo, wh, a) * dwhDwi}
+  [bool] isValid{pdf > 0.0}
+  return(DielectricSample{
+    [wi] wi,
+    [f] fVal,
+    [pdf] pdf,
+    [isTransmission] true,
+    [isDelta] false,
+    [etaI] etaO,
+    [etaT] etaIn,
+    [valid] isValid
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Beer-Lambert Spectral Volumetric Absorption
+// ---------------------------------------------------------------------------
+
+// T(d) = exp(-sigmaA * d) evaluated per spectral lane using range-reduced spectral_exp.
+[public return<F32x4> effects(none)]
+beer_lambert_transmittance([F32x4] sigmaA, [f32] dist) {
+  if(dist <= 0.0) {
+    return(F32x4{1.0, 1.0, 1.0, 1.0})
+  }
+  return(F32x4{
+    spectral_exp(-sigmaA.x * dist),
+    spectral_exp(-sigmaA.y * dist),
+    spectral_exp(-sigmaA.z * dist),
+    spectral_exp(-sigmaA.w * dist)
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Schmidt-Budge (2002) Priority-Based Nested Dielectrics Stack (up to 8 entries)
+// ---------------------------------------------------------------------------
+
+[public struct]
+DielectricMedium() {
+  [public i32] mediumId{0}
+  [public i32] priority{0}
+  [public GlassPreset] iorPreset{GlassPreset.bk7}
+  [public f32] constantIor{1.0}
+  [public bool] usePreset{false}
+  [public F32x4] sigmaA{F32x4{0.0, 0.0, 0.0, 0.0}}
+}
+
+[public return<DielectricMedium> effects(none)]
+dielectric_air_medium() {
+  return(DielectricMedium{
+    [mediumId] 0,
+    [priority] 0,
+    [iorPreset] GlassPreset.bk7,
+    [constantIor] 1.0,
+    [usePreset] false,
+    [sigmaA] F32x4{0.0, 0.0, 0.0, 0.0}
+  })
+}
+
+[public return<f32> effects(none)]
+medium_ior_at_nm([DielectricMedium] m, [f32] lambdaNm) {
+  if(m.usePreset) {
+    return(glass_ior_at_nm(m.iorPreset, lambdaNm))
+  }
+  return(/std/math/max(1.0, m.constantIor))
+}
+
+[public struct]
+DielectricStack() {
+  [public DielectricMedium] m0{DielectricMedium{}}
+  [public DielectricMedium] m1{DielectricMedium{}}
+  [public DielectricMedium] m2{DielectricMedium{}}
+  [public DielectricMedium] m3{DielectricMedium{}}
+  [public DielectricMedium] m4{DielectricMedium{}}
+  [public DielectricMedium] m5{DielectricMedium{}}
+  [public DielectricMedium] m6{DielectricMedium{}}
+  [public DielectricMedium] m7{DielectricMedium{}}
+  [public i32] count{0}
+}
+
+[public struct]
+StackTransition() {
+  [public bool] skipInterface{false}
+  [public f32] etaI{1.0}
+  [public f32] etaT{1.0}
+  [public DielectricMedium] incidentMedium{DielectricMedium{}}
+  [public DielectricMedium] transmittedMedium{DielectricMedium{}}
+  [public DielectricStack] nextStack{DielectricStack{}}
+}
+
+[public return<DielectricMedium> effects(none)]
+stack_get([DielectricStack] s, [i32] idx) {
+  if(idx <= 0) { return(s.m0) }
+  if(idx == 1) { return(s.m1) }
+  if(idx == 2) { return(s.m2) }
+  if(idx == 3) { return(s.m3) }
+  if(idx == 4) { return(s.m4) }
+  if(idx == 5) { return(s.m5) }
+  if(idx == 6) { return(s.m6) }
+  return(s.m7)
+}
+
+[private return<DielectricStack> effects(none)]
+stack_set([DielectricStack] s, [i32] idx, [DielectricMedium] m) {
+  [DielectricStack mut] out{s}
+  if(idx <= 0) { out.m0 = m return(out) }
+  if(idx == 1) { out.m1 = m return(out) }
+  if(idx == 2) { out.m2 = m return(out) }
+  if(idx == 3) { out.m3 = m return(out) }
+  if(idx == 4) { out.m4 = m return(out) }
+  if(idx == 5) { out.m5 = m return(out) }
+  if(idx == 6) { out.m6 = m return(out) }
+  out.m7 = m
+  return(out)
+}
+
+[public return<DielectricStack> effects(none)]
+stack_init_air() {
+  [DielectricStack mut] s{DielectricStack{}}
+  s = stack_set(s, 0, dielectric_air_medium())
+  s.count = 1
+  return(s)
+}
+
+// Returns the currently active interior medium (highest priority; ties go to most recent entry).
+[public return<DielectricMedium> effects(none)]
+stack_active_medium([DielectricStack] s) {
+  if(s.count <= 0) {
+    return(dielectric_air_medium())
+  }
+  [DielectricMedium mut] best{stack_get(s, 0)}
+  for([i32 mut] i{1}; i < s.count; ++i) {
+    [DielectricMedium] cur{stack_get(s, i)}
+    if(cur.priority >= best.priority) {
+      best = cur
+    }
+  }
+  return(best)
+}
+
+[private return<DielectricStack> effects(none)]
+stack_push([DielectricStack] s, [DielectricMedium] m) {
+  if(s.count >= 8) {
+    return(s)
+  }
+  [DielectricStack mut] out{stack_set(s, s.count, m)}
+  out.count = s.count + 1
+  return(out)
+}
+
+[private return<DielectricStack> effects(none)]
+stack_remove_at([DielectricStack] s, [i32] idx) {
+  if(idx < 0 || idx >= s.count) {
+    return(s)
+  }
+  [DielectricStack mut] out{s}
+  for([i32 mut] i{idx}; i < s.count - 1; ++i) {
+    out = stack_set(out, i, stack_get(out, i + 1))
+  }
+  out.count = s.count - 1
+  return(out)
+}
+
+// Entering a dielectric volume under Schmidt-Budge (2002) priority rules.
+[public return<StackTransition> effects(none)]
+stack_enter_interface([DielectricStack] s, [DielectricMedium] entering, [f32] lambdaNm) {
+  [DielectricMedium] prevActive{stack_active_medium(s)}
+  [DielectricStack] nextStack{stack_push(s, entering)}
+  [DielectricMedium] nextActive{stack_active_medium(nextStack)}
+  if(entering.priority < prevActive.priority) {
+    [f32] ior{medium_ior_at_nm(prevActive, lambdaNm)}
+    return(StackTransition{
+      [skipInterface] true,
+      [etaI] ior,
+      [etaT] ior,
+      [incidentMedium] prevActive,
+      [transmittedMedium] prevActive,
+      [nextStack] nextStack
+    })
+  }
+  return(StackTransition{
+    [skipInterface] false,
+    [etaI] medium_ior_at_nm(prevActive, lambdaNm),
+    [etaT] medium_ior_at_nm(nextActive, lambdaNm),
+    [incidentMedium] prevActive,
+    [transmittedMedium] nextActive,
+    [nextStack] nextStack
+  })
+}
+
+// Exiting a dielectric volume under Schmidt-Budge (2002) priority rules.
+[public return<StackTransition> effects(none)]
+stack_exit_interface([DielectricStack] s, [i32] exitingMediumId, [f32] lambdaNm) {
+  [DielectricMedium] prevActive{stack_active_medium(s)}
+  [i32 mut] found{-1}
+  for([i32 mut] i{s.count - 1}; i >= 0; --i) {
+    [DielectricMedium] cur{stack_get(s, i)}
+    if(cur.mediumId == exitingMediumId) {
+      found = i
+      i = -1
+    }
+  }
+  if(found < 0) {
+    [f32] ior{medium_ior_at_nm(prevActive, lambdaNm)}
+    return(StackTransition{
+      [skipInterface] true,
+      [etaI] ior,
+      [etaT] ior,
+      [incidentMedium] prevActive,
+      [transmittedMedium] prevActive,
+      [nextStack] s
+    })
+  }
+  [DielectricStack] nextStack{stack_remove_at(s, found)}
+  [DielectricMedium] nextActive{stack_active_medium(nextStack)}
+  if(prevActive.mediumId == nextActive.mediumId) {
+    [f32] ior{medium_ior_at_nm(prevActive, lambdaNm)}
+    return(StackTransition{
+      [skipInterface] true,
+      [etaI] ior,
+      [etaT] ior,
+      [incidentMedium] prevActive,
+      [transmittedMedium] prevActive,
+      [nextStack] nextStack
+    })
+  }
+  return(StackTransition{
+    [skipInterface] false,
+    [etaI] medium_ior_at_nm(prevActive, lambdaNm),
+    [etaT] medium_ior_at_nm(nextActive, lambdaNm),
+    [incidentMedium] prevActive,
+    [transmittedMedium] nextActive,
+    [nextStack] nextStack
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Dispersive Glass Sampling with Hero-Wavelength Collapse
+// ---------------------------------------------------------------------------
+
+// Samples a dielectric interface with Sellmeier dispersion evaluated at lane 0's wavelength.
+// When `dispersed` is true and the ray transmits, collapses the HeroWavelengths packet to
+// lane 0 (4x invPdf, lanes 1..3 zeroed) so chromatic dispersion remains unbiased.
+[public return<DielectricDispersiveSample> effects(none)]
+sample_dispersive_glass([Vec3] wo, [f32] alpha, [bool] thinWalled, [bool] dispersed,
+                        [DielectricMedium] extMedium, [DielectricMedium] intMedium,
+                        [HeroWavelengths] hw, [TransportMode] mode, [f32] msCompensate,
+                        [f32] uLobe, [f32] u1, [f32] u2) {
+  [f32] lam0{hw.lambdaNm.x}
+  [f32] iorExt{medium_ior_at_nm(extMedium, lam0)}
+  [f32] iorInt{medium_ior_at_nm(intMedium, lam0)}
+  [DielectricSample] samp{sample_rough_dielectric(wo, alpha, iorExt, iorInt, thinWalled, mode, msCompensate, uLobe, u1, u2)}
+  [bool] shouldCollapse{dispersed && !thinWalled && samp.valid && samp.isTransmission}
+  [HeroWavelengths mut] nextHw{hw}
+  if(shouldCollapse) {
+    nextHw = hero_collapse_to_lane0(hw)
+  }
+  return(DielectricDispersiveSample{
+    [sample] samp,
+    [hw] nextHw,
+    [iorI] samp.etaI,
+    [iorT] samp.etaT,
+    [collapsed] shouldCollapse
+  })
+}

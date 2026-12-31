@@ -1,0 +1,249 @@
+// Unit tests for src/render/sampler.prime (PRISM Owen-Scrambled Sobol Sampler & Optimal MIS).
+import /std/test/*
+import /std/math/*
+import /std/collections/*
+import<"../../src/math/mat4.prime">
+import<"../../src/render/sampler.prime">
+
+[private return<bool> effects(none)]
+near([f32] a, [f32] b, [f32] eps) {
+  return(/std/math/abs(a - b) <= eps)
+}
+
+// Inverse CDF for mixture PDF p_comb(x) = 0.5 * 1.0 + 0.5 * (2x) = 0.5 + x on [0, 1].
+// CDF: F(x) = 0.5x + 0.5x^2 = u => x = sqrt(0.25 + 2u) - 0.5.
+[private return<f32> effects(none)]
+sample_mixture_cdf([f32] u) {
+  return(math_sqrt(0.25 + 2.0 * u) - 0.5)
+}
+
+[test effects(none)]
+u64_xor_algebraic_identities() {
+  [u64] a{0x123456789ABCDEF0u64}
+  [u64] b{0x0FEDCBA987654321u64}
+  [u64] c{0xA5A5A5A55A5A5A5Au64}
+
+  // Identity and self-cancellation
+  check(u64_xor(a, 0u64) == a)
+  check(u64_xor(0u64, a) == a)
+  check(u64_xor(a, a) == 0u64)
+  check(u64_xor(0u64, 0u64) == 0u64)
+
+  // Commutativity and involution
+  check(u64_xor(a, b) == u64_xor(b, a))
+  check(u64_xor(u64_xor(a, b), b) == a)
+  check(u64_xor(u64_xor(a, b), a) == b)
+
+  // Associativity
+  check(u64_xor(u64_xor(a, b), c) == u64_xor(a, u64_xor(b, c)))
+
+  // Upper 32-bit half exactness
+  [u64] hi{4294967296u64 * 12345u64}
+  [u64] lo{67890u64}
+  check(u64_xor(hi, lo) == hi + lo)
+  check(u64_xor(hi + lo, hi) == lo)
+}
+
+[test effects(none)]
+u64_bit_reverse32_identities() {
+  check(u64_bit_reverse32(0u64) == 0u64)
+  check(u64_bit_reverse32(1u64) == 2147483648u64)       // 0x80000000
+  check(u64_bit_reverse32(2147483648u64) == 1u64)
+  check(u64_bit_reverse32(0xFFFFFFFFu64) == 0xFFFFFFFFu64)
+  check(u64_bit_reverse32(0xF0000000u64) == 0x0000000Fu64)
+  check(u64_bit_reverse32(0x0000000Fu64) == 0xF0000000u64)
+
+  // Involution on diverse inputs (including > 32-bit input masking low 32 bits)
+  [u64] v1{0x13579BDFu64}
+  [u64] v2{0x89ABCDEFu64}
+  [u64] v3{123456789u64}
+  check(u64_bit_reverse32(u64_bit_reverse32(v1)) == v1)
+  check(u64_bit_reverse32(u64_bit_reverse32(v2)) == v2)
+  check(u64_bit_reverse32(u64_bit_reverse32(v3)) == v3)
+
+  // Upper bits above 32 are masked off
+  check(u64_bit_reverse32(4294967296u64 + 1u64) == 2147483648u64)
+}
+
+[test effects(heap_alloc)]
+owen_sobol_1d_and_2d_stratification() {
+  [i32] n{64}
+  [vector<i32> mut] strata1d{vector<i32>()}
+  [vector<i32> mut] grid2d{vector<i32>()}
+  for([i32 mut] i{0}; i < n; ++i) {
+    strata1d.push(0)
+    grid2d.push(0)
+  }
+
+  [SobolSampler mut] s{sampler_create()}
+  for([i32 mut] idx{0}; idx < n; ++idx) {
+    sampler_start_pixel(s, 17, 42, idx, 1337u64)
+    [Vec2] p{sampler_next_2d(s)}
+    check(p.x >= 0.0 && p.x < 1.0)
+    check(p.y >= 0.0 && p.y < 1.0)
+
+    [i32] bin1d{convert<i32>(/std/math/floor(p.x * 64.0))}
+    check(bin1d >= 0 && bin1d < 64)
+    strata1d[bin1d] = strata1d[bin1d] + 1
+
+    [i32] gx{convert<i32>(/std/math/floor(p.x * 8.0))}
+    [i32] gy{convert<i32>(/std/math/floor(p.y * 8.0))}
+    check(gx >= 0 && gx < 8)
+    check(gy >= 0 && gy < 8)
+    [i32] cell{gy * 8 + gx}
+    grid2d[cell] = grid2d[cell] + 1
+  }
+
+  // Exact (0, 6, 1) and (0, 6, 2) elementary interval stratification: every bin hit exactly once.
+  for([i32 mut] i{0}; i < n; ++i) {
+    check(strata1d[i] == 1)
+    check(grid2d[i] == 1)
+  }
+
+  // Deterministic repeatability
+  sampler_start_pixel(s, 17, 42, 7, 1337u64)
+  [Vec2] r1{sampler_next_2d(s)}
+  [f32] r1z{sampler_next_1d(s)}
+  sampler_start_pixel(s, 17, 42, 7, 1337u64)
+  [Vec2] r2{sampler_next_2d(s)}
+  [f32] r2z{sampler_next_1d(s)}
+  check(r1.x == r2.x)
+  check(r1.y == r2.y)
+  check(r1z == r2z)
+
+  // Distinct decorrelated streams across adjacent pixels
+  sampler_start_pixel(s, 18, 42, 7, 1337u64)
+  [Vec2] adjX{sampler_next_2d(s)}
+  sampler_start_pixel(s, 17, 43, 7, 1337u64)
+  [Vec2] adjY{sampler_next_2d(s)}
+  check(adjX.x != r1.x || adjX.y != r1.y)
+  check(adjY.x != r1.x || adjY.y != r1.y)
+  check(adjX.x != adjY.x || adjX.y != adjY.y)
+}
+
+[test effects(none)]
+stratified_and_mis_helpers() {
+  check(near(sample_stratified_1d(0, 4, 0.5), 0.125, 1.0e-6))
+  check(near(sample_stratified_1d(3, 4, 0.5), 0.875, 1.0e-6))
+
+  [Vec2] s2{sample_stratified_2d(1, 2, 4, 4, 0.0, 0.5)}
+  check(near(s2.x, 0.25, 1.0e-6))
+  check(near(s2.y, 0.625, 1.0e-6))
+
+  [Vec2] center{sample_concentric_disk(0.5, 0.5)}
+  check(near(center.x, 0.0, 1.0e-6))
+  check(near(center.y, 0.0, 1.0e-6))
+
+  [Vec2] corner{sample_concentric_disk(1.0, 1.0)}
+  check(corner.x * corner.x + corner.y * corner.y <= 1.0001)
+
+  [Vec3] hemi{sample_cosine_hemisphere(0.3, 0.7)}
+  check(hemi.z >= 0.0)
+  check(near(vec3_length(hemi), 1.0, 1.0e-5))
+
+  // MIS balance & power weights
+  [f32] pa{0.75}
+  [f32] pb{0.25}
+  check(near(mis_balance_weight(pa, pb) + mis_balance_weight(pb, pa), 1.0, 1.0e-6))
+  check(near(mis_balance_weight(pa, pb), 0.75, 1.0e-6))
+  check(near(mis_power_weight(pa, pb) + mis_power_weight(pb, pa), 1.0, 1.0e-6))
+  check(mis_power_weight(pa, pb) > mis_balance_weight(pa, pb))
+  check(mis_balance_weight(0.0, 1.0) == 0.0)
+  check(mis_power_weight(0.0, 1.0) == 0.0)
+}
+
+[test effects(heap_alloc)]
+optimal_mis_unbiased_and_variance_reduction() {
+  // Integrand on [0, 1]: f(x) = 3.0 + 4.0 * x + 0.3 * sin(2 * pi * x)
+  // Exact integral: 3.0 + 2.0 + 0.0 = 5.0
+  // Two sampling techniques:
+  //   p0(x) = 1.0  (uniform)
+  //   p1(x) = 2.0 * x (linear ramp peak)
+  // Mixture PDF: p_comb(x) = 0.5 * p0(x) + 0.5 * p1(x) = 0.5 + x
+  [f32] exactIntegral{5.0}
+  [f32] twoPi{6.28318530718}
+  [SobolSampler mut] s{sampler_create()}
+
+  // Stage 1: fit optimal alpha on a training batch of 256 samples.
+  [OptimalMisEstimator mut] train{opt_mis_create(2)}
+  [vector<f32> mut] pdfs{vector<f32>()}
+  pdfs.push(0.0)
+  pdfs.push(0.0)
+
+  for([i32 mut] i{0}; i < 256; ++i) {
+    sampler_start_pixel(s, 3, 5, i, 777u64)
+    [f32] u{sampler_next_1d(s)}
+    [f32] x{sample_mixture_cdf(u)}
+    [f32] p0{1.0}
+    [f32] p1{2.0 * x}
+    [f32] pComb{0.5 * p0 + 0.5 * p1}
+    [f32] f{3.0 + 4.0 * x + 0.3 * /std/math/sin(twoPi * x)}
+    pdfs[0] = p0
+    pdfs[1] = p1
+    opt_mis_accumulate(train, f, pdfs, pComb)
+  }
+
+  [vector<f32>] alpha{opt_mis_solve_alpha(train, 1.0e-5)}
+  // Should closely recover the weighted least-squares optimal coefficients (a0 ~ 3.27, a1 ~ 1.73, sum ~ 5.0).
+  check(/std/math/abs(alpha[0] - 3.27) < 0.15)
+  check(/std/math/abs(alpha[1] - 1.73) < 0.15)
+  check(/std/math/abs((alpha[0] + alpha[1]) - exactIntegral) < 0.15)
+
+  // Stage 2: compare variance of balance heuristic vs Optimal MIS over 32 independent MC trials.
+  // (Using an LCG for trial draws isolates MIS estimator variance from 1D QMC super-convergence.)
+  [i32] numTrials{32}
+  [i32] sppPerTrial{32}
+  [f32 mut] balMeanSum{0.0}
+  [f32 mut] optMeanSum{0.0}
+  [f32 mut] balSqErrSum{0.0}
+  [f32 mut] optSqErrSum{0.0}
+  [u64 mut] rng{123456789u64}
+
+  for([i32 mut] t{0}; t < numTrials; ++t) {
+    [f32 mut] balTrial{0.0}
+    [f32 mut] optTrial{0.0}
+    for([i32 mut] i{0}; i < sppPerTrial; ++i) {
+      rng = u64_add32(u64_mul32(rng, 1664525u64), 1013904223u64)
+      [f32] u{u32_to_unit_f32(rng)}
+      [f32] x{sample_mixture_cdf(u)}
+      [f32] p0{1.0}
+      [f32] p1{2.0 * x}
+      [f32] pComb{0.5 * p0 + 0.5 * p1}
+      [f32] f{3.0 + 4.0 * x + 0.3 * /std/math/sin(twoPi * x)}
+      pdfs[0] = p0
+      pdfs[1] = p1
+      balTrial = balTrial + f / pComb
+      optTrial = optTrial + opt_mis_eval_sample(f, pdfs, pComb, alpha)
+    }
+    balTrial = balTrial / convert<f32>(sppPerTrial)
+    optTrial = optTrial / convert<f32>(sppPerTrial)
+    balMeanSum = balMeanSum + balTrial
+    optMeanSum = optMeanSum + optTrial
+    [f32] balErr{balTrial - exactIntegral}
+    [f32] optErr{optTrial - exactIntegral}
+    balSqErrSum = balSqErrSum + balErr * balErr
+    optSqErrSum = optSqErrSum + optErr * optErr
+  }
+
+  [f32] balMean{balMeanSum / convert<f32>(numTrials)}
+  [f32] optMean{optMeanSum / convert<f32>(numTrials)}
+  [f32] balMse{balSqErrSum / convert<f32>(numTrials)}
+  [f32] optMse{optSqErrSum / convert<f32>(numTrials)}
+
+  // Unbiased check
+  check(/std/math/abs(balMean - exactIntegral) < 0.25)
+  check(/std/math/abs(optMean - exactIntegral) < 0.05)
+
+  // >1.5x variance reduction over balance heuristic
+  check(optMse > 0.0 || balMse > 0.0)
+  check(balMse > optMse * 1.5)
+
+  // Direct one-shot estimator check and singular fallback check
+  [f32] directEst{opt_mis_estimate(train, 1.0e-5)}
+  check(/std/math/abs(directEst - exactIntegral) < 0.05)
+
+  [OptimalMisEstimator mut] empty{opt_mis_create(2)}
+  [vector<f32>] zeroAlpha{opt_mis_solve_alpha(empty, 0.0)}
+  check(zeroAlpha[0] == 0.0)
+  check(zeroAlpha[1] == 0.0)
+}

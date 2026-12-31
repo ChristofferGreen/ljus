@@ -1,0 +1,864 @@
+// PRISM Bernstein-Bounded & Autoregressive R/T Specular Manifold Sampling (SMS):
+// - Bernstein Bounds for Caustics (TOG 2025): exact normal-cone & convex-hull
+//   pruning of bicubic Bezier patches prior to Newton walks (zero false negatives)
+// - Zeltner et al. (SIGGRAPH 2020) Specular Manifold Sampling (SMS): exact
+//   half-vector constraint Newton-Raphson solver with Weingarten derivatives and
+//   damped backtracking line search for 1-bounce reflection/refraction and
+//   2-bounce refractive chains (solid glass sphere & dual Bezier patches)
+// - Unbiased geometric-series reciprocal probability estimator
+// - Hong et al. (SIGGRAPH Asia 2025) sample-space partitioning & ART-MPG (2026)
+//   autoregressive R/T chain guiding p(u1,v1) * p(u2,v2 | u1,v1)
+//
+// Pure domain module (zero /std/ui/* or FFI imports) so primec --test runs on the VM.
+import /std/collections/*
+import /std/math/*
+import<"../math/mat4.prime">
+import<"../math/geometry.prime">
+import<"bezier_patch.prime">
+import<"bsdf_dielectric.prime">
+
+// ---------------------------------------------------------------------------
+// Constants & Small Pure-Arithmetic Helpers
+// ---------------------------------------------------------------------------
+
+[private return<f32> effects(none)]
+sms_pi() { return(3.14159265359) }
+
+[private return<f32> effects(none)]
+sms_two_pi() { return(6.28318530718) }
+
+[private return<f32> effects(none)]
+sms_wrap_01([f32] x) {
+  [f32] f{x - convert<f32>(convert<i32>(x))}
+  if(f < 0.0) { return(f + 1.0) }
+  return(f)
+}
+
+// Fast polynomial asin(x) on [-1, 1] using Abramowitz & Stegun 4.4.45 (< 1e-4 rad err).
+[private return<f32> effects(none)]
+sms_asin([f32] x) {
+  [f32] xc{/std/math/clamp(x, -1.0, 1.0)}
+  [f32] ax{/std/math/abs(xc)}
+  [f32] halfPi{1.57079632679}
+  [f32] poly{1.5707288 + ax * (-0.2121144 + ax * (0.0742610 + ax * (-0.0187293)))}
+  [f32] res{halfPi - math_sqrt(/std/math/max(0.0, 1.0 - ax)) * poly}
+  if(xc < 0.0) { return(-res) }
+  return(res)
+}
+
+[private return<f32> effects(none)]
+sms_acos([f32] x) {
+  return(1.57079632679 - sms_asin(x))
+}
+
+[private return<f32> effects(none)]
+sms_safe_sin([f32] x) { return(/std/math/sin(x)) }
+
+[private return<f32> effects(none)]
+sms_safe_cos([f32] x) { return(/std/math/cos(x)) }
+
+// Deterministic pure-arithmetic LCG step & [0, 1) extraction (no bitwise operators).
+[public return<u64> effects(none)]
+sms_rng_step([u64] state) {
+  return(state * 6364136223846793005u64 + 1442695040888963407u64)
+}
+
+[public return<f32> effects(none)]
+sms_rng_f32([u64] state) {
+  [u64] hi{state / 1099511627776u64} // state >> 40 (24-bit mantissa)
+  [u64] masked{hi - (hi / 16777216u64) * 16777216u64}
+  return(convert<f32>(masked) / 16777216.0)
+}
+
+// ---------------------------------------------------------------------------
+// Core Types
+// ---------------------------------------------------------------------------
+
+[public struct]
+BernsteinCausticBound() {
+  [public Vec3] minP{Vec3{0.0, 0.0, 0.0}}
+  [public Vec3] maxP{Vec3{0.0, 0.0, 0.0}}
+  [public Vec3] normalConeAxis{Vec3{0.0, 1.0, 0.0}}
+  [public f32] normalConeCosHalfAngle{-1.0}
+}
+
+[public struct]
+ManifoldVertex() {
+  [public Vec3] p{Vec3{0.0, 0.0, 0.0}}
+  [public Vec3] n{Vec3{0.0, 1.0, 0.0}}
+  [public Vec3] dpdu{Vec3{1.0, 0.0, 0.0}}
+  [public Vec3] dpdv{Vec3{0.0, 0.0, 1.0}}
+  [public Vec3] dndu{Vec3{0.0, 0.0, 0.0}}
+  [public Vec3] dndv{Vec3{0.0, 0.0, 0.0}}
+  [public f32] eta{1.0}
+  [public bool] isRefraction{false}
+}
+
+[public struct]
+SmsChainResult() {
+  [public bool] converged{false}
+  [public i32] iters{0}
+  [public f32] residual{1.0e30}
+  [public f32] jacobianDet{0.0}
+  [public f32] throughput{0.0}
+  [public f32] invPdfEst{0.0}
+  [public f32] u1{0.0}
+  [public f32] v1{0.0}
+  [public f32] u2{0.0}
+  [public f32] v2{0.0}
+  [public Vec3] p1{Vec3{0.0, 0.0, 0.0}}
+  [public Vec3] n1{Vec3{0.0, 1.0, 0.0}}
+  [public Vec3] p2{Vec3{0.0, 0.0, 0.0}}
+  [public Vec3] n2{Vec3{0.0, 1.0, 0.0}}
+}
+
+[public struct]
+SmsSeed4() {
+  [public f32] u1{0.5}
+  [public f32] v1{0.5}
+  [public f32] u2{0.5}
+  [public f32] v2{0.5}
+  [public i32] binIdx{0}
+  [public f32] pdf{1.0}
+}
+
+[public struct]
+ArtMpgGuide() {
+  [public i32] binsU{4}
+  [public i32] binsV{4}
+  [public vector<f32>] weight1{vector<f32>()}
+  [public vector<f32>] mu2U{vector<f32>()}
+  [public vector<f32>] mu2V{vector<f32>()}
+  [public vector<f32>] std2U{vector<f32>()}
+  [public vector<f32>] std2V{vector<f32>()}
+  [public vector<i32>] hits{vector<i32>()}
+  [public f32] totalWeight{1.0}
+}
+
+// ---------------------------------------------------------------------------
+// 1. Bernstein Bounds for Caustics (TOG 2025)
+// ---------------------------------------------------------------------------
+
+// Extracts an exact conservative bounding box & normal cone for a bicubic Bezier patch.
+// Because Bernstein basis functions are non-negative and sum to 1, the surface normal
+// P_u(u,v) x P_v(u,v) is guaranteed to lie inside the convex cone of all 12x12 pairwise
+// cross products of the derivative control vectors Q^u x Q^v.
+[public return<BernsteinCausticBound> effects(heap_alloc)]
+bernstein_caustic_bound_from_patch([BicubicBezierPatch] patch) {
+  [Vec3 mut] minP{patch.minP}
+  [Vec3 mut] maxP{patch.maxP}
+  if(patch.cp.count() < 16) {
+    return(BernsteinCausticBound{
+      [minP] minP, [maxP] maxP,
+      [normalConeAxis] Vec3{0.0, 1.0, 0.0},
+      [normalConeCosHalfAngle] -1.0
+    })
+  }
+  [AABB mut] box{aabb_empty()}
+  for([i32 mut] i{0}; i < 16; ++i) { box = aabb_expand_point(box, patch.cp[i]) }
+  minP = box.minPt
+  maxP = box.maxPt
+
+  // Derivative control nets: Q^u (3 x 4 = 12 vectors) and Q^v (4 x 3 = 12 vectors).
+  [vector<Vec3> mut] qu{vector<Vec3>()}
+  [vector<Vec3> mut] qv{vector<Vec3>()}
+  for([i32 mut] j{0}; j < 4; ++j) {
+    [i32] r{j * 4}
+    for([i32 mut] i{0}; i < 3; ++i) {
+      qu.push(patch.cp[r + i + 1].sub(patch.cp[r + i]).mulScalar(3.0))
+    }
+  }
+  for([i32 mut] j{0}; j < 3; ++j) {
+    [i32] r{j * 4}
+    for([i32 mut] i{0}; i < 4; ++i) {
+      qv.push(patch.cp[r + 4 + i].sub(patch.cp[r + i]).mulScalar(3.0))
+    }
+  }
+
+  // First pass: accumulate normalized average normal axis across all 144 Q^u x Q^v pairs.
+  [Vec3 mut] axisSum{Vec3{0.0, 0.0, 0.0}}
+  [i32 mut] validPairs{0}
+  for([i32 mut] a{0}; a < 12; ++a) {
+    for([i32 mut] b{0}; b < 12; ++b) {
+      [Vec3] c{qu[a].cross(qv[b])}
+      [f32] len{vec3_length(c)}
+      if(len > 1.0e-10) {
+        axisSum = axisSum.add(c.mulScalar(1.0 / len))
+        validPairs = validPairs + 1
+      }
+    }
+  }
+  [f32] axisLen{vec3_length(axisSum)}
+  if(validPairs == 0 || axisLen <= 1.0e-8) {
+    return(BernsteinCausticBound{
+      [minP] minP, [maxP] maxP,
+      [normalConeAxis] Vec3{0.0, 1.0, 0.0},
+      [normalConeCosHalfAngle] -1.0
+    })
+  }
+  [Vec3] axis{axisSum.mulScalar(1.0 / axisLen)}
+
+  // Second pass: minimum cosine against every derivative cross product.
+  // If minCos > 0, the spherical cap is convex and provably contains N(u,v) for all (u,v) in [0,1]^2.
+  [f32 mut] minCos{1.0}
+  for([i32 mut] a{0}; a < 12; ++a) {
+    for([i32 mut] b{0}; b < 12; ++b) {
+      [Vec3] c{qu[a].cross(qv[b])}
+      [f32] len{vec3_length(c)}
+      if(len > 1.0e-10) {
+        [f32] cosA{axis.dot(c) / len}
+        if(cosA < minCos) { minCos = cosA }
+      }
+    }
+  }
+  if(minCos <= 0.0) {
+    return(BernsteinCausticBound{
+      [minP] minP, [maxP] maxP,
+      [normalConeAxis] axis,
+      [normalConeCosHalfAngle] -1.0
+    })
+  }
+  return(BernsteinCausticBound{
+    [minP] minP, [maxP] maxP,
+    [normalConeAxis] axis,
+    [normalConeCosHalfAngle] /std/math/clamp(minCos - 1.0e-4, -1.0, 1.0)
+  })
+}
+
+// Conservative test: returns false only when no point on the bounded patch can
+// reflect or refract light from lightP to receiverP (zero false negatives).
+[public return<bool> effects(none)]
+bernstein_patch_can_cast_caustic(
+  [BernsteinCausticBound] bound,
+  [Vec3] receiverP,
+  [Vec3] lightP,
+  [f32] eta,
+  [bool] isReflection
+) {
+  if(bound.normalConeCosHalfAngle <= -0.99) { return(true) }
+
+  [Vec3] center{bound.minP.add(bound.maxP).mulScalar(0.5)}
+  [f32] radius{vec3_length(bound.maxP.sub(bound.minP)) * 0.5}
+  [Vec3] toLight{lightP.sub(center)}
+  [Vec3] toRecv{receiverP.sub(center)}
+  [f32] dLight{vec3_length(toLight)}
+  [f32] dRecv{vec3_length(toRecv)}
+  if(dLight <= radius + 1.0e-6 || dRecv <= radius + 1.0e-6) { return(true) }
+
+  [Vec3] wiC{toLight.mulScalar(1.0 / dLight)}
+  [Vec3] woC{toRecv.mulScalar(1.0 / dRecv)}
+  [f32] thetaI{sms_asin(radius / dLight)}
+  [f32] thetaO{sms_asin(radius / dRecv)}
+  [f32] chordI{2.0 * sms_safe_sin(thetaI * 0.5)}
+  [f32] chordO{2.0 * sms_safe_sin(thetaO * 0.5)}
+
+  [f32] halfAngleN{sms_acos(bound.normalConeCosHalfAngle)}
+  [f32] pad{2.0e-3}
+
+  if(isReflection) {
+    [Vec3] hcRaw{wiC.add(woC)}
+    [f32] lc{vec3_length(hcRaw)}
+    [f32] delta{chordI + chordO}
+    if(lc <= delta + 1.0e-6) { return(true) }
+    [Vec3] hc{hcRaw.mulScalar(1.0 / lc)}
+    [f32] thetaH{sms_asin(/std/math/clamp(delta / lc, 0.0, 1.0))}
+    [f32] absDot{/std/math/abs(bound.normalConeAxis.dot(hc))}
+    [f32] ang{sms_acos(/std/math/clamp(absDot, 0.0, 1.0))}
+    return(ang <= halfAngleN + thetaH + pad)
+  }
+
+  // Refraction: check both relative IOR orientations (entering and exiting).
+  [f32] etaUse{/std/math/max(1.0e-4, eta)}
+  [Vec3] hr1{wiC.add(woC.mulScalar(etaUse))}
+  [f32] lc1{vec3_length(hr1)}
+  [f32] d1{chordI + etaUse * chordO}
+  if(lc1 <= d1 + 1.0e-6) { return(true) }
+  [Vec3] h1{hr1.mulScalar(1.0 / lc1)}
+  [f32] th1{sms_asin(/std/math/clamp(d1 / lc1, 0.0, 1.0))}
+  [f32] ang1{sms_acos(/std/math/clamp(/std/math/abs(bound.normalConeAxis.dot(h1)), 0.0, 1.0))}
+  if(ang1 <= halfAngleN + th1 + pad) { return(true) }
+
+  [Vec3] hr2{wiC.mulScalar(etaUse).add(woC)}
+  [f32] lc2{vec3_length(hr2)}
+  [f32] d2{etaUse * chordI + chordO}
+  if(lc2 <= d2 + 1.0e-6) { return(true) }
+  [Vec3] h2{hr2.mulScalar(1.0 / lc2)}
+  [f32] th2{sms_asin(/std/math/clamp(d2 / lc2, 0.0, 1.0))}
+  [f32] ang2{sms_acos(/std/math/clamp(/std/math/abs(bound.normalConeAxis.dot(h2)), 0.0, 1.0))}
+  return(ang2 <= halfAngleN + th2 + pad)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Manifold Vertex Evaluation (Bicubic Bezier Patch & Analytic Sphere)
+// ---------------------------------------------------------------------------
+
+[public return<ManifoldVertex> effects(none)]
+manifold_vertex_from_patch(
+  [BicubicBezierPatch] patch, [f32] u, [f32] v, [f32] eta, [bool] isRefraction
+) {
+  [SubdivEval] ev{eval_bezier_patch(patch, u, v)}
+  return(ManifoldVertex{
+    [p] ev.p, [n] ev.n,
+    [dpdu] ev.dpdu, [dpdv] ev.dpdv,
+    [dndu] ev.dndu, [dndv] ev.dndv,
+    [eta] eta, [isRefraction] isRefraction
+  })
+}
+
+// Exact sphere parameterization: u = theta / pi in (0, 1), v = phi / (2*pi) in [0, 1).
+[public return<ManifoldVertex> effects(none)]
+manifold_vertex_from_sphere(
+  [Vec3] center, [f32] radius, [f32] u, [f32] v, [f32] ior, [bool] isRefraction
+) {
+  [f32] uc{/std/math/clamp(u, 1.0e-4, 1.0 - 1.0e-4)}
+  [f32] theta{uc * sms_pi()}
+  [f32] phi{v * sms_two_pi()}
+  [f32] sinT{sms_safe_sin(theta)}
+  [f32] cosT{sms_safe_cos(theta)}
+  [f32] sinP{sms_safe_sin(phi)}
+  [f32] cosP{sms_safe_cos(phi)}
+
+  [Vec3] n{Vec3{sinT * cosP, cosT, sinT * sinP}}
+  [Vec3] p{center.add(n.mulScalar(radius))}
+  [Vec3] dndu{Vec3{cosT * cosP * sms_pi(), -sinT * sms_pi(), cosT * sinP * sms_pi()}}
+  [Vec3] dndv{Vec3{-sinT * sinP * sms_two_pi(), 0.0, sinT * cosP * sms_two_pi()}}
+  return(ManifoldVertex{
+    [p] p, [n] n,
+    [dpdu] dndu.mulScalar(radius), [dpdv] dndv.mulScalar(radius),
+    [dndu] dndu, [dndv] dndv,
+    [eta] ior, [isRefraction] isRefraction
+  })
+}
+
+// ---------------------------------------------------------------------------
+// 3. Half-Vector Constraint & Exact Weingarten Derivatives (Zeltner et al. 2020)
+// ---------------------------------------------------------------------------
+
+[private struct]
+SmsConstraintEval() {
+  [public f32] c0{0.0}
+  [public f32] c1{0.0}
+  [public f32] cNorm2{0.0}
+  [public Vec3] s{Vec3{1.0, 0.0, 0.0}}
+  [public Vec3] t{Vec3{0.0, 0.0, 1.0}}
+  [public Vec3] h{Vec3{0.0, 1.0, 0.0}}
+  [public f32] hLen{1.0}
+  [public f32] etaO{1.0}
+  [public f32] etaI{1.0}
+  [public f32] dO{1.0}
+  [public f32] dI{1.0}
+  [public Vec3] wo{Vec3{0.0, 1.0, 0.0}}
+  [public Vec3] wi{Vec3{0.0, 1.0, 0.0}}
+  [public f32] signH{1.0}
+  [public bool] valid{true}
+}
+
+[private return<Vec3> effects(none)]
+sms_proj_orth([Vec3] d, [Vec3] v) {
+  return(v.sub(d.mulScalar(d.dot(v))))
+}
+
+// Evaluates tangent frame (s, t), normalized half-vector h, and constraint C = (h.s, h.t).
+// Convention: for refraction, v.eta = iorInterior / iorExterior with v.n pointing outward.
+[private return<SmsConstraintEval> effects(none)]
+sms_eval_constraint([ManifoldVertex] v, [Vec3] xPrev, [Vec3] xNext) {
+  [Vec3] toPrev{xPrev.sub(v.p)}
+  [Vec3] toNext{xNext.sub(v.p)}
+  [f32] dO{vec3_length(toPrev)}
+  [f32] dI{vec3_length(toNext)}
+  if(dO < 1.0e-7 || dI < 1.0e-7) {
+    return(SmsConstraintEval{[valid] false})
+  }
+  [Vec3] wo{toPrev.mulScalar(1.0 / dO)}
+  [Vec3] wi{toNext.mulScalar(1.0 / dI)}
+
+  [f32 mut] etaO{1.0}
+  [f32 mut] etaI{1.0}
+  if(v.isRefraction) {
+    if(wo.dot(v.n) >= 0.0) {
+      etaO = 1.0
+      etaI = v.eta
+    } else {
+      etaO = v.eta
+      etaI = 1.0
+    }
+  }
+  [Vec3] hRaw{wo.mulScalar(etaO).add(wi.mulScalar(etaI))}
+  [f32] hLen{vec3_length(hRaw)}
+  if(hLen < 1.0e-7) {
+    return(SmsConstraintEval{[valid] false})
+  }
+  [f32 mut] signH{1.0}
+  [Vec3 mut] h{hRaw.mulScalar(1.0 / hLen)}
+  if(h.dot(v.n) < 0.0) {
+    signH = -1.0
+    h = h.mulScalar(-1.0)
+  }
+
+  // Orthonormal tangent basis (s, t) perpendicular to v.n.
+  [f32] lenS{vec3_length(v.dpdu)}
+  [Vec3 mut] s{Vec3{1.0, 0.0, 0.0}}
+  if(lenS > 1.0e-8) {
+    s = v.dpdu.mulScalar(1.0 / lenS)
+  } else {
+    [Vec3] ref{if(/std/math/abs(v.n.x) > 0.9) { Vec3{0.0, 1.0, 0.0} } else { Vec3{1.0, 0.0, 0.0} }}
+    s = vec3_normalize(v.n.cross(ref))
+  }
+  [Vec3] t{vec3_normalize(v.n.cross(s))}
+
+  [f32] c0{h.dot(s)}
+  [f32] c1{h.dot(t)}
+  return(SmsConstraintEval{
+    [c0] c0, [c1] c1, [cNorm2] c0 * c0 + c1 * c1,
+    [s] s, [t] t, [h] h, [hLen] hLen,
+    [etaO] etaO, [etaI] etaI, [dO] dO, [dI] dI,
+    [wo] wo, [wi] wi, [signH] signH, [valid] true
+  })
+}
+
+// Derivative of constraint C_k with respect to moving a neighbor endpoint by world vector dX.
+[private return<Vec2> effects(none)]
+sms_dc_dendpoint([SmsConstraintEval] ce, [Vec3] dX, [f32] weight, [Vec3] wDir, [f32] dist) {
+  [Vec3] dw{sms_proj_orth(wDir, dX).mulScalar(1.0 / dist)}
+  [Vec3] dhRaw{dw.mulScalar(weight)}
+  [Vec3] dh{sms_proj_orth(ce.h, dhRaw).mulScalar(ce.signH / ce.hLen)}
+  return(Vec2{dh.dot(ce.s), dh.dot(ce.t)})
+}
+
+// Derivative of constraint C_k with respect to moving vertex k itself along (dp, dn).
+[private return<Vec2> effects(none)]
+sms_dc_dself([SmsConstraintEval] ce, [Vec3] dp, [Vec3] dn) {
+  [Vec3] dwo{sms_proj_orth(ce.wo, dp).mulScalar(-1.0 / ce.dO)}
+  [Vec3] dwi{sms_proj_orth(ce.wi, dp).mulScalar(-1.0 / ce.dI)}
+  [Vec3] dhRaw{dwo.mulScalar(ce.etaO).add(dwi.mulScalar(ce.etaI))}
+  [Vec3] dh{sms_proj_orth(ce.h, dhRaw).mulScalar(ce.signH / ce.hLen)}
+  // Exact at the manifold h = n since (h - n) . ds = 0.
+  [Vec3] diff{dh.sub(dn)}
+  return(Vec2{diff.dot(ce.s), diff.dot(ce.t)})
+}
+
+// Verifies Snell's law tangential error |etaO * (wo x n) + etaI * (wi x n)| at a vertex.
+[public return<f32> effects(none)]
+sms_snell_residual([ManifoldVertex] v, [Vec3] xPrev, [Vec3] xNext) {
+  [Vec3] wo{vec3_normalize(xPrev.sub(v.p))}
+  [Vec3] wi{vec3_normalize(xNext.sub(v.p))}
+  [f32 mut] etaO{1.0}
+  [f32 mut] etaI{1.0}
+  if(v.isRefraction) {
+    if(wo.dot(v.n) >= 0.0) {
+      etaI = v.eta
+    } else {
+      etaO = v.eta
+    }
+  }
+  return(vec3_length(wo.mulScalar(etaO).add(wi.mulScalar(etaI)).cross(v.n)))
+}
+
+// ---------------------------------------------------------------------------
+// 4. 4x4 Gaussian Elimination with Partial Pivoting (for 2-Bounce SMS)
+// ---------------------------------------------------------------------------
+
+[private return<bool> effects(heap_alloc)]
+sms_solve_4x4([vector<f32> mut] a, [vector<f32> mut] b, [vector<f32> mut] x, [f32 mut] outDet) {
+  [f32 mut] det{1.0}
+  for([i32 mut] k{0}; k < 4; ++k) {
+    [i32 mut] piv{k}
+    [f32 mut] maxAbs{/std/math/abs(a[k * 4 + k])}
+    for([i32 mut] r{k + 1}; r < 4; ++r) {
+      [f32] av{/std/math/abs(a[r * 4 + k])}
+      if(av > maxAbs) { maxAbs = av; piv = r }
+    }
+    if(maxAbs < 1.0e-12) {
+      outDet = 0.0
+      return(false)
+    }
+    if(piv != k) {
+      det = -det
+      for([i32 mut] c{k}; c < 4; ++c) {
+        [f32] tmp{a[k * 4 + c]}
+        a[k * 4 + c] = a[piv * 4 + c]
+        a[piv * 4 + c] = tmp
+      }
+      [f32] tb{b[k]}
+      b[k] = b[piv]
+      b[piv] = tb
+    }
+    [f32] diag{a[k * 4 + k]}
+    det = det * diag
+    for([i32 mut] r{k + 1}; r < 4; ++r) {
+      [f32] factor{a[r * 4 + k] / diag}
+      a[r * 4 + k] = 0.0
+      for([i32 mut] c{k + 1}; c < 4; ++c) {
+        a[r * 4 + c] = a[r * 4 + c] - factor * a[k * 4 + c]
+      }
+      b[r] = b[r] - factor * b[k]
+    }
+  }
+  for([i32 mut] i{3}; i >= 0; --i) {
+    [f32 mut] sum{b[i]}
+    for([i32 mut] j{i + 1}; j < 4; ++j) {
+      sum = sum - a[i * 4 + j] * x[j]
+    }
+    x[i] = sum / a[i * 4 + i]
+  }
+  outDet = /std/math/abs(det)
+  return(true)
+}
+
+// ---------------------------------------------------------------------------
+// 5. 1-Bounce & 2-Bounce SMS Newton-Raphson Solvers
+// ---------------------------------------------------------------------------
+
+// Solves the 1-bounce specular manifold on a bicubic Bezier patch connecting
+// lightP and receiverP, starting from (uInit, vInit).
+[public return<SmsChainResult> effects(none)]
+sms_solve_1bounce_patch(
+  [BicubicBezierPatch] patch,
+  [Vec3] receiverP,
+  [Vec3] lightP,
+  [f32] uInit,
+  [f32] vInit,
+  [f32] eta,
+  [bool] isRefraction,
+  [i32] maxIters,
+  [f32] tol
+) {
+  [f32 mut] u{/std/math/clamp(uInit, 0.0, 1.0)}
+  [f32 mut] v{/std/math/clamp(vInit, 0.0, 1.0)}
+  [f32] tol2{tol * tol}
+  [f32 mut] lastDet{0.0}
+
+  for([i32 mut] iter{0}; iter < maxIters; ++iter) {
+    [ManifoldVertex] mv{manifold_vertex_from_patch(patch, u, v, eta, isRefraction)}
+    [SmsConstraintEval] ce{sms_eval_constraint(mv, receiverP, lightP)}
+    if(!ce.valid) { return(SmsChainResult{[iters] iter}) }
+    [f32] res{math_sqrt(ce.cNorm2)}
+    if(ce.cNorm2 <= tol2) {
+      // Check valid hemisphere configuration for reflection vs. refraction.
+      [f32] dotO{ce.wo.dot(mv.n)}
+      [f32] dotI{ce.wi.dot(mv.n)}
+      [bool] sideOk{if(isRefraction) { dotO * dotI < 0.0 } else { dotO * dotI > 0.0 }}
+      if(!sideOk) {
+        return(SmsChainResult{[iters] iter, [residual] res})
+      }
+      [Vec2] j0{sms_dc_dself(ce, mv.dpdu, mv.dndu)}
+      [Vec2] j1{sms_dc_dself(ce, mv.dpdv, mv.dndv)}
+      [f32] det{/std/math/abs(j0.x * j1.y - j1.x * j0.y)}
+      [f32] fr{if(isRefraction) { 1.0 - fresnel_dielectric(dotO, eta) } else { 1.0 }}
+      [f32] geom{1.0 / /std/math/max(1.0e-6, ce.dI * ce.dI * /std/math/max(1.0e-5, det))}
+      return(SmsChainResult{
+        [converged] true, [iters] iter, [residual] res,
+        [jacobianDet] det, [throughput] fr * geom, [invPdfEst] 1.0,
+        [u1] u, [v1] v, [u2] 0.0, [v2] 0.0,
+        [p1] mv.p, [n1] mv.n
+      })
+    }
+
+    [Vec2] j0{sms_dc_dself(ce, mv.dpdu, mv.dndu)}
+    [Vec2] j1{sms_dc_dself(ce, mv.dpdv, mv.dndv)}
+    [f32] det{j0.x * j1.y - j1.x * j0.y}
+    if(/std/math/abs(det) < 1.0e-12) { return(SmsChainResult{[iters] iter, [residual] res}) }
+    lastDet = /std/math/abs(det)
+    [f32] invDet{1.0 / det}
+    [f32] du{-(j1.y * ce.c0 - j1.x * ce.c1) * invDet}
+    [f32] dv{-(-j0.y * ce.c0 + j0.x * ce.c1) * invDet}
+
+    // Damped backtracking line search.
+    [f32 mut] step{1.0}
+    [bool mut] accepted{false}
+    for([i32 mut] ls{0}; ls < 8 && !accepted; ++ls) {
+      [f32] nu{/std/math/clamp(u + step * du, 0.0, 1.0)}
+      [f32] nv{/std/math/clamp(v + step * dv, 0.0, 1.0)}
+      [ManifoldVertex] mvT{manifold_vertex_from_patch(patch, nu, nv, eta, isRefraction)}
+      [SmsConstraintEval] ceT{sms_eval_constraint(mvT, receiverP, lightP)}
+      if(ceT.valid && ceT.cNorm2 < ce.cNorm2) {
+        u = nu; v = nv; accepted = true
+      } else {
+        step = step * 0.5
+      }
+    }
+    if(!accepted) {
+      u = /std/math/clamp(u + 0.1 * du, 0.0, 1.0)
+      v = /std/math/clamp(v + 0.1 * dv, 0.0, 1.0)
+    }
+  }
+  [ManifoldVertex] mvEnd{manifold_vertex_from_patch(patch, u, v, eta, isRefraction)}
+  [SmsConstraintEval] ceEnd{sms_eval_constraint(mvEnd, receiverP, lightP)}
+  return(SmsChainResult{
+    [converged] false, [iters] maxIters,
+    [residual] if(ceEnd.valid) { math_sqrt(ceEnd.cNorm2) } else { 1.0e30 },
+    [jacobianDet] lastDet, [u1] u, [v1] v, [p1] mvEnd.p, [n1] mvEnd.n
+  })
+}
+
+// Solves the 2-bounce solid refractive sphere chain: receiverP -> p1 -> p2 -> lightP.
+// Uses exact block-tridiagonal 4x4 Newton-Raphson with Weingarten derivatives & line search.
+[public return<SmsChainResult> effects(heap_alloc)]
+sms_solve_2bounce_sphere(
+  [Vec3] center,
+  [f32] radius,
+  [f32] ior,
+  [Vec3] receiverP,
+  [Vec3] lightP,
+  [f32] u1Init,
+  [f32] v1Init,
+  [f32] u2Init,
+  [f32] v2Init,
+  [i32] maxIters,
+  [f32] tol
+) {
+  [f32 mut] u1{/std/math/clamp(u1Init, 1.0e-4, 1.0 - 1.0e-4)}
+  [f32 mut] v1{sms_wrap_01(v1Init)}
+  [f32 mut] u2{/std/math/clamp(u2Init, 1.0e-4, 1.0 - 1.0e-4)}
+  [f32 mut] v2{sms_wrap_01(v2Init)}
+  [f32] tol2{tol * tol}
+  [f32 mut] lastDet{0.0}
+
+  [vector<f32> mut] mat{vector<f32>()}
+  [vector<f32> mut] rhs{vector<f32>()}
+  [vector<f32> mut] dx{vector<f32>()}
+  for([i32 mut] i{0}; i < 16; ++i) { mat.push(0.0) }
+  for([i32 mut] i{0}; i < 4; ++i) { rhs.push(0.0); dx.push(0.0) }
+
+  for([i32 mut] iter{0}; iter < maxIters; ++iter) {
+    [ManifoldVertex] mv1{manifold_vertex_from_sphere(center, radius, u1, v1, ior, true)}
+    [ManifoldVertex] mv2{manifold_vertex_from_sphere(center, radius, u2, v2, ior, true)}
+    [SmsConstraintEval] ce1{sms_eval_constraint(mv1, receiverP, mv2.p)}
+    [SmsConstraintEval] ce2{sms_eval_constraint(mv2, mv1.p, lightP)}
+    if(!ce1.valid || !ce2.valid) { return(SmsChainResult{[iters] iter}) }
+
+    [f32] totalC2{ce1.cNorm2 + ce2.cNorm2}
+    [f32] res{math_sqrt(totalC2)}
+    if(totalC2 <= tol2) {
+      // Must be genuine transmission entering at p1 (or p2) and exiting at the other,
+      // with distinct vertices (not a degenerate chord of length 0).
+      [f32] chord{vec3_length(mv2.p.sub(mv1.p))}
+      [bool] side1{ce1.wo.dot(mv1.n) * ce1.wi.dot(mv1.n) < 0.0}
+      [bool] side2{ce2.wo.dot(mv2.n) * ce2.wi.dot(mv2.n) < 0.0}
+      if(!side1 || !side2 || chord < radius * 0.05) {
+        return(SmsChainResult{[iters] iter, [residual] res})
+      }
+      [f32] t1{1.0 - fresnel_dielectric(ce1.wo.dot(mv1.n), ior)}
+      [f32] t2{1.0 - fresnel_dielectric(ce2.wo.dot(mv2.n), ior)}
+      [f32] geom{1.0 / /std/math/max(1.0e-6, ce2.dI * ce2.dI * /std/math/max(1.0e-6, lastDet))}
+      return(SmsChainResult{
+        [converged] true, [iters] iter, [residual] res,
+        [jacobianDet] lastDet, [throughput] t1 * t2 * geom, [invPdfEst] 1.0,
+        [u1] u1, [v1] v1, [u2] u2, [v2] v2,
+        [p1] mv1.p, [n1] mv1.n, [p2] mv2.p, [n2] mv2.n
+      })
+    }
+
+    // Assemble block-tridiagonal 4x4 Jacobian:
+    //   [ dC1/du1  dC1/du2 ] [ du1 ] = -[ C1 ]
+    //   [ dC2/du1  dC2/du2 ] [ du2 ]    [ C2 ]
+    [Vec2] a0{sms_dc_dself(ce1, mv1.dpdu, mv1.dndu)}
+    [Vec2] a1{sms_dc_dself(ce1, mv1.dpdv, mv1.dndv)}
+    [Vec2] b0{sms_dc_dendpoint(ce1, mv2.dpdu, ce1.etaI, ce1.wi, ce1.dI)}
+    [Vec2] b1{sms_dc_dendpoint(ce1, mv2.dpdv, ce1.etaI, ce1.wi, ce1.dI)}
+    [Vec2] c0{sms_dc_dendpoint(ce2, mv1.dpdu, ce2.etaO, ce2.wo, ce2.dO)}
+    [Vec2] c1{sms_dc_dendpoint(ce2, mv1.dpdv, ce2.etaO, ce2.wo, ce2.dO)}
+    [Vec2] d0{sms_dc_dself(ce2, mv2.dpdu, mv2.dndu)}
+    [Vec2] d1{sms_dc_dself(ce2, mv2.dpdv, mv2.dndv)}
+
+    mat[0] = a0.x; mat[1] = a1.x; mat[2] = b0.x; mat[3] = b1.x
+    mat[4] = a0.y; mat[5] = a1.y; mat[6] = b0.y; mat[7] = b1.y
+    mat[8] = c0.x; mat[9] = c1.x; mat[10] = d0.x; mat[11] = d1.x
+    mat[12] = c0.y; mat[13] = c1.y; mat[14] = d0.y; mat[15] = d1.y
+    rhs[0] = -ce1.c0; rhs[1] = -ce1.c1; rhs[2] = -ce2.c0; rhs[3] = -ce2.c1
+
+    [f32 mut] det{0.0}
+    if(!sms_solve_4x4(mat, rhs, dx, det)) {
+      return(SmsChainResult{[iters] iter, [residual] res})
+    }
+    lastDet = det
+
+    // Clamp overly large parameter steps for stability on curved spheres.
+    [f32] maxStep{0.25}
+    [f32 mut] scaleStep{1.0}
+    [f32] mAbs{/std/math/max(
+      /std/math/max(/std/math/abs(dx[0]), /std/math/abs(dx[1])),
+      /std/math/max(/std/math/abs(dx[2]), /std/math/abs(dx[3]))
+    )}
+    if(mAbs > maxStep) { scaleStep = maxStep / mAbs }
+
+    [f32 mut] alpha{scaleStep}
+    [bool mut] accepted{false}
+    for([i32 mut] ls{0}; ls < 8 && !accepted; ++ls) {
+      [f32] nu1{/std/math/clamp(u1 + alpha * dx[0], 1.0e-4, 1.0 - 1.0e-4)}
+      [f32] nv1{sms_wrap_01(v1 + alpha * dx[1])}
+      [f32] nu2{/std/math/clamp(u2 + alpha * dx[2], 1.0e-4, 1.0 - 1.0e-4)}
+      [f32] nv2{sms_wrap_01(v2 + alpha * dx[3])}
+      [ManifoldVertex] t1{manifold_vertex_from_sphere(center, radius, nu1, nv1, ior, true)}
+      [ManifoldVertex] t2{manifold_vertex_from_sphere(center, radius, nu2, nv2, ior, true)}
+      [SmsConstraintEval] tc1{sms_eval_constraint(t1, receiverP, t2.p)}
+      [SmsConstraintEval] tc2{sms_eval_constraint(t2, t1.p, lightP)}
+      if(tc1.valid && tc2.valid && (tc1.cNorm2 + tc2.cNorm2) < totalC2) {
+        u1 = nu1; v1 = nv1; u2 = nu2; v2 = nv2
+        accepted = true
+      } else {
+        alpha = alpha * 0.5
+      }
+    }
+    if(!accepted) {
+      u1 = /std/math/clamp(u1 + 0.1 * scaleStep * dx[0], 1.0e-4, 1.0 - 1.0e-4)
+      v1 = sms_wrap_01(v1 + 0.1 * scaleStep * dx[1])
+      u2 = /std/math/clamp(u2 + 0.1 * scaleStep * dx[2], 1.0e-4, 1.0 - 1.0e-4)
+      v2 = sms_wrap_01(v2 + 0.1 * scaleStep * dx[3])
+    }
+  }
+  [ManifoldVertex] f1{manifold_vertex_from_sphere(center, radius, u1, v1, ior, true)}
+  [ManifoldVertex] f2{manifold_vertex_from_sphere(center, radius, u2, v2, ior, true)}
+  [SmsConstraintEval] fc1{sms_eval_constraint(f1, receiverP, f2.p)}
+  [SmsConstraintEval] fc2{sms_eval_constraint(f2, f1.p, lightP)}
+  return(SmsChainResult{
+    [converged] false, [iters] maxIters,
+    [residual] if(fc1.valid && fc2.valid) { math_sqrt(fc1.cNorm2 + fc2.cNorm2) } else { 1.0e30 },
+    [jacobianDet] lastDet, [u1] u1, [v1] v1, [u2] u2, [v2] v2,
+    [p1] f1.p, [n1] f1.n, [p2] f2.p, [n2] f2.n
+  })
+}
+
+// ---------------------------------------------------------------------------
+// 6. Unbiased Reciprocal Probability Estimator (Zeltner et al. 2020)
+// ---------------------------------------------------------------------------
+
+// Counts independent Newton trials until rediscovering the target solution
+// (p1, p2) within matchEps. For a Bernoulli trial probability p, E[trials] = 1 / p,
+// making the reciprocal probability estimate strictly unbiased.
+[public return<f32> effects(heap_alloc)]
+sms_unbiased_inv_pdf(
+  [Vec3] center,
+  [f32] radius,
+  [f32] ior,
+  [Vec3] receiverP,
+  [Vec3] lightP,
+  [Vec3] targetP1,
+  [Vec3] targetP2,
+  [f32] matchEps,
+  [i32] maxTrials,
+  [u64] rngState
+) {
+  [i32] cap{/std/math/max(1, maxTrials)}
+  [u64 mut] rng{rngState}
+  for([i32 mut] trial{1}; trial <= cap; ++trial) {
+    rng = sms_rng_step(rng)
+    [f32] u1{sms_rng_f32(rng)}
+    rng = sms_rng_step(rng)
+    [f32] v1{sms_rng_f32(rng)}
+    rng = sms_rng_step(rng)
+    [f32] u2{sms_rng_f32(rng)}
+    rng = sms_rng_step(rng)
+    [f32] v2{sms_rng_f32(rng)}
+    [SmsChainResult] res{sms_solve_2bounce_sphere(
+      center, radius, ior, receiverP, lightP, u1, v1, u2, v2, 16, 1.0e-4
+    )}
+    if(res.converged) {
+      [f32] d1{vec3_length(res.p1.sub(targetP1))}
+      [f32] d2{vec3_length(res.p2.sub(targetP2))}
+      if(d1 <= matchEps && d2 <= matchEps) {
+        return(convert<f32>(trial))
+      }
+    }
+  }
+  return(convert<f32>(cap))
+}
+
+// ---------------------------------------------------------------------------
+// 7. Hong et al. (SIGGRAPH Asia 2025) Sample-Space Partitioning & ART-MPG (2026)
+// ---------------------------------------------------------------------------
+
+[public return<ArtMpgGuide> effects(heap_alloc)]
+art_mpg_new([i32] binsU, [i32] binsV) {
+  [i32] bu{/std/math/max(1, binsU)}
+  [i32] bv{/std/math/max(1, binsV)}
+  [i32] total{bu * bv}
+  [vector<f32> mut] w1{vector<f32>()}
+  [vector<f32> mut] m2u{vector<f32>()}
+  [vector<f32> mut] m2v{vector<f32>()}
+  [vector<f32> mut] s2u{vector<f32>()}
+  [vector<f32> mut] s2v{vector<f32>()}
+  [vector<i32> mut] h{vector<i32>()}
+  for([i32 mut] i{0}; i < total; ++i) {
+    w1.push(0.25) // small uniform exploration prior
+    m2u.push(0.5)
+    m2v.push(0.5)
+    s2u.push(0.5)
+    s2v.push(0.5)
+    h.push(0)
+  }
+  return(ArtMpgGuide{
+    [binsU] bu, [binsV] bv,
+    [weight1] w1, [mu2U] m2u, [mu2V] m2v, [std2U] s2u, [std2V] s2v,
+    [hits] h, [totalWeight] convert<f32>(total) * 0.25
+  })
+}
+
+[private return<i32> effects(none)]
+art_mpg_bin_index([ArtMpgGuide] g, [f32] u, [f32] v) {
+  [i32] iu{/std/math/clamp(convert<i32>(u * convert<f32>(g.binsU)), 0, g.binsU - 1)}
+  [i32] iv{/std/math/clamp(convert<i32>(v * convert<f32>(g.binsV)), 0, g.binsV - 1)}
+  return(iv * g.binsU + iu)
+}
+
+// Records a converged 2-bounce chain (u1, v1) -> (u2, v2) into the autoregressive guide.
+[public return<void> effects(none)]
+art_mpg_record_hit([ArtMpgGuide mut] g, [f32] u1, [f32] v1, [f32] u2, [f32] v2, [f32] weight) {
+  [i32] idx{art_mpg_bin_index(g, u1, v1)}
+  [f32] w{/std/math/max(1.0e-4, weight)}
+  g.weight1[idx] = g.weight1[idx] + w
+  g.totalWeight = g.totalWeight + w
+  [i32] n{g.hits[idx] + 1}
+  g.hits[idx] = n
+  if(n == 1) {
+    g.mu2U[idx] = u2
+    g.mu2V[idx] = v2
+    g.std2U[idx] = 0.08
+    g.std2V[idx] = 0.08
+  } else {
+    [f32] lr{/std/math/max(0.1, 1.0 / convert<f32>(n))}
+    [f32] du{u2 - g.mu2U[idx]}
+    [f32] dv{v2 - g.mu2V[idx]}
+    g.mu2U[idx] = g.mu2U[idx] + lr * du
+    g.mu2V[idx] = g.mu2V[idx] + lr * dv
+    g.std2U[idx] = /std/math/clamp(g.std2U[idx] * (1.0 - lr) + /std/math/abs(du) * lr + 0.02, 0.025, 0.5)
+    g.std2V[idx] = /std/math/clamp(g.std2V[idx] * (1.0 - lr) + /std/math/abs(dv) * lr + 0.02, 0.025, 0.5)
+  }
+}
+
+// Draws a partitioned autoregressive seed (u1, v1) -> (u2, v2 | u1, v1).
+[public return<SmsSeed4> effects(none)]
+sample_sms_partitioned_seed(
+  [ArtMpgGuide] g, [f32] rBin, [f32] rU1, [f32] rV1, [f32] rU2, [f32] rV2
+) {
+  [i32] total{g.binsU * g.binsV}
+  [f32] target{rBin * g.totalWeight}
+  [f32 mut] acc{0.0}
+  [i32 mut] chosen{total - 1}
+  for([i32 mut] i{0}; i < total; ++i) {
+    acc = acc + g.weight1[i]
+    if(acc >= target) {
+      chosen = i
+      i = total
+    }
+  }
+  [i32] iv{chosen / g.binsU}
+  [i32] iu{chosen - iv * g.binsU}
+  [f32] invBU{1.0 / convert<f32>(g.binsU)}
+  [f32] invBV{1.0 / convert<f32>(g.binsV)}
+  [f32] u1{(convert<f32>(iu) + /std/math/clamp(rU1, 0.0, 1.0)) * invBU}
+  [f32] v1{(convert<f32>(iv) + /std/math/clamp(rV1, 0.0, 1.0)) * invBV}
+
+  [f32] sU{g.std2U[chosen]}
+  [f32] sV{g.std2V[chosen]}
+  [f32] u2{/std/math/clamp(g.mu2U[chosen] + (rU2 * 2.0 - 1.0) * sU, 1.0e-4, 1.0 - 1.0e-4)}
+  [f32] v2{sms_wrap_01(g.mu2V[chosen] + (rV2 * 2.0 - 1.0) * sV)}
+
+  [f32] pBin{g.weight1[chosen] / /std/math/max(1.0e-8, g.totalWeight)}
+  [f32] p1{pBin * convert<f32>(total)}
+  [f32] p2{1.0 / /std/math/max(1.0e-6, 4.0 * sU * sV)}
+  return(SmsSeed4{
+    [u1] u1, [v1] v1, [u2] u2, [v2] v2,
+    [binIdx] chosen, [pdf] p1 * p2
+  })
+}

@@ -1,0 +1,308 @@
+// Unit tests for src/math/{bits,mat4,quat_ext,geometry}.prime.
+import /std/test/*
+import /std/math/*
+import /std/maybe/*
+import<"../../src/math/bits.prime">
+import<"../../src/math/mat4.prime">
+import<"../../src/math/quat_ext.prime">
+import<"../../src/math/geometry.prime">
+
+[private return<bool> effects(none)]
+near([f32] a, [f32] b, [f32] eps) {
+  return(/std/math/abs(a - b) <= eps)
+}
+
+[test effects(none)]
+bits_powers_and_flags() {
+  check(pow2_i32(0) == 1)
+  check(pow2_i32(1) == 2)
+  check(pow2_i32(10) == 1024)
+  check(pow2_i32(-3) == 1)
+
+  check(pow2_i64(0) == 1i64)
+  check(pow2_i64(32) == 4294967296i64)
+
+  check(pow2_u32(0) == 1u32)
+  check(pow2_u32(8) == 256u32)
+
+  [i32 mut] flags{0}
+  check(!has_bit_i32(flags, 4))
+  flags = set_bit_i32(flags, 4)
+  flags = set_bit_i32(flags, 4) // idempotent
+  check(has_bit_i32(flags, 4))
+  check(!has_bit_i32(flags, 2))
+  flags = set_bit_i32(flags, 1)
+  check(flags == 5)
+  flags = clear_bit_i32(flags, 4)
+  check(flags == 1)
+  flags = clear_bit_i32(flags, 4) // idempotent
+  check(flags == 1)
+  check(!has_bit_i32(flags, 0))
+  check(!has_bit_i32(flags, -1))
+}
+
+[test effects(none)]
+bits_u32_and_or_xor() {
+  check(bit_and_u32(0x0F0Fu32, 0x00FFu32) == 0x000Fu32)
+  check(bit_or_u32(0x0F00u32, 0x00F0u32) == 0x0FF0u32)
+  check(bit_xor_u32(0x0FF0u32, 0x00FFu32) == 0x0F0Fu32)
+  check(bit_and_u32(0u32, 0xFFFFFFFFu32) == 0u32)
+  check(bit_xor_u32(12345u32, 12345u32) == 0u32)
+}
+
+[test effects(none)]
+bits_twin_and_pair_packing() {
+  for([i32 mut] he{0}; he < 20; ++he) {
+    [i32] tw{he_twin(he)}
+    check(tw != he)
+    check(he_twin(tw) == he)
+  }
+  check(he_twin(0) == 1)
+  check(he_twin(1) == 0)
+  check(he_twin(6) == 7)
+  check(he_twin(7) == 6)
+
+  // Non-negative pair
+  [i64] k1{pack_i32_pair(42, 99)}
+  check(unpack_i32_hi(k1) == 42)
+  check(unpack_i32_lo(k1) == 99)
+
+  // Negative combinations
+  [i64] k2{pack_i32_pair(-1, 5)}
+  check(unpack_i32_hi(k2) == -1)
+  check(unpack_i32_lo(k2) == 5)
+
+  [i64] k3{pack_i32_pair(-1, -2)}
+  check(unpack_i32_hi(k3) == -1)
+  check(unpack_i32_lo(k3) == -2)
+
+  [i64] k4{pack_i32_pair(100000, -98765)}
+  check(unpack_i32_hi(k4) == 100000)
+  check(unpack_i32_lo(k4) == -98765)
+
+  [i64] k5{pack_i32_pair(0, 0)}
+  check(k5 == 0i64)
+  check(unpack_i32_hi(k5) == 0)
+  check(unpack_i32_lo(k5) == 0)
+}
+
+[test effects(none)]
+vec3_and_mat4_basics() {
+  [Vec3] h{vec3_hadamard(Vec3{2.0, 3.0, 4.0}, Vec3{-1.0, 0.5, 2.0})}
+  check(vec3_near_equal(h, Vec3{-2.0, 1.5, 8.0}, 1.0e-5))
+
+  [Vec3] c{vec3_clamp(Vec3{-5.0, 0.5, 10.0}, Vec3{0.0, 0.0, 0.0}, Vec3{1.0, 1.0, 1.0})}
+  check(vec3_near_equal(c, Vec3{0.0, 0.5, 1.0}, 1.0e-5))
+
+  [Mat4] id{mat4_identity()}
+  check(near(mat4_determinant(id), 1.0, 1.0e-5))
+  check(vec3_near_equal(mat4_transform_point(id, Vec3{1.0, 2.0, 3.0}), Vec3{1.0, 2.0, 3.0}, 1.0e-5))
+
+  // Singular matrix returns none on try_inverse, identity on inverse
+  [Mat4] zero{Mat4{}}
+  check(mat4_try_inverse(zero).isEmpty())
+  check(near(mat4_determinant(mat4_inverse(zero)), 1.0, 1.0e-5))
+
+  // Translation + Rotation + Scale round-trip
+  [Vec3] t{Vec3{3.0, -4.0, 5.0}}
+  [Quat] r{quat_from_axis_angle(Vec3{0.0, 1.0, 0.0}, 1.5707963)}
+  [Vec3] s{Vec3{2.0, 3.0, 4.0}}
+  [Mat4] m{mat4_trs(t, r, s)}
+  [Mat4] invM{mat4_inverse(m)}
+  [Vec3] p{Vec3{1.0, 2.0, 3.0}}
+  [Vec3] wp{mat4_transform_point(m, p)}
+  [Vec3] back{mat4_transform_point(invM, wp)}
+  check(vec3_near_equal(back, p, 1.0e-4))
+  check(near(mat4_determinant(m), 24.0, 1.0e-4))
+
+  // Transpose
+  [Mat4] tr{mat4_transpose(mat4_translation(Vec3{7.0, 8.0, 9.0}))}
+  check(near(mat4_get(tr, 12), 7.0, 1.0e-5))
+  check(near(mat4_get(tr, 13), 8.0, 1.0e-5))
+  check(near(mat4_get(tr, 14), 9.0, 1.0e-5))
+  check(near(mat4_get(tr, 3), 0.0, 1.0e-5))
+
+  // Transform direction ignores translation
+  [Vec3] dir{mat4_transform_dir(mat4_translation(Vec3{10.0, 20.0, 30.0}), Vec3{1.0, 0.0, 0.0})}
+  check(vec3_near_equal(dir, Vec3{1.0, 0.0, 0.0}, 1.0e-5))
+
+  // Rotation matrix matches quaternion rotation
+  [Mat4] rm{mat4_rotation_axis_angle(Vec3{0.0, 1.0, 0.0}, 1.5707963)}
+  check(vec3_near_equal(mat4_transform_dir(rm, Vec3{1.0, 0.0, 0.0}), Vec3{0.0, 0.0, -1.0}, 2.0e-3))
+}
+
+[test effects(none)]
+projections_and_unproject_round_trip() {
+  [Vec3] eye{Vec3{0.0, 0.0, 10.0}}
+  [Vec3] target{Vec3{0.0, 0.0, 0.0}}
+  [Vec3] up{Vec3{0.0, 1.0, 0.0}}
+  [Mat4] view{mat4_look_at(eye, target, up)}
+  [Mat4] proj{mat4_perspective_zo(1.04719755, 16.0 / 9.0, 1.0, 100.0)}
+  [Mat4] vp{proj * view}
+
+  // Near plane maps to NDC z = 0, far plane maps to NDC z = 1
+  [Maybe<Vec3>] sNear{project_to_screen(Vec3{0.0, 0.0, 9.0}, vp, 0.0, 0.0, 800.0, 450.0)}
+  [Maybe<Vec3>] sFar{project_to_screen(Vec3{0.0, 0.0, -90.0}, vp, 0.0, 0.0, 800.0, 450.0)}
+  check(sNear.isSome())
+  check(sFar.isSome())
+  [Vec3] pNear{sNear.unwrapOr(Vec3{})}
+  [Vec3] pFar{sFar.unwrapOr(Vec3{})}
+  check(near(pNear.x, 400.0, 1.0e-3))
+  check(near(pNear.y, 225.0, 1.0e-3))
+  check(near(pNear.z, 0.0, 1.0e-4))
+  check(near(pFar.z, 1.0, 1.0e-4))
+
+  // Point behind camera returns none
+  check(project_to_screen(Vec3{0.0, 0.0, 20.0}, vp, 0.0, 0.0, 800.0, 450.0).isEmpty())
+
+  // Round-trip: project a 3D point, unproject ray, verify ray passes through point
+  [Vec3] worldPt{Vec3{2.5, -1.25, -3.0}}
+  [Maybe<Vec3>] scrOpt{project_to_screen(worldPt, vp, 10.0, 20.0, 800.0, 450.0)}
+  check(scrOpt.isSome())
+  [Vec3] scr{scrOpt.unwrapOr(Vec3{})}
+  [Mat4] invVP{mat4_inverse(vp)}
+  [Ray] ray{unproject_ray(scr.x, scr.y, 10.0, 20.0, 800.0, 450.0, invVP)}
+  check(ray_point_dist_sq(ray, worldPt) < 1.0e-3)
+
+  // Ortho [0, 1] NDC depth check
+  [Mat4] ortho{mat4_ortho_zo(-10.0, 10.0, -5.0, 5.0, 1.0, 21.0)}
+  [Vec3] oNear{mat4_transform_point(ortho, Vec3{0.0, 0.0, -1.0})}
+  [Vec3] oFar{mat4_transform_point(ortho, Vec3{0.0, 0.0, -21.0})}
+  check(near(oNear.z, 0.0, 1.0e-5))
+  check(near(oFar.z, 1.0, 1.0e-5))
+}
+
+[test effects(none)]
+quat_ext_and_orbit() {
+  [Quat] qi{quat_identity()}
+  check(near(qi.w, 1.0, 1.0e-6))
+  check(vec3_near_equal(quat_rotate_vec3(qi, Vec3{1.0, 2.0, 3.0}), Vec3{1.0, 2.0, 3.0}, 1.0e-5))
+
+  [Quat] qy90{quat_from_axis_angle(Vec3{0.0, 1.0, 0.0}, 1.5707963)}
+  check(vec3_near_equal(quat_rotate_vec3(qy90, Vec3{1.0, 0.0, 0.0}), Vec3{0.0, 0.0, -1.0}, 1.0e-4))
+  [Quat] invQ{quat_conjugate(qy90)}
+  check(vec3_near_equal(quat_rotate_vec3(invQ, Vec3{0.0, 0.0, -1.0}), Vec3{1.0, 0.0, 0.0}, 1.0e-4))
+
+  // Slerp midpoint
+  [Quat] mid{quat_slerp(qi, qy90, 0.5)}
+  [Vec3] vMid{quat_rotate_vec3(mid, Vec3{1.0, 0.0, 0.0})}
+  check(near(vMid.x, 0.70710678, 1.0e-4))
+  check(near(vMid.z, -0.70710678, 1.0e-4))
+
+  // Shortest path when dot < 0
+  [Quat] negQy{Quat{-qy90.x, -qy90.y, -qy90.z, -qy90.w}}
+  [Quat] midNeg{quat_slerp(qi, negQy, 0.5)}
+  [Vec3] vMidNeg{quat_rotate_vec3(midNeg, Vec3{1.0, 0.0, 0.0})}
+  check(vec3_near_equal(vMid, vMidNeg, 1.0e-4))
+
+  // from_to including parallel and anti-parallel
+  [Quat] ft{quat_from_to(Vec3{1.0, 0.0, 0.0}, Vec3{0.0, 1.0, 0.0})}
+  check(vec3_near_equal(quat_rotate_vec3(ft, Vec3{1.0, 0.0, 0.0}), Vec3{0.0, 1.0, 0.0}, 1.0e-4))
+  [Quat] ftOpp{quat_from_to(Vec3{1.0, 0.0, 0.0}, Vec3{-1.0, 0.0, 0.0})}
+  check(vec3_near_equal(quat_rotate_vec3(ftOpp, Vec3{1.0, 0.0, 0.0}), Vec3{-1.0, 0.0, 0.0}, 2.0e-3))
+  [Quat] ftSame{quat_from_to(Vec3{0.0, 1.0, 0.0}, Vec3{0.0, 1.0, 0.0})}
+  check(near(quat_dot(ftSame, qi), 1.0, 1.0e-5))
+
+  // Euler round-trip
+  [Vec3] euler{Vec3{0.3, -0.4, 0.7}}
+  [Quat] qe{quat_from_euler_xyz(euler)}
+  [Vec3] eulerBack{quat_to_euler_xyz(qe)}
+  check(vec3_near_equal(euler, eulerBack, 1.0e-4))
+
+  // Orbit preserves distance from target and rotates smoothly past the pole
+  [OrbitState] o1{orbit_camera_delta(Vec3{0.0, 0.0, 10.0}, Vec3{0.0, 0.0, 0.0}, Vec3{0.0, 1.0, 0.0}, 0.0, 2.0)}
+  check(near(vec3_length(o1.eye), 10.0, 1.0e-4))
+  check(near(vec3_length(o1.up), 1.0, 1.0e-4))
+  check(o1.up.y < 0.0) // smoothly inverted past zenith without pole-flip lock
+}
+
+[test effects(none)]
+aabb_plane_and_frustum() {
+  [AABB mut] b{aabb_empty()}
+  check(!aabb_is_valid(b))
+  b = aabb_expand_point(b, Vec3{-1.0, -2.0, -3.0})
+  b = aabb_expand_point(b, Vec3{3.0, 4.0, 5.0})
+  check(aabb_is_valid(b))
+  check(vec3_near_equal(aabb_center(b), Vec3{1.0, 1.0, 1.0}, 1.0e-5))
+  check(vec3_near_equal(aabb_extents(b), Vec3{4.0, 6.0, 8.0}, 1.0e-5))
+
+  [AABB] other{AABB{[minPt] Vec3{2.0, 3.0, 4.0}, [maxPt] Vec3{6.0, 6.0, 6.0}}}
+  [AABB] farBox{AABB{[minPt] Vec3{20.0, 20.0, 20.0}, [maxPt] Vec3{21.0, 21.0, 21.0}}}
+  check(aabb_overlaps(b, other))
+  check(!aabb_overlaps(b, farBox))
+
+  [Ray] hitRay{Ray{[origin] Vec3{1.0, 1.0, 15.0}, [dir] Vec3{0.0, 0.0, -1.0}}}
+  [Maybe<f32>] ht{aabb_ray_intersect(b, hitRay)}
+  check(ht.isSome())
+  check(near(ht.unwrapOr(-1.0), 10.0, 1.0e-4))
+
+  [Ray] missRay{Ray{[origin] Vec3{10.0, 10.0, 15.0}, [dir] Vec3{0.0, 0.0, -1.0}}}
+  check(aabb_ray_intersect(b, missRay).isEmpty())
+
+  // Plane
+  [Plane] pl{plane_from_point_normal(Vec3{0.0, 2.0, 0.0}, Vec3{0.0, 5.0, 0.0})}
+  check(near(plane_signed_dist(pl, Vec3{0.0, 5.0, 0.0}), 3.0, 1.0e-5))
+  [Ray] downRay{Ray{[origin] Vec3{1.0, 6.0, 2.0}, [dir] Vec3{0.0, -1.0, 0.0}}}
+  [Maybe<f32>] pt{plane_ray_intersect(pl, downRay)}
+  check(pt.isSome())
+  check(near(pt.unwrapOr(-1.0), 4.0, 1.0e-4))
+
+  // Frustum
+  [Mat4] fProj{mat4_perspective_zo(1.04719755, 16.0 / 9.0, 1.0, 100.0)}
+  [Mat4] fView{mat4_look_at(Vec3{0.0, 0.0, 10.0}, Vec3{0.0, 0.0, 0.0}, Vec3{0.0, 1.0, 0.0})}
+  [Mat4] vp{fProj * fView}
+  [Frustum] fr{frustum_from_view_proj(vp)}
+  check(frustum_contains_point(fr, Vec3{0.0, 0.0, 0.0}))
+  check(!frustum_contains_point(fr, Vec3{0.0, 0.0, 10.5}))
+  check(!frustum_contains_point(fr, Vec3{0.0, 0.0, -120.0}))
+  check(frustum_intersects_aabb(fr, b))
+  check(!frustum_intersects_aabb(fr, farBox))
+}
+
+[test effects(none)]
+triangle_line_and_2d_picking() {
+  // CCW front-facing triangle facing +Z
+  [Vec3] v0{Vec3{-1.0, -1.0, 0.0}}
+  [Vec3] v1{Vec3{ 1.0, -1.0, 0.0}}
+  [Vec3] v2{Vec3{ 0.0,  1.0, 0.0}}
+  [Ray] front{Ray{[origin] Vec3{0.0, 0.0, 5.0}, [dir] Vec3{0.0, 0.0, -1.0}}}
+  [TriHit] h1{ray_triangle_intersect(front, v0, v1, v2, true)}
+  check(h1.hit)
+  check(near(h1.t, 5.0, 1.0e-4))
+  check(h1.u >= 0.0 && h1.v >= 0.0 && h1.u + h1.v <= 1.0)
+
+  // Backface cull vs no-cull
+  [Ray] back{Ray{[origin] Vec3{0.0, 0.0, -5.0}, [dir] Vec3{0.0, 0.0, 1.0}}}
+  check(!ray_triangle_intersect(back, v0, v1, v2, true).hit)
+  check(ray_triangle_intersect(back, v0, v1, v2, false).hit)
+
+  // Miss
+  [Ray] miss{Ray{[origin] Vec3{5.0, 5.0, 5.0}, [dir] Vec3{0.0, 0.0, -1.0}}}
+  check(!ray_triangle_intersect(miss, v0, v1, v2, false).hit)
+
+  // Edge hit
+  [Ray] edge{Ray{[origin] Vec3{0.0, -1.0, 5.0}, [dir] Vec3{0.0, 0.0, -1.0}}}
+  check(ray_triangle_intersect(edge, v0, v1, v2, true).hit)
+
+  // Ray-line closest
+  [Ray] rPick{Ray{[origin] Vec3{2.0, 0.5, 5.0}, [dir] Vec3{0.0, 0.0, -1.0}}}
+  [RayLineHit] rl{ray_line_closest(rPick, Vec3{0.0, 0.0, 0.0}, Vec3{4.0, 0.0, 0.0}, true)}
+  check(rl.valid)
+  check(near(rl.rayT, 5.0, 1.0e-4))
+  check(near(rl.lineT, 0.5, 1.0e-4))
+  check(near(rl.dist, 0.5, 1.0e-4))
+
+  // 2D segment distance and rect containment
+  check(near(point_segment_dist_sq_2d(5.0, 3.0, 0.0, 0.0, 10.0, 0.0), 9.0, 1.0e-4))
+  check(near(point_segment_dist_sq_2d(12.0, 0.0, 0.0, 0.0, 10.0, 0.0), 4.0, 1.0e-4))
+  check(point_in_rect_2d(5.0, 5.0, 10.0, 10.0, 0.0, 0.0)) // inverted drag rect
+  check(!point_in_rect_2d(15.0, 5.0, 0.0, 0.0, 10.0, 10.0))
+
+  // Signed angle on plane
+  [f32] aPos{signed_angle_on_plane(Vec3{1.0, 0.0, 0.0}, Vec3{0.0, 1.0, 0.0}, Vec3{0.0, 0.0, 1.0})}
+  [f32] aNeg{signed_angle_on_plane(Vec3{1.0, 0.0, 0.0}, Vec3{0.0, -1.0, 0.0}, Vec3{0.0, 0.0, 1.0})}
+  [f32] aZero{signed_angle_on_plane(Vec3{1.0, 0.0, 0.0}, Vec3{1.0, 0.0, 0.0}, Vec3{0.0, 0.0, 1.0})}
+  check(near(aPos, 1.5707963, 1.0e-4))
+  check(near(aNeg, -1.5707963, 1.0e-4))
+  check(near(aZero, 0.0, 1.0e-5))
+}

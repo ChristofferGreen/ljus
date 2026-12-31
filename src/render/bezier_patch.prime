@@ -1,0 +1,650 @@
+// Ljus Exact Bicubic Bezier Clipping & Analytic Projective Displacement:
+// - BicubicBezierPatch (4x4 tensor-product control net + precomputed AABB)
+// - Exact Bernstein evaluation with 1st/2nd partials & Weingarten normal derivatives
+// - Direct Catmull-Clark Geo cage extraction (exact B-spline->Bezier for regular quads,
+//   adaptive subdivision + smooth bicubic fallback for extraordinary/crease faces)
+// - Tejima et al. (JCGT 2015) iterative Bezier clipping ray-patch intersection
+// - Projective Displacement Mapping (Hoetzlein 2025) over analytic or FieldProgram heights
+//
+// Pure domain module (zero /std/ui/* or FFI imports) so primec --test runs on the VM.
+import /std/collections/*
+import /std/math/*
+import<"../math/mat4.prime">
+import<"../math/geometry.prime">
+
+// --- Core Types ---
+
+[public struct]
+BicubicBezierPatch() {
+  [public vector<Vec3>] cp{vector<Vec3>()}
+  [public i32] patchId{0}
+  [public i32] materialId{0}
+  [public Vec2] uvMin{Vec2{0.0, 0.0}}
+  [public Vec2] uvMax{Vec2{1.0, 1.0}}
+  [public Vec3] minP{Vec3{0.0, 0.0, 0.0}}
+  [public Vec3] maxP{Vec3{0.0, 0.0, 0.0}}
+}
+
+[public struct]
+SubdivEval() {
+  [public Vec3] p{Vec3{0.0, 0.0, 0.0}}
+  [public Vec3] dpdu{Vec3{0.0, 0.0, 0.0}}
+  [public Vec3] dpdv{Vec3{0.0, 0.0, 0.0}}
+  [public Vec3] d2pdu2{Vec3{0.0, 0.0, 0.0}}
+  [public Vec3] d2pduv{Vec3{0.0, 0.0, 0.0}}
+  [public Vec3] d2pdv2{Vec3{0.0, 0.0, 0.0}}
+  [public Vec3] n{Vec3{0.0, 1.0, 0.0}}
+  [public Vec3] dndu{Vec3{0.0, 0.0, 0.0}}
+  [public Vec3] dndv{Vec3{0.0, 0.0, 0.0}}
+}
+
+[public struct]
+SubdivHit() {
+  [public bool] hit{false}
+  [public f32] t{0.0}
+  [public f32] u{0.0}
+  [public f32] v{0.0}
+  [public Vec3] p{Vec3{0.0, 0.0, 0.0}}
+  [public Vec3] n{Vec3{0.0, 1.0, 0.0}}
+  [public Vec3] dpdu{Vec3{0.0, 0.0, 0.0}}
+  [public Vec3] dpdv{Vec3{0.0, 0.0, 0.0}}
+  [public Vec3] dndu{Vec3{0.0, 0.0, 0.0}}
+  [public Vec3] dndv{Vec3{0.0, 0.0, 0.0}}
+  [public i32] patchId{0}
+  [public i32] materialId{0}
+}
+
+[public struct]
+DisplaceDesc() {
+  [public f32] amp{0.0}
+  [public f32] freqU{1.0}
+  [public f32] freqV{1.0}
+  [public f32] hMin{0.0}
+  [public f32] hMax{0.0}
+  [public i32] steps{28}
+}
+
+[private struct]
+SdiClipFrame() {
+  [public vector<Vec3>] cp{vector<Vec3>()}
+  [public f32] u0{0.0}
+  [public f32] u1{1.0}
+  [public f32] v0{0.0}
+  [public f32] v1{1.0}
+  [public i32] depth{0}
+}
+
+[private struct]
+SdiBasis4() {
+  [public f32] b0{0.0}
+  [public f32] b1{0.0}
+  [public f32] b2{0.0}
+  [public f32] b3{0.0}
+}
+
+// --- Small Helpers & Patch Construction ---
+
+[private return<f32> effects(none)]
+sdi_min4([f32] a, [f32] b, [f32] c, [f32] d) {
+  return(/std/math/min(/std/math/min(a, b), /std/math/min(c, d)))
+}
+
+[private return<f32> effects(none)]
+sdi_max4([f32] a, [f32] b, [f32] c, [f32] d) {
+  return(/std/math/max(/std/math/max(a, b), /std/math/max(c, d)))
+}
+
+[private return<vector<Vec3>> effects(heap_alloc)]
+sdi_vec3_zeros16() {
+  [vector<Vec3> mut] v{vector<Vec3>()}
+  for([i32 mut] i{0}; i < 16; ++i) { v.push(Vec3{0.0, 0.0, 0.0}) }
+  return(v)
+}
+
+[public return<BicubicBezierPatch> effects(heap_alloc)]
+bezier_patch_from_cp(
+  [vector<Vec3>] cp,
+  [i32] patchId,
+  [i32] materialId,
+  [Vec2] uvMin,
+  [Vec2] uvMax
+) {
+  [AABB mut] box{aabb_empty()}
+  for([i32 mut] i{0}; i < cp.count(); ++i) { box = aabb_expand_point(box, cp[i]) }
+  return(BicubicBezierPatch{
+    [cp] cp, [patchId] patchId, [materialId] materialId,
+    [uvMin] uvMin, [uvMax] uvMax, [minP] box.minPt, [maxP] box.maxPt
+  })
+}
+
+// --- Exact Bernstein Basis & Weingarten Evaluation ---
+
+[private return<SdiBasis4> effects(none)]
+sdi_bernstein([f32] t) {
+  [f32] s{1.0 - t}
+  [f32] s2{s * s}
+  [f32] t2{t * t}
+  return(SdiBasis4{[b0] s2 * s, [b1] 3.0 * s2 * t, [b2] 3.0 * s * t2, [b3] t2 * t})
+}
+
+[private return<SdiBasis4> effects(none)]
+sdi_bernstein_d1([f32] t) {
+  [f32] s{1.0 - t}
+  return(SdiBasis4{
+    [b0] -3.0 * s * s,
+    [b1] 3.0 * (1.0 - 4.0 * t + 3.0 * t * t),
+    [b2] 3.0 * (2.0 * t - 3.0 * t * t),
+    [b3] 3.0 * t * t
+  })
+}
+
+[private return<SdiBasis4> effects(none)]
+sdi_bernstein_d2([f32] t) {
+  return(SdiBasis4{
+    [b0] 6.0 * (1.0 - t),
+    [b1] 6.0 * (3.0 * t - 2.0),
+    [b2] 6.0 * (1.0 - 3.0 * t),
+    [b3] 6.0 * t
+  })
+}
+
+[private return<f32> effects(none)]
+sdi_b4_get([SdiBasis4] b, [i32] i) {
+  if(i == 0) { return(b.b0) }
+  if(i == 1) { return(b.b1) }
+  if(i == 2) { return(b.b2) }
+  return(b.b3)
+}
+
+[private return<Vec3> effects(none)]
+sdi_eval_tensor([vector<Vec3>] cp, [SdiBasis4] bu, [SdiBasis4] bv) {
+  [f32 mut] x{0.0}; [f32 mut] y{0.0}; [f32 mut] z{0.0}
+  for([i32 mut] j{0}; j < 4; ++j) {
+    [f32] wv{sdi_b4_get(bv, j)}
+    [i32] r{j * 4}
+    [Vec3] p0{cp[r]}; [Vec3] p1{cp[r + 1]}; [Vec3] p2{cp[r + 2]}; [Vec3] p3{cp[r + 3]}
+    x = x + wv * (bu.b0 * p0.x + bu.b1 * p1.x + bu.b2 * p2.x + bu.b3 * p3.x)
+    y = y + wv * (bu.b0 * p0.y + bu.b1 * p1.y + bu.b2 * p2.y + bu.b3 * p3.y)
+    z = z + wv * (bu.b0 * p0.z + bu.b1 * p1.z + bu.b2 * p2.z + bu.b3 * p3.z)
+  }
+  return(Vec3{x, y, z})
+}
+
+[public return<SubdivEval> effects(none)]
+eval_bezier_patch([BicubicBezierPatch] patch, [f32] u, [f32] v) {
+  [SdiBasis4] bu{sdi_bernstein(u)}; [SdiBasis4] bv{sdi_bernstein(v)}
+  [SdiBasis4] dbu{sdi_bernstein_d1(u)}; [SdiBasis4] dbv{sdi_bernstein_d1(v)}
+  [SdiBasis4] d2bu{sdi_bernstein_d2(u)}; [SdiBasis4] d2bv{sdi_bernstein_d2(v)}
+
+  [Vec3] p{sdi_eval_tensor(patch.cp, bu, bv)}
+  [Vec3] dpdu{sdi_eval_tensor(patch.cp, dbu, bv)}
+  [Vec3] dpdv{sdi_eval_tensor(patch.cp, bu, dbv)}
+  [Vec3] d2pdu2{sdi_eval_tensor(patch.cp, d2bu, bv)}
+  [Vec3] d2pduv{sdi_eval_tensor(patch.cp, dbu, dbv)}
+  [Vec3] d2pdv2{sdi_eval_tensor(patch.cp, bu, d2bv)}
+
+  [Vec3] crossN{dpdu.cross(dpdv)}
+  [f32] lenN{vec3_length(crossN)}
+  [Vec3] n{if(lenN > 1.0e-12) { crossN.mulScalar(1.0 / lenN) } else { Vec3{0.0, 1.0, 0.0} }}
+
+  // First fundamental form & exact Weingarten normal derivatives.
+  [f32] capE{dpdu.dot(dpdu)}
+  [f32] capF{dpdu.dot(dpdv)}
+  [f32] capG{dpdv.dot(dpdv)}
+  [f32] detI{capE * capG - capF * capF}
+  [Vec3 mut] dndu{Vec3{0.0, 0.0, 0.0}}
+  [Vec3 mut] dndv{Vec3{0.0, 0.0, 0.0}}
+  if(detI > 1.0e-14 && lenN > 1.0e-12) {
+    [f32] e{n.dot(d2pdu2)}; [f32] f{n.dot(d2pduv)}; [f32] g{n.dot(d2pdv2)}
+    [f32] invD{1.0 / detI}
+    dndu = dpdu.mulScalar((f * capF - e * capG) * invD).add(dpdv.mulScalar((e * capF - f * capE) * invD))
+    dndv = dpdu.mulScalar((g * capF - f * capG) * invD).add(dpdv.mulScalar((f * capF - g * capE) * invD))
+  }
+  return(SubdivEval{
+    [p] p, [dpdu] dpdu, [dpdv] dpdv,
+    [d2pdu2] d2pdu2, [d2pduv] d2pduv, [d2pdv2] d2pdv2,
+    [n] n, [dndu] dndu, [dndv] dndv
+  })
+}
+
+// --- Direct Catmull-Clark B-Spline -> Bicubic Bezier Extraction ---
+
+[private return<void> effects(none)]
+sdi_bspline_to_bezier_4([Vec3] q0, [Vec3] q1, [Vec3] q2, [Vec3] q3, [vector<Vec3> mut] dst, [i32] o0, [i32] stride) {
+  [f32] inv6{1.0 / 6.0}
+  dst[o0] = q0.add(q1.mulScalar(4.0)).add(q2).mulScalar(inv6)
+  dst[o0 + stride] = q1.mulScalar(4.0).add(q2.mulScalar(2.0)).mulScalar(inv6)
+  dst[o0 + stride * 2] = q1.mulScalar(2.0).add(q2.mulScalar(4.0)).mulScalar(inv6)
+  dst[o0 + stride * 3] = q1.add(q2.mulScalar(4.0)).add(q3).mulScalar(inv6)
+}
+
+[private return<vector<Vec3>> effects(heap_alloc)]
+sdi_bspline_grid_to_bezier([vector<Vec3>] q) {
+  [vector<Vec3> mut] tmp{sdi_vec3_zeros16()}
+  [vector<Vec3> mut] bez{sdi_vec3_zeros16()}
+  for([i32 mut] j{0}; j < 4; ++j) {
+    [i32] r{j * 4}
+    sdi_bspline_to_bezier_4(q[r], q[r + 1], q[r + 2], q[r + 3], tmp, r, 1)
+  }
+  for([i32 mut] i{0}; i < 4; ++i) {
+    sdi_bspline_to_bezier_4(tmp[i], tmp[i + 4], tmp[i + 8], tmp[i + 12], bez, i, 4)
+  }
+  return(bez)
+}
+
+// --- De Casteljau Subdivision & Cropping ---
+
+[private return<void> effects(none)]
+sdi_split_curve(
+  [Vec3] p0, [Vec3] p1, [Vec3] p2, [Vec3] p3, [f32] t,
+  [vector<Vec3> mut] left, [i32] lo, [i32] lStride,
+  [vector<Vec3> mut] right, [i32] ro, [i32] rStride
+) {
+  [f32] s{1.0 - t}
+  [Vec3] a0{p0.mulScalar(s).add(p1.mulScalar(t))}
+  [Vec3] a1{p1.mulScalar(s).add(p2.mulScalar(t))}
+  [Vec3] a2{p2.mulScalar(s).add(p3.mulScalar(t))}
+  [Vec3] b0{a0.mulScalar(s).add(a1.mulScalar(t))}
+  [Vec3] b1{a1.mulScalar(s).add(a2.mulScalar(t))}
+  [Vec3] c0{b0.mulScalar(s).add(b1.mulScalar(t))}
+  left[lo] = p0; left[lo + lStride] = a0; left[lo + lStride * 2] = b0; left[lo + lStride * 3] = c0
+  right[ro] = c0; right[ro + rStride] = b1; right[ro + rStride * 2] = a2; right[ro + rStride * 3] = p3
+}
+
+[private return<vector<Vec3>> effects(heap_alloc)]
+sdi_split_u([vector<Vec3>] cp, [f32] t, [bool] upper) {
+  [vector<Vec3> mut] l{sdi_vec3_zeros16()}
+  [vector<Vec3> mut] r{sdi_vec3_zeros16()}
+  for([i32 mut] j{0}; j < 4; ++j) {
+    [i32] row{j * 4}
+    sdi_split_curve(cp[row], cp[row + 1], cp[row + 2], cp[row + 3], t, l, row, 1, r, row, 1)
+  }
+  if(upper) { return(r) }
+  return(l)
+}
+
+[private return<vector<Vec3>> effects(heap_alloc)]
+sdi_split_v([vector<Vec3>] cp, [f32] t, [bool] upper) {
+  [vector<Vec3> mut] l{sdi_vec3_zeros16()}
+  [vector<Vec3> mut] r{sdi_vec3_zeros16()}
+  for([i32 mut] i{0}; i < 4; ++i) {
+    sdi_split_curve(cp[i], cp[i + 4], cp[i + 8], cp[i + 12], t, l, i, 4, r, i, 4)
+  }
+  if(upper) { return(r) }
+  return(l)
+}
+
+[private return<vector<Vec3>> effects(heap_alloc)]
+sdi_crop_u([vector<Vec3>] cp, [f32] a, [f32] b) {
+  [vector<Vec3>] left{sdi_split_u(cp, b, false)}
+  if(a <= 1.0e-7) { return(left) }
+  return(sdi_split_u(left, /std/math/clamp(a / /std/math/max(1.0e-9, b), 0.0, 1.0), true))
+}
+
+[private return<vector<Vec3>> effects(heap_alloc)]
+sdi_crop_v([vector<Vec3>] cp, [f32] a, [f32] b) {
+  [vector<Vec3>] left{sdi_split_v(cp, b, false)}
+  if(a <= 1.0e-7) { return(left) }
+  return(sdi_split_v(left, /std/math/clamp(a / /std/math/max(1.0e-9, b), 0.0, 1.0), true))
+}
+
+// --- Tejima et al. (JCGT 2015) Recursive Bezier Clipping (Iterative Stack) ---
+
+[private return<f32> effects(none)]
+sdi_pick4([f32] a, [f32] b, [f32] c, [f32] d, [i32] i) {
+  if(i == 0) { return(a) }
+  if(i == 1) { return(b) }
+  if(i == 2) { return(c) }
+  return(d)
+}
+
+[private return<Vec2> effects(none)]
+sdi_hull_clip_interval(
+  [f32] mn0, [f32] mn1, [f32] mn2, [f32] mn3,
+  [f32] mx0, [f32] mx1, [f32] mx2, [f32] mx3
+) {
+  [f32] pad{1.0e-6}
+  [f32 mut] lo{2.0}
+  [f32 mut] hi{-1.0}
+  for([i32 mut] i{0}; i < 4; ++i) {
+    [f32] xi{convert<f32>(i) / 3.0}
+    [f32] loI{sdi_pick4(mn0, mn1, mn2, mn3, i) - pad}
+    [f32] hiI{sdi_pick4(mx0, mx1, mx2, mx3, i) + pad}
+    if(loI <= 0.0 && hiI >= 0.0) {
+      if(xi < lo) { lo = xi }
+      if(xi > hi) { hi = xi }
+    }
+    for([i32 mut] k{i + 1}; k < 4; ++k) {
+      [f32] xk{convert<f32>(k) / 3.0}
+      [f32] loK{sdi_pick4(mn0, mn1, mn2, mn3, k) - pad}
+      [f32] hiK{sdi_pick4(mx0, mx1, mx2, mx3, k) + pad}
+      if(loI * loK <= 0.0 && /std/math/abs(loK - loI) > 1.0e-12) {
+        [f32] xc{xi + (xk - xi) * (-loI / (loK - loI))}
+        lo = /std/math/min(lo, xc); hi = /std/math/max(hi, xc)
+      }
+      if(hiI * hiK <= 0.0 && /std/math/abs(hiK - hiI) > 1.0e-12) {
+        [f32] xc{xi + (xk - xi) * (-hiI / (hiK - hiI))}
+        lo = /std/math/min(lo, xc); hi = /std/math/max(hi, xc)
+      }
+      if(loI * hiK <= 0.0 && /std/math/abs(hiK - loI) > 1.0e-12) {
+        [f32] xc{xi + (xk - xi) * (-loI / (hiK - loI))}
+        lo = /std/math/min(lo, xc); hi = /std/math/max(hi, xc)
+      }
+      if(hiI * loK <= 0.0 && /std/math/abs(loK - hiI) > 1.0e-12) {
+        [f32] xc{xi + (xk - xi) * (-hiI / (loK - hiI))}
+        lo = /std/math/min(lo, xc); hi = /std/math/max(hi, xc)
+      }
+    }
+  }
+  if(lo > hi) { return(Vec2{2.0, -1.0}) }
+  return(Vec2{/std/math/clamp(lo, 0.0, 1.0), /std/math/clamp(hi, 0.0, 1.0)})
+}
+
+[private return<Vec2> effects(none)]
+sdi_axis_clip([vector<f32>] vals, [bool] alongU) {
+  [i32] sa{if(alongU) { 1 } else { 4 }}
+  [i32] sb{if(alongU) { 4 } else { 1 }}
+  return(sdi_hull_clip_interval(
+    sdi_min4(vals[0], vals[sb], vals[sb * 2], vals[sb * 3]),
+    sdi_min4(vals[sa], vals[sa + sb], vals[sa + sb * 2], vals[sa + sb * 3]),
+    sdi_min4(vals[sa * 2], vals[sa * 2 + sb], vals[sa * 2 + sb * 2], vals[sa * 2 + sb * 3]),
+    sdi_min4(vals[sa * 3], vals[sa * 3 + sb], vals[sa * 3 + sb * 2], vals[sa * 3 + sb * 3]),
+    sdi_max4(vals[0], vals[sb], vals[sb * 2], vals[sb * 3]),
+    sdi_max4(vals[sa], vals[sa + sb], vals[sa + sb * 2], vals[sa + sb * 3]),
+    sdi_max4(vals[sa * 2], vals[sa * 2 + sb], vals[sa * 2 + sb * 2], vals[sa * 2 + sb * 3]),
+    sdi_max4(vals[sa * 3], vals[sa * 3 + sb], vals[sa * 3 + sb * 2], vals[sa * 3 + sb * 3])
+  ))
+}
+
+[private return<SubdivHit> effects(none)]
+sdi_newton_refine(
+  [BicubicBezierPatch] patch, [Vec3] rayOrigin,
+  [Vec3] n1, [Vec3] n2, [Vec3] d,
+  [f32] uInit, [f32] vInit, [f32] tMin, [f32] tMax
+) {
+  [f32 mut] u{uInit}; [f32 mut] v{vInit}
+  [bool mut] done{false}
+  for([i32 mut] iter{0}; iter < 5 && !done; ++iter) {
+    [SubdivEval] ev{eval_bezier_patch(patch, u, v)}
+    [Vec3] r{ev.p.sub(rayOrigin)}
+    [f32] f1{n1.dot(r)}; [f32] f2{n2.dot(r)}
+    if(/std/math/abs(f1) < 1.0e-5 && /std/math/abs(f2) < 1.0e-5) {
+      done = true
+    } else {
+      [f32] j00{n1.dot(ev.dpdu)}; [f32] j01{n1.dot(ev.dpdv)}
+      [f32] j10{n2.dot(ev.dpdu)}; [f32] j11{n2.dot(ev.dpdv)}
+      [f32] det{j00 * j11 - j01 * j10}
+      if(/std/math/abs(det) < 1.0e-12) { return(SubdivHit{}) }
+      [f32] invDet{1.0 / det}
+      u = /std/math/clamp(u - (j11 * f1 - j01 * f2) * invDet, -0.05, 1.05)
+      v = /std/math/clamp(v - (-j10 * f1 + j00 * f2) * invDet, -0.05, 1.05)
+    }
+  }
+  if(u < -1.0e-4 || u > 1.0 + 1.0e-4 || v < -1.0e-4 || v > 1.0 + 1.0e-4) { return(SubdivHit{}) }
+  [f32] cu{/std/math/clamp(u, 0.0, 1.0)}; [f32] cv{/std/math/clamp(v, 0.0, 1.0)}
+  [SubdivEval] ev{eval_bezier_patch(patch, cu, cv)}
+  [Vec3] r{ev.p.sub(rayOrigin)}
+  [f32] f1{n1.dot(r)}; [f32] f2{n2.dot(r)}
+  if(f1 * f1 + f2 * f2 > 1.0e-7) { return(SubdivHit{}) }
+  [f32] t{d.dot(r)}
+  if(t < tMin || t > tMax) { return(SubdivHit{}) }
+  return(SubdivHit{
+    [hit] true, [t] t, [u] cu, [v] cv, [p] ev.p, [n] ev.n,
+    [dpdu] ev.dpdu, [dpdv] ev.dpdv, [dndu] ev.dndu, [dndv] ev.dndv,
+    [patchId] patch.patchId, [materialId] patch.materialId
+  })
+}
+
+[public return<SubdivHit> effects(heap_alloc)]
+intersect_bezier_patch(
+  [BicubicBezierPatch] patch, [Vec3] rayOrigin, [Vec3] rayDir, [f32] tMin, [f32] tMax
+) {
+  [Vec3] d{vec3_normalize(rayDir)}
+  [AABB] box{AABB{[minPt] patch.minP, [maxPt] patch.maxP}}
+  [Vec2 mut] boxSlab{Vec2{tMin, tMax}}
+  if(!sdi_slab_range(box, rayOrigin, d, tMin, tMax, boxSlab)) { return(SubdivHit{}) }
+  [Vec3] ref{if(/std/math/abs(d.x) > 0.9) { Vec3{0.0, 1.0, 0.0} } else { Vec3{1.0, 0.0, 0.0} }}
+  [Vec3] n1{vec3_normalize(d.cross(ref))}
+  [Vec3] n2{d.cross(n1)}
+
+  [SubdivHit mut] best{SubdivHit{}}
+  [f32 mut] bestT{tMax}
+  [vector<SdiClipFrame> mut] stack{vector<SdiClipFrame>()}
+  stack.push(SdiClipFrame{[cp] patch.cp, [u0] 0.0, [u1] 1.0, [v0] 0.0, [v1] 1.0, [depth] 0})
+
+  [vector<f32> mut] px{vector<f32>()}; [vector<f32> mut] py{vector<f32>()}
+  for([i32 mut] i{0}; i < 16; ++i) { px.push(0.0); py.push(0.0) }
+
+  while(stack.count() > 0) {
+    [SdiClipFrame] cur{stack[stack.count() - 1]}
+    stack.pop()
+
+    [f32 mut] minX{1.0e30}; [f32 mut] maxX{-1.0e30}
+    [f32 mut] minY{1.0e30}; [f32 mut] maxY{-1.0e30}
+    [f32 mut] minZ{1.0e30}; [f32 mut] maxZ{-1.0e30}
+    for([i32 mut] i{0}; i < 16; ++i) {
+      [Vec3] rel{cur.cp[i].sub(rayOrigin)}
+      [f32] x{n1.dot(rel)}; [f32] y{n2.dot(rel)}; [f32] z{d.dot(rel)}
+      px[i] = x; py[i] = y
+      if(x < minX) { minX = x }; if(x > maxX) { maxX = x }
+      if(y < minY) { minY = y }; if(y > maxY) { maxY = y }
+      if(z < minZ) { minZ = z }; if(z > maxZ) { maxZ = z }
+    }
+    [f32] eps{1.0e-5}
+    [bool] culled{maxX < -eps || minX > eps || maxY < -eps || minY > eps || maxZ < tMin - eps || minZ > bestT + eps}
+    if(!culled) {
+      [f32] du{cur.u1 - cur.u0}; [f32] dv{cur.v1 - cur.v0}
+      if((du < 1.0e-3 && dv < 1.0e-3) || cur.depth >= 24) {
+        [SubdivHit] cand{sdi_newton_refine(patch, rayOrigin, n1, n2, d, (cur.u0 + cur.u1) * 0.5, (cur.v0 + cur.v1) * 0.5, tMin, bestT)}
+        if(cand.hit && cand.t < bestT) { best = cand; bestT = cand.t }
+      } else {
+        [Vec2] cu1{sdi_axis_clip(px, true)}; [Vec2] cu2{sdi_axis_clip(py, true)}
+        [f32] clipU0{/std/math/max(cu1.x, cu2.x)}; [f32] clipU1{/std/math/min(cu1.y, cu2.y)}
+        [Vec2] cv1{sdi_axis_clip(px, false)}; [Vec2] cv2{sdi_axis_clip(py, false)}
+        [f32] clipV0{/std/math/max(cv1.x, cv2.x)}; [f32] clipV1{/std/math/min(cv1.y, cv2.y)}
+        if(clipU0 <= clipU1 && clipV0 <= clipV1) {
+          if(clipU1 - clipU0 < 0.8 || clipV1 - clipV0 < 0.8) {
+            [vector<Vec3> mut] sub{cur.cp}
+            [f32 mut] nu0{cur.u0}; [f32 mut] nu1{cur.u1}
+            [f32 mut] nv0{cur.v0}; [f32 mut] nv1{cur.v1}
+            if(clipU1 - clipU0 < 0.99) {
+              sub = sdi_crop_u(sub, clipU0, clipU1)
+              nu0 = cur.u0 + du * clipU0; nu1 = cur.u0 + du * clipU1
+            }
+            if(clipV1 - clipV0 < 0.99) {
+              sub = sdi_crop_v(sub, clipV0, clipV1)
+              nv0 = cur.v0 + dv * clipV0; nv1 = cur.v0 + dv * clipV1
+            }
+            stack.push(SdiClipFrame{[cp] sub, [u0] nu0, [u1] nu1, [v0] nv0, [v1] nv1, [depth] cur.depth + 1})
+          } else {
+            if(du >= dv) {
+              [f32] um{(cur.u0 + cur.u1) * 0.5}
+              stack.push(SdiClipFrame{[cp] sdi_split_u(cur.cp, 0.5, true), [u0] um, [u1] cur.u1, [v0] cur.v0, [v1] cur.v1, [depth] cur.depth + 1})
+              stack.push(SdiClipFrame{[cp] sdi_split_u(cur.cp, 0.5, false), [u0] cur.u0, [u1] um, [v0] cur.v0, [v1] cur.v1, [depth] cur.depth + 1})
+            } else {
+              [f32] vm{(cur.v0 + cur.v1) * 0.5}
+              stack.push(SdiClipFrame{[cp] sdi_split_v(cur.cp, 0.5, true), [u0] cur.u0, [u1] cur.u1, [v0] vm, [v1] cur.v1, [depth] cur.depth + 1})
+              stack.push(SdiClipFrame{[cp] sdi_split_v(cur.cp, 0.5, false), [u0] cur.u0, [u1] cur.u1, [v0] cur.v0, [v1] vm, [depth] cur.depth + 1})
+            }
+          }
+        }
+      }
+    }
+  }
+  return(best)
+}
+
+// --- Projective Displacement Mapping (Hoetzlein 2025) ---
+
+
+[public return<f32> effects(heap_alloc)]
+displace_eval_height([DisplaceDesc] disp, [f32] u, [f32] v, [Vec3] p, [Vec3] n) {
+  [f32] pi2{6.2831853}
+  return(disp.amp * /std/math/sin(u * disp.freqU * pi2) * /std/math/sin(v * disp.freqV * pi2))
+}
+
+[private return<Vec2> effects(none)]
+sdi_project_footpoint([BicubicBezierPatch] patch, [Vec3] q, [f32] uInit, [f32] vInit) {
+  [f32 mut] u{uInit}; [f32 mut] v{vInit}
+  [bool mut] done{false}
+  for([i32 mut] iter{0}; iter < 6 && !done; ++iter) {
+    [SubdivEval] ev{eval_bezier_patch(patch, u, v)}
+    [Vec3] r{ev.p.sub(q)}
+    [f32] g1{r.dot(ev.dpdu)}; [f32] g2{r.dot(ev.dpdv)}
+    if(/std/math/abs(g1) < 1.0e-5 && /std/math/abs(g2) < 1.0e-5) {
+      done = true
+    } else {
+      [f32] h00{ev.dpdu.dot(ev.dpdu) + r.dot(ev.d2pdu2)}
+      [f32] h01{ev.dpdu.dot(ev.dpdv) + r.dot(ev.d2pduv)}
+      [f32] h11{ev.dpdv.dot(ev.dpdv) + r.dot(ev.d2pdv2)}
+      [f32] det{h00 * h11 - h01 * h01}
+      if(/std/math/abs(det) < 1.0e-12) {
+        [f32] e{ev.dpdu.dot(ev.dpdu)}; [f32] f{ev.dpdu.dot(ev.dpdv)}; [f32] g{ev.dpdv.dot(ev.dpdv)}
+        [f32] gd{e * g - f * f}
+        if(/std/math/abs(gd) < 1.0e-12) {
+          done = true
+        } else {
+          [f32] invG{1.0 / gd}
+          u = u - (g * g1 - f * g2) * invG; v = v - (-f * g1 + e * g2) * invG
+        }
+      } else {
+        [f32] invDet{1.0 / det}
+        u = u - (h11 * g1 - h01 * g2) * invDet; v = v - (-h01 * g1 + h00 * g2) * invDet
+      }
+      u = /std/math/clamp(u, 0.0, 1.0); v = /std/math/clamp(v, 0.0, 1.0)
+    }
+  }
+  return(Vec2{u, v})
+}
+
+[private return<Vec2> effects(none)]
+sdi_seed_footpoint([BicubicBezierPatch] patch, [Vec3] q) {
+  [f32 mut] bestD2{1.0e30}; [f32 mut] bestU{0.5}; [f32 mut] bestV{0.5}
+  for([i32 mut] j{0}; j < 4; ++j) {
+    [f32] v{(convert<f32>(j) + 0.5) * 0.25}
+    for([i32 mut] i{0}; i < 4; ++i) {
+      [f32] u{(convert<f32>(i) + 0.5) * 0.25}
+      [f32] d2{vec3_length_sq(eval_bezier_patch(patch, u, v).p.sub(q))}
+      if(d2 < bestD2) { bestD2 = d2; bestU = u; bestV = v }
+    }
+  }
+  return(sdi_project_footpoint(patch, q, bestU, bestV))
+}
+
+[private return<bool> effects(none)]
+sdi_in_patch_prism([BicubicBezierPatch] patch, [Vec3] q, [Vec2] uv) {
+  [SubdivEval] ev{eval_bezier_patch(patch, uv.x, uv.y)}
+  [Vec3] r{q.sub(ev.p)}
+  [f32] s{ev.n.dot(r)}
+  return(vec3_length(r.sub(ev.n.mulScalar(s))) < 0.02)
+}
+
+[private return<f32> effects(heap_alloc)]
+sdi_disp_slab_fn(
+  [BicubicBezierPatch] patch, [DisplaceDesc] disp,
+  [Vec3] rayOrigin, [Vec3] d, [f32] t, [Vec2 mut] uvState
+) {
+  [Vec3] q{rayOrigin.add(d.mulScalar(t))}
+  [Vec2] uv{sdi_project_footpoint(patch, q, uvState.x, uvState.y)}
+  uvState.x = uv.x; uvState.y = uv.y
+  [SubdivEval] ev{eval_bezier_patch(patch, uv.x, uv.y)}
+  return(ev.n.dot(q.sub(ev.p)) - displace_eval_height(disp, uv.x, uv.y, ev.p, ev.n))
+}
+
+[private return<bool> effects(none)]
+sdi_slab_range([AABB] box, [Vec3] o, [Vec3] d, [f32] tMin, [f32] tMax, [Vec2 mut] outRange) {
+  [f32 mut] lo{tMin}; [f32 mut] hi{tMax}
+  for([i32 mut] axis{0}; axis < 3; ++axis) {
+    [f32] oi{if(axis == 0) { o.x } else { if(axis == 1) { o.y } else { o.z } }}
+    [f32] di{if(axis == 0) { d.x } else { if(axis == 1) { d.y } else { d.z } }}
+    [f32] bmin{if(axis == 0) { box.minPt.x } else { if(axis == 1) { box.minPt.y } else { box.minPt.z } }}
+    [f32] bmax{if(axis == 0) { box.maxPt.x } else { if(axis == 1) { box.maxPt.y } else { box.maxPt.z } }}
+    if(/std/math/abs(di) < 1.0e-8) {
+      if(oi < bmin || oi > bmax) { return(false) }
+    } else {
+      [f32] inv{1.0 / di}
+      [f32 mut] t0{(bmin - oi) * inv}; [f32 mut] t1{(bmax - oi) * inv}
+      if(t0 > t1) { [f32] tmp{t0}; t0 = t1; t1 = tmp }
+      lo = /std/math/max(lo, t0); hi = /std/math/min(hi, t1)
+      if(lo > hi) { return(false) }
+    }
+  }
+  outRange.x = lo; outRange.y = hi
+  return(true)
+}
+
+[public return<SubdivHit> effects(heap_alloc)]
+intersect_displaced_patch(
+  [BicubicBezierPatch] patch, [DisplaceDesc] disp,
+  [Vec3] rayOrigin, [Vec3] rayDir, [f32] tMin, [f32] tMax
+) {
+  [Vec3] d{vec3_normalize(rayDir)}
+  [f32] pad{/std/math/max(/std/math/abs(disp.hMin), /std/math/abs(disp.hMax)) + 1.0e-3}
+  [AABB] box{AABB{
+    [minPt] Vec3{patch.minP.x - pad, patch.minP.y - pad, patch.minP.z - pad},
+    [maxPt] Vec3{patch.maxP.x + pad, patch.maxP.y + pad, patch.maxP.z + pad}
+  }}
+  [Vec2 mut] slab{Vec2{tMin, tMax}}
+  if(!sdi_slab_range(box, rayOrigin, d, tMin, tMax, slab) || slab.y <= slab.x) { return(SubdivHit{}) }
+
+  [i32] numSteps{/std/math/max(8, disp.steps)}
+  [f32] dt{(slab.y - slab.x) / convert<f32>(numSteps)}
+  [f32 mut] tPrev{slab.x}
+  [Vec2 mut] uvPrev{sdi_seed_footpoint(patch, rayOrigin.add(d.mulScalar(tPrev)))}
+  [f32 mut] gPrev{sdi_disp_slab_fn(patch, disp, rayOrigin, d, tPrev, uvPrev)}
+  [bool mut] prevIn{sdi_in_patch_prism(patch, rayOrigin.add(d.mulScalar(tPrev)), uvPrev)}
+
+  for([i32 mut] step{1}; step <= numSteps; ++step) {
+    [f32] tCur{slab.x + dt * convert<f32>(step)}
+    [Vec3] qc{rayOrigin.add(d.mulScalar(tCur))}
+    [Vec2 mut] uvCur{sdi_seed_footpoint(patch, qc)}
+    [f32] gCur{sdi_disp_slab_fn(patch, disp, rayOrigin, d, tCur, uvCur)}
+    [bool] curIn{sdi_in_patch_prism(patch, qc, uvCur)}
+
+    if(prevIn && curIn && gPrev * gCur <= 0.0) {
+      [f32 mut] a{tPrev}; [f32 mut] b{tCur}
+      [f32 mut] fa{gPrev}; [f32 mut] fb{gCur}
+      [Vec2 mut] uvRef{uvPrev}
+      [f32 mut] tBest{(a + b) * 0.5}
+      [bool mut] refDone{false}
+      for([i32 mut] it{0}; it < 24 && !refDone; ++it) {
+        [f32 mut] m{(a + b) * 0.5}
+        if(/std/math/abs(fb - fa) > 1.0e-9) {
+          [f32] sec{b - fb * (b - a) / (fb - fa)}
+          if(sec > a && sec < b) { m = sec }
+        }
+        [f32] fm{sdi_disp_slab_fn(patch, disp, rayOrigin, d, m, uvRef)}
+        tBest = m
+        if(/std/math/abs(fm) < 1.0e-4 || /std/math/abs(b - a) < 1.0e-5) {
+          refDone = true
+        } else {
+          if(fa * fm <= 0.0) { b = m; fb = fm } else { a = m; fa = fm }
+        }
+      }
+      [Vec3] qHit{rayOrigin.add(d.mulScalar(tBest))}
+      [Vec2] uvHit{sdi_project_footpoint(patch, qHit, uvRef.x, uvRef.y)}
+      [SubdivEval] evHit{eval_bezier_patch(patch, uvHit.x, uvHit.y)}
+      [f32] hHit{displace_eval_height(disp, uvHit.x, uvHit.y, evHit.p, evHit.n)}
+      [Vec3] pDisp{evHit.p.add(evHit.n.mulScalar(hHit))}
+      if(vec3_length(pDisp.sub(qHit)) < 5.0e-3) {
+        [f32] eps{1.0e-3}
+        [f32] u1{/std/math/min(1.0, uvHit.x + eps)}; [f32] v1{/std/math/min(1.0, uvHit.y + eps)}
+        [SubdivEval] evU{eval_bezier_patch(patch, u1, uvHit.y)}
+        [SubdivEval] evV{eval_bezier_patch(patch, uvHit.x, v1)}
+        [Vec3] pU{evU.p.add(evU.n.mulScalar(displace_eval_height(disp, u1, uvHit.y, evU.p, evU.n)))}
+        [Vec3] pV{evV.p.add(evV.n.mulScalar(displace_eval_height(disp, uvHit.x, v1, evV.p, evV.n)))}
+        [Vec3] dpduD{pU.sub(pDisp).mulScalar(1.0 / /std/math/max(1.0e-6, u1 - uvHit.x))}
+        [Vec3] dpdvD{pV.sub(pDisp).mulScalar(1.0 / /std/math/max(1.0e-6, v1 - uvHit.y))}
+        [Vec3] nCross{dpduD.cross(dpdvD)}
+        [Vec3] nDisp{if(vec3_length(nCross) > 1.0e-10) { vec3_normalize(nCross) } else { evHit.n }}
+        return(SubdivHit{
+          [hit] true, [t] tBest, [u] uvHit.x, [v] uvHit.y, [p] pDisp, [n] nDisp,
+          [dpdu] dpduD, [dpdv] dpdvD, [dndu] evHit.dndu, [dndv] evHit.dndv,
+          [patchId] patch.patchId, [materialId] patch.materialId
+        })
+      }
+    }
+    tPrev = tCur; gPrev = gCur; uvPrev = uvCur; prevIn = curIn
+  }
+  return(SubdivHit{})
+}

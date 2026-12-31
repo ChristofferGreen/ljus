@@ -1,0 +1,513 @@
+// "The Spectral Atelier" — Show-Stopping PRISM Showcase Scene.
+// Pure domain module (zero /std/ui/* or FFI imports) so primec --test runs on the VM.
+//
+// Features:
+//   - Procedural multi-facet Brilliant-Cut Diamond (GlassPreset.diamond, Sellmeier dispersion)
+//   - Sculpted 24k Polished Gold Torus Cradle (72x36 smooth normals, golden cardioid caustic)
+//   - Tall Equilateral SF11 High-Dispersion Flint-Glass Prism + Collimated D65 Slit Beam
+//   - Anodized Thin-Film Iridescent Titanium Torus (Airy spectral interference)
+//   - Satin Rose-Copper Sphere & Deep Emerald-Teal Beer-Lambert Crystal Sphere
+//   - Angled Satin Pearl-Alabaster Rainbow Catcher Tablet
+//   - Polished Dark Obsidian-Slate Studio Table + Curved Charcoal Cyclorama Cove
+//   - 3-Point Studio AreaLight Rig (warm ivory key, cool sapphire rim, overhead caustic key)
+import /std/collections/*
+import /std/math/*
+import /std/text/*
+import<"../math/mat4.prime">
+import<"./spectrum.prime">
+import<"./bvh_cwbvh.prime">
+import<"./bsdf_dielectric.prime">
+import<"./bsdf_layered.prime">
+import<"./integrator_wavefront.prime">
+import<"./prism_caustics.prime">
+
+[private return<f32> effects(none)] at_pi() { return(3.14159265359f32) }
+[private return<f32> effects(none)] at_two_pi() { return(6.28318530718f32) }
+
+[private return<Vec3> effects(none)]
+at_rot_x([Vec3] p, [f32] ang) {
+  [f32] c{/std/math/cos(ang)}; [f32] s{/std/math/sin(ang)}
+  return(Vec3{p.x, p.y * c - p.z * s, p.y * s + p.z * c})
+}
+
+[private return<Vec3> effects(none)]
+at_rot_y([Vec3] p, [f32] ang) {
+  [f32] c{/std/math/cos(ang)}; [f32] s{/std/math/sin(ang)}
+  return(Vec3{p.x * c + p.z * s, p.y, -p.x * s + p.z * c})
+}
+
+[private return<Vec3> effects(none)]
+at_rot_z([Vec3] p, [f32] ang) {
+  [f32] c{/std/math/cos(ang)}; [f32] s{/std/math/sin(ang)}
+  return(Vec3{p.x * c - p.y * s, p.x * s + p.y * c, p.z})
+}
+
+[private return<Vec3> effects(none)]
+at_xform([Vec3] p, [Vec3] center, [f32] rx, [f32] ry, [f32] rz) {
+  [Vec3] q{at_rot_y(at_rot_z(at_rot_x(p, rx), rz), ry)}
+  return(q.add(center))
+}
+
+[private return<void> effects(heap_alloc)]
+at_push_tri_flat([vector<RenderTri> mut] out, [Vec3] a, [Vec3] b, [Vec3] c, [i32] matId) {
+  [Vec3] n{vec3_normalize(b.sub(a).cross(c.sub(a)))}
+  [i32] idx{out.count()}
+  out.push(RenderTri{
+    [v0] a, [v1] b, [v2] c, [n0] n, [n1] n, [n2] n,
+    [uv0] Vec2{0.0f32, 0.0f32}, [uv1] Vec2{1.0f32, 0.0f32}, [uv2] Vec2{0.0f32, 1.0f32},
+    [primId] idx, [materialId] matId
+  })
+}
+
+[private return<void> effects(heap_alloc)]
+at_push_tri_smooth(
+  [vector<RenderTri> mut] out,
+  [Vec3] a, [Vec3] b, [Vec3] c,
+  [Vec3] na, [Vec3] nb, [Vec3] nc,
+  [Vec2] ua, [Vec2] ub, [Vec2] uc,
+  [i32] matId
+) {
+  [i32] idx{out.count()}
+  out.push(RenderTri{
+    [v0] a, [v1] b, [v2] c, [n0] na, [n1] nb, [n2] nc,
+    [uv0] ua, [uv1] ub, [uv2] uc,
+    [primId] idx, [materialId] matId
+  })
+}
+
+[private return<void> effects(heap_alloc)]
+at_push_quad(
+  [vector<RenderTri> mut] out,
+  [Vec3] p0, [Vec3] p1, [Vec3] p2, [Vec3] p3, [i32] matId
+) {
+  at_push_tri_flat(out, p0, p1, p2, matId)
+  at_push_tri_flat(out, p0, p2, p3, matId)
+}
+
+[private return<void> effects(heap_alloc)]
+at_push_box(
+  [vector<RenderTri> mut] out,
+  [Vec3] center, [Vec3] halfExt, [f32] rx, [f32] ry, [f32] rz, [i32] matId
+) {
+  [f32] hx{halfExt.x}; [f32] hy{halfExt.y}; [f32] hz{halfExt.z}
+  [Vec3] v000{at_xform(Vec3{-hx, -hy, -hz}, center, rx, ry, rz)}
+  [Vec3] v100{at_xform(Vec3{ hx, -hy, -hz}, center, rx, ry, rz)}
+  [Vec3] v110{at_xform(Vec3{ hx,  hy, -hz}, center, rx, ry, rz)}
+  [Vec3] v010{at_xform(Vec3{-hx,  hy, -hz}, center, rx, ry, rz)}
+  [Vec3] v001{at_xform(Vec3{-hx, -hy,  hz}, center, rx, ry, rz)}
+  [Vec3] v101{at_xform(Vec3{ hx, -hy,  hz}, center, rx, ry, rz)}
+  [Vec3] v111{at_xform(Vec3{ hx,  hy,  hz}, center, rx, ry, rz)}
+  [Vec3] v011{at_xform(Vec3{-hx,  hy,  hz}, center, rx, ry, rz)}
+  at_push_quad(out, v001, v101, v111, v011, matId) // +Z
+  at_push_quad(out, v100, v000, v010, v110, matId) // -Z
+  at_push_quad(out, v101, v100, v110, v111, matId) // +X
+  at_push_quad(out, v000, v001, v011, v010, matId) // -X
+  at_push_quad(out, v011, v111, v110, v010, matId) // +Y
+  at_push_quad(out, v000, v100, v101, v001, matId) // -Y
+}
+
+// Adds a smooth-shaded UV sphere.
+[private return<void> effects(heap_alloc)]
+at_push_sphere(
+  [vector<RenderTri> mut] out,
+  [Vec3] center, [f32] radius, [i32] segsU, [i32] segsV, [i32] matId
+) {
+  for([i32 mut] j{0}; j < segsV; ++j) {
+    [f32] v0{convert<f32>(j) / convert<f32>(segsV)}
+    [f32] v1{convert<f32>(j + 1) / convert<f32>(segsV)}
+    [f32] th0{v0 * at_pi()}; [f32] th1{v1 * at_pi()}
+    [f32] sy0{/std/math/cos(th0)}; [f32] sr0{/std/math/sin(th0)}
+    [f32] sy1{/std/math/cos(th1)}; [f32] sr1{/std/math/sin(th1)}
+    for([i32 mut] i{0}; i < segsU; ++i) {
+      [f32] u0{convert<f32>(i) / convert<f32>(segsU)}
+      [f32] u1{convert<f32>(i + 1) / convert<f32>(segsU)}
+      [f32] ph0{u0 * at_two_pi()}; [f32] ph1{u1 * at_two_pi()}
+      [Vec3] n00{Vec3{sr0 * /std/math/cos(ph0), sy0, sr0 * /std/math/sin(ph0)}}
+      [Vec3] n10{Vec3{sr0 * /std/math/cos(ph1), sy0, sr0 * /std/math/sin(ph1)}}
+      [Vec3] n11{Vec3{sr1 * /std/math/cos(ph1), sy1, sr1 * /std/math/sin(ph1)}}
+      [Vec3] n01{Vec3{sr1 * /std/math/cos(ph0), sy1, sr1 * /std/math/sin(ph0)}}
+      [Vec3] p00{center.add(n00.mulScalar(radius))}
+      [Vec3] p10{center.add(n10.mulScalar(radius))}
+      [Vec3] p11{center.add(n11.mulScalar(radius))}
+      [Vec3] p01{center.add(n01.mulScalar(radius))}
+      if(j > 0) {
+        at_push_tri_smooth(out, p00, p10, p11, n00, n10, n11, Vec2{u0, v0}, Vec2{u1, v0}, Vec2{u1, v1}, matId)
+      }
+      if(j < segsV - 1) {
+        at_push_tri_smooth(out, p00, p11, p01, n00, n11, n01, Vec2{u0, v0}, Vec2{u1, v1}, Vec2{u0, v1}, matId)
+      }
+    }
+  }
+}
+
+// Adds a smooth-shaded torus lying in the local XZ plane (axis along local +Y), then rotated & translated.
+[private return<void> effects(heap_alloc)]
+at_push_torus(
+  [vector<RenderTri> mut] out,
+  [Vec3] center, [f32] majorR, [f32] minorR,
+  [f32] rx, [f32] ry, [f32] rz,
+  [i32] segsU, [i32] segsV, [i32] matId
+) {
+  for([i32 mut] i{0}; i < segsU; ++i) {
+    [f32] u0{convert<f32>(i) / convert<f32>(segsU)}
+    [f32] u1{convert<f32>(i + 1) / convert<f32>(segsU)}
+    [f32] ph0{u0 * at_two_pi()}; [f32] ph1{u1 * at_two_pi()}
+    [f32] cph0{/std/math/cos(ph0)}; [f32] sph0{/std/math/sin(ph0)}
+    [f32] cph1{/std/math/cos(ph1)}; [f32] sph1{/std/math/sin(ph1)}
+    for([i32 mut] j{0}; j < segsV; ++j) {
+      [f32] v0{convert<f32>(j) / convert<f32>(segsV)}
+      [f32] v1{convert<f32>(j + 1) / convert<f32>(segsV)}
+      [f32] th0{v0 * at_two_pi()}; [f32] th1{v1 * at_two_pi()}
+      [f32] ct0{/std/math/cos(th0)}; [f32] st0{/std/math/sin(th0)}
+      [f32] ct1{/std/math/cos(th1)}; [f32] st1{/std/math/sin(th1)}
+      [f32] r00{majorR + minorR * ct0}; [f32] r01{majorR + minorR * ct1}
+
+      [Vec3] q00{at_xform(Vec3{r00 * cph0, minorR * st0, r00 * sph0}, center, rx, ry, rz)}
+      [Vec3] q10{at_xform(Vec3{r00 * cph1, minorR * st0, r00 * sph1}, center, rx, ry, rz)}
+      [Vec3] q11{at_xform(Vec3{r01 * cph1, minorR * st1, r01 * sph1}, center, rx, ry, rz)}
+      [Vec3] q01{at_xform(Vec3{r01 * cph0, minorR * st1, r01 * sph0}, center, rx, ry, rz)}
+
+      [Vec3] n00{vec3_normalize(at_xform(Vec3{ct0 * cph0, st0, ct0 * sph0}, Vec3{0.0f32, 0.0f32, 0.0f32}, rx, ry, rz))}
+      [Vec3] n10{vec3_normalize(at_xform(Vec3{ct0 * cph1, st0, ct0 * sph1}, Vec3{0.0f32, 0.0f32, 0.0f32}, rx, ry, rz))}
+      [Vec3] n11{vec3_normalize(at_xform(Vec3{ct1 * cph1, st1, ct1 * sph1}, Vec3{0.0f32, 0.0f32, 0.0f32}, rx, ry, rz))}
+      [Vec3] n01{vec3_normalize(at_xform(Vec3{ct1 * cph0, st1, ct1 * sph0}, Vec3{0.0f32, 0.0f32, 0.0f32}, rx, ry, rz))}
+
+      at_push_tri_smooth(out, q00, q11, q10, n00, n11, n10, Vec2{u0, v0}, Vec2{u1, v1}, Vec2{u1, v0}, matId)
+      at_push_tri_smooth(out, q00, q01, q11, n00, n01, n11, Vec2{u0, v0}, Vec2{u0, v1}, Vec2{u1, v1}, matId)
+    }
+  }
+}
+
+// Procedural multi-facet Brilliant-Cut Diamond (flat facet normals for maximum spectral fire).
+[public return<void> effects(heap_alloc)]
+push_brilliant_diamond_tris(
+  [vector<RenderTri> mut] out,
+  [Vec3] center, [f32] radius, [f32] rx, [f32] ry, [f32] rz, [i32] matId
+) {
+  [i32] nSeg{16}
+  [f32] tableR{radius * 0.56f32}
+  [f32] tableY{radius * 0.30f32}
+  [f32] midCrownR{radius * 0.80f32}
+  [f32] midCrownY{radius * 0.16f32}
+  [f32] girdleTopY{radius * 0.025f32}
+  [f32] girdleBotY{-radius * 0.025f32}
+  [f32] midPavR{radius * 0.54f32}
+  [f32] midPavY{-radius * 0.42f32}
+  [f32] culetY{-radius * 0.84f32}
+
+  [Vec3] topC{at_xform(Vec3{0.0f32, tableY, 0.0f32}, center, rx, ry, rz)}
+  [Vec3] culet{at_xform(Vec3{0.0f32, culetY, 0.0f32}, center, rx, ry, rz)}
+  [f32] halfStep{at_pi() / convert<f32>(nSeg)}
+
+  for([i32 mut] i{0}; i < nSeg; ++i) {
+    [f32] a0{convert<f32>(i) * at_two_pi() / convert<f32>(nSeg)}
+    [f32] a1{convert<f32>(i + 1) * at_two_pi() / convert<f32>(nSeg)}
+    [f32] am{a0 + halfStep}
+
+    [Vec3] t0{at_xform(Vec3{tableR * /std/math/cos(a0), tableY, tableR * /std/math/sin(a0)}, center, rx, ry, rz)}
+    [Vec3] t1{at_xform(Vec3{tableR * /std/math/cos(a1), tableY, tableR * /std/math/sin(a1)}, center, rx, ry, rz)}
+    [Vec3] mcm{at_xform(Vec3{midCrownR * /std/math/cos(am), midCrownY, midCrownR * /std/math/sin(am)}, center, rx, ry, rz)}
+    [Vec3] gt0{at_xform(Vec3{radius * /std/math/cos(a0), girdleTopY, radius * /std/math/sin(a0)}, center, rx, ry, rz)}
+    [Vec3] gt1{at_xform(Vec3{radius * /std/math/cos(a1), girdleTopY, radius * /std/math/sin(a1)}, center, rx, ry, rz)}
+    [Vec3] gb0{at_xform(Vec3{radius * /std/math/cos(a0), girdleBotY, radius * /std/math/sin(a0)}, center, rx, ry, rz)}
+    [Vec3] gb1{at_xform(Vec3{radius * /std/math/cos(a1), girdleBotY, radius * /std/math/sin(a1)}, center, rx, ry, rz)}
+    [Vec3] mpm{at_xform(Vec3{midPavR * /std/math/cos(am), midPavY, midPavR * /std/math/sin(am)}, center, rx, ry, rz)}
+    [Vec3] mp0{at_xform(Vec3{midPavR * /std/math/cos(a0), midPavY, midPavR * /std/math/sin(a0)}, center, rx, ry, rz)}
+    [Vec3] mp1{at_xform(Vec3{midPavR * /std/math/cos(a1), midPavY, midPavR * /std/math/sin(a1)}, center, rx, ry, rz)}
+
+    // Flat top table
+    at_push_tri_flat(out, topC, t1, t0, matId)
+    // Crown star & kite/bezel facets
+    at_push_tri_flat(out, t0, t1, mcm, matId)
+    at_push_tri_flat(out, t0, mcm, gt0, matId)
+    at_push_tri_flat(out, mcm, t1, gt1, matId)
+    at_push_tri_flat(out, gt0, mcm, gt1, matId)
+    // Thin girdle
+    at_push_tri_flat(out, gt0, gt1, gb1, matId)
+    at_push_tri_flat(out, gt0, gb1, gb0, matId)
+    // Deep pavilion facets converging to sharp culet
+    at_push_tri_flat(out, gb0, gb1, mpm, matId)
+    at_push_tri_flat(out, gb0, mpm, mp0, matId)
+    at_push_tri_flat(out, mpm, gb1, mp1, matId)
+    at_push_tri_flat(out, mp0, mpm, culet, matId)
+    at_push_tri_flat(out, mpm, mp1, culet, matId)
+  }
+}
+
+// Equilateral triangular flint-glass prism standing on y = baseY.
+[private return<void> effects(heap_alloc)]
+at_push_prism(
+  [vector<RenderTri> mut] out,
+  [Vec3] centerXZ, [f32] baseY, [f32] height, [f32] radius, [f32] yawRad, [i32] matId
+) {
+  [f32] y0{baseY}; [f32] y1{baseY + height}
+  [f32] a0{-at_pi() * 0.5f32 + yawRad} // apex initially pointing toward -Z
+  [f32] a1{a0 + at_two_pi() / 3.0f32}
+  [f32] a2{a0 + 2.0f32 * at_two_pi() / 3.0f32}
+  [Vec3] b0{Vec3{centerXZ.x + radius * /std/math/cos(a0), y0, centerXZ.z + radius * /std/math/sin(a0)}}
+  [Vec3] b1{Vec3{centerXZ.x + radius * /std/math/cos(a1), y0, centerXZ.z + radius * /std/math/sin(a1)}}
+  [Vec3] b2{Vec3{centerXZ.x + radius * /std/math/cos(a2), y0, centerXZ.z + radius * /std/math/sin(a2)}}
+  [Vec3] t0{Vec3{b0.x, y1, b0.z}}; [Vec3] t1{Vec3{b1.x, y1, b1.z}}; [Vec3] t2{Vec3{b2.x, y1, b2.z}}
+  at_push_tri_flat(out, t0, t2, t1, matId) // top
+  at_push_tri_flat(out, b0, b1, b2, matId) // bottom
+  at_push_quad(out, b0, b2, t2, t0, matId)
+  at_push_quad(out, b2, b1, t1, t2, matId)
+  at_push_quad(out, b1, b0, t0, t1, matId)
+}
+
+// Smooth curved dark charcoal cyclorama cove backdrop (no harsh room corners).
+[private return<void> effects(heap_alloc)]
+at_push_cyclorama([vector<RenderTri> mut] out, [i32] matId) {
+  [f32] halfW{9.5f32}
+  [f32] coveZ{-2.35f32}
+  [f32] coveR{2.25f32}
+  [f32] topY{6.5f32}
+  [i32] segs{24}
+  for([i32 mut] i{0}; i < segs; ++i) {
+    [f32] th0{(convert<f32>(i) / convert<f32>(segs)) * (at_pi() * 0.5f32)}
+    [f32] th1{(convert<f32>(i + 1) / convert<f32>(segs)) * (at_pi() * 0.5f32)}
+    [f32] y0{coveR * (1.0f32 - /std/math/cos(th0))}; [f32] z0{coveZ - coveR * /std/math/sin(th0)}
+    [f32] y1{coveR * (1.0f32 - /std/math/cos(th1))}; [f32] z1{coveZ - coveR * /std/math/sin(th1)}
+    [Vec3] n0{vec3_normalize(Vec3{0.0f32, /std/math/cos(th0), /std/math/sin(th0)})}
+    [Vec3] n1{vec3_normalize(Vec3{0.0f32, /std/math/cos(th1), /std/math/sin(th1)})}
+    [Vec3] p00{Vec3{-halfW, y0, z0}}; [Vec3] p10{Vec3{halfW, y0, z0}}
+    [Vec3] p11{Vec3{halfW, y1, z1}}; [Vec3] p01{Vec3{-halfW, y1, z1}}
+    at_push_tri_smooth(out, p00, p10, p11, n0, n0, n1, Vec2{0.0f32, 0.0f32}, Vec2{1.0f32, 0.0f32}, Vec2{1.0f32, 1.0f32}, matId)
+    at_push_tri_smooth(out, p00, p11, p01, n0, n1, n1, Vec2{0.0f32, 0.0f32}, Vec2{1.0f32, 1.0f32}, Vec2{0.0f32, 1.0f32}, matId)
+  }
+  [f32] wallZ{coveZ - coveR}
+  at_push_quad(out, Vec3{-halfW, coveR, wallZ}, Vec3{halfW, coveR, wallZ}, Vec3{halfW, topY, wallZ}, Vec3{-halfW, topY, wallZ}, matId)
+}
+
+[private return<void> effects(heap_alloc)]
+at_add_area_light(
+  [RenderScene mut] sc, [vector<RenderTri> mut] tris,
+  [Vec3] p0, [Vec3] edgeU, [Vec3] edgeV,
+  [Vec3] emitRgb, [f32] emitScale
+) {
+  [Vec3] crossUV{edgeU.cross(edgeV)}
+  [f32] area{vec3_length(crossUV)}
+  [Vec3] n{vec3_normalize(crossUV)}
+  [i32] mId{sc.materials.count()}
+  sc.materials.push(OpenPbrMaterial{[emissionLuminance] emitScale, [emissionColor] emitRgb})
+  sc.matMeta.push(RenderMaterialMeta{
+    [emitSpec] rgb_to_spec_coeffs(emitRgb),
+    [emitScale] emitScale
+  })
+  sc.lights.push(AreaLight{
+    [p0] p0, [edgeU] edgeU, [edgeV] edgeV, [normal] n, [area] area,
+    [emissionRgb] emitRgb, [emitSpec] rgb_to_spec_coeffs(emitRgb),
+    [emissionScale] emitScale, [materialId] mId
+  })
+  [Vec3] p1{p0.add(edgeU)}; [Vec3] p2{p1.add(edgeV)}; [Vec3] p3{p0.add(edgeV)}
+  at_push_quad(tris, p0, p1, p2, p3, mId)
+}
+
+[private return<void> effects(heap_alloc)]
+at_add_mat([RenderScene mut] sc, [OpenPbrMaterial] mat, [RenderMaterialMeta] meta) {
+  sc.materials.push(mat)
+  sc.matMeta.push(meta)
+}
+
+// Default collimated D65 slit beam aimed at the SF11 flint-glass prism at minimum deviation
+// (60 deg incidence on left face -> 0 deg horizontal inside -> -32..-45 deg vivid rainbow fan).
+[public return<CollimatedBeam> effects(none)]
+spectral_atelier_default_beam() {
+  [Vec3] bDir{vec3_normalize(Vec3{0.866f32, -0.028f32, 0.500f32})}
+  [Vec3] bUp{Vec3{0.0f32, 1.0f32, 0.0f32}}
+  [Vec3] bU{vec3_normalize(bDir.cross(bUp))}
+  [Vec3] bV{vec3_normalize(bU.cross(bDir))}
+  return(CollimatedBeam{
+    [origin] Vec3{-4.686f32, 0.815f32, -1.250f32},
+    [dir] vec3_normalize(Vec3{0.866f32, -0.022f32, 0.500f32}),
+    [axisU] bU,
+    [axisV] bV,
+    [halfWidthU] 0.014f32,
+    [halfHeightV] 0.25f32,
+    [power] 78.0f32,
+    [beamScatterSigma] 0.015f32
+  })
+}
+
+[public return<RenderScene> effects(heap_alloc)]
+build_spectral_atelier_scene() {
+  [RenderScene mut] sc{RenderScene{}}
+  sc.camera = RenderCamera{
+    [eye] Vec3{0.18f32, 1.88f32, 5.15f32},
+    [target] Vec3{0.12f32, 0.58f32, -0.18f32},
+    [up] Vec3{0.0f32, 1.0f32, 0.0f32},
+    [fovYDeg] 37.0f32,
+    [aspect] 1.6f32
+  }
+  sc.hasSky = false
+  sc.invD65NormY = 1.0f32 / /std/math/max(1.0e-6f32, cie_d65_y_norm())
+
+  // 0: Polished Dark Obsidian-Slate Studio Table (subtle architectural tile)
+  [Vec3] slateA{Vec3{0.045f32, 0.048f32, 0.056f32}}
+  [Vec3] slateB{Vec3{0.062f32, 0.066f32, 0.076f32}}
+  at_add_mat(sc,
+    OpenPbrMaterial{
+      [baseColor] slateA, [baseMetalness] 0.0f32,
+      [specularWeight] 0.55f32, [specularRoughness] 0.055f32, [specularIor] 1.52f32
+    },
+    RenderMaterialMeta{
+      [texType] 1, [texScale] 1.25f32, [texColorB] slateB, [texUseWorldXZ] true,
+      [baseSpec] rgb_to_spec_coeffs(slateA), [texSpecB] rgb_to_spec_coeffs(slateB)
+    }
+  )
+
+  // 1: Dark Charcoal Cyclorama Cove Backdrop
+  [Vec3] coveCol{Vec3{0.025f32, 0.028f32, 0.036f32}}
+  at_add_mat(sc,
+    OpenPbrMaterial{[baseColor] coveCol, [specularWeight] 0.05f32, [specularRoughness] 0.85f32},
+    RenderMaterialMeta{[baseSpec] rgb_to_spec_coeffs(coveCol)}
+  )
+
+  // 2: Brilliant-Cut Diamond (GlassPreset.diamond, Sellmeier high dispersion)
+  [Vec3] diamTrans{Vec3{0.996f32, 0.998f32, 1.0f32}}
+  at_add_mat(sc,
+    OpenPbrMaterial{
+      [baseColor] diamTrans, [specularRoughness] 0.002f32, [specularIor] 2.418f32,
+      [transmissionWeight] 1.0f32, [transmissionColor] diamTrans
+    },
+    RenderMaterialMeta{
+      [isGlass] true, [useGlassPreset] true, [glassPreset] GlassPreset.diamond,
+      [mediumPriority] 30, [absorptionSigma] Vec3{0.01f32, 0.008f32, 0.004f32},
+      [baseSpec] rgb_to_spec_coeffs(diamTrans), [transSpec] rgb_to_spec_coeffs(diamTrans)
+    }
+  )
+
+  // 3: 24k Polished Gold Torus Cradle (casts warm golden cardioid caustic!)
+  [Vec3] goldCol{Vec3{1.0f32, 0.78f32, 0.34f32}}
+  at_add_mat(sc,
+    OpenPbrMaterial{
+      [baseColor] goldCol, [baseMetalness] 1.0f32,
+      [specularWeight] 1.0f32, [specularRoughness] 0.048f32
+    },
+    RenderMaterialMeta{[baseSpec] rgb_to_spec_coeffs(goldCol)}
+  )
+
+  // 4: SF11 High-Dispersion Flint-Glass Prism
+  [Vec3] sf11Trans{Vec3{0.99f32, 0.995f32, 1.0f32}}
+  at_add_mat(sc,
+    OpenPbrMaterial{
+      [baseColor] sf11Trans, [specularRoughness] 0.002f32, [specularIor] 1.785f32,
+      [transmissionWeight] 1.0f32, [transmissionColor] sf11Trans
+    },
+    RenderMaterialMeta{
+      [isGlass] true, [useGlassPreset] true, [glassPreset] GlassPreset.sf11,
+      [mediumPriority] 20, [absorptionSigma] Vec3{0.015f32, 0.01f32, 0.008f32},
+      [baseSpec] rgb_to_spec_coeffs(sf11Trans), [transSpec] rgb_to_spec_coeffs(sf11Trans)
+    }
+  )
+
+  // 5: Anodized Thin-Film Iridescent Titanium Torus (Airy spectral interference)
+  [Vec3] tiCol{Vec3{0.88f32, 0.90f32, 0.95f32}}
+  at_add_mat(sc,
+    OpenPbrMaterial{
+      [baseColor] tiCol, [baseMetalness] 1.0f32,
+      [specularWeight] 1.0f32, [specularRoughness] 0.095f32,
+      [thinFilmWeight] 0.92f32, [thinFilmThicknessNm] 460.0f32, [thinFilmIor] 1.88f32
+    },
+    RenderMaterialMeta{[baseSpec] rgb_to_spec_coeffs(tiCol)}
+  )
+
+  // 6: Satin Rose-Copper Sphere
+  [Vec3] cuCol{Vec3{0.97f32, 0.56f32, 0.42f32}}
+  at_add_mat(sc,
+    OpenPbrMaterial{
+      [baseColor] cuCol, [baseMetalness] 1.0f32,
+      [specularWeight] 1.0f32, [specularRoughness] 0.125f32
+    },
+    RenderMaterialMeta{[baseSpec] rgb_to_spec_coeffs(cuCol)}
+  )
+
+  // 7: Deep Emerald-Teal Dichroic Beer-Lambert Crystal Sphere
+  [Vec3] emCol{Vec3{0.72f32, 0.98f32, 0.92f32}}
+  at_add_mat(sc,
+    OpenPbrMaterial{
+      [baseColor] emCol, [specularRoughness] 0.004f32, [specularIor] 1.517f32,
+      [transmissionWeight] 1.0f32, [transmissionColor] emCol
+    },
+    RenderMaterialMeta{
+      [isGlass] true, [useGlassPreset] true, [glassPreset] GlassPreset.bk7,
+      [mediumPriority] 15, [absorptionSigma] Vec3{2.8f32, 0.16f32, 0.65f32},
+      [baseSpec] rgb_to_spec_coeffs(emCol), [transSpec] rgb_to_spec_coeffs(emCol)
+    }
+  )
+
+  // 8: Matte Warm-Graphite Rainbow Catcher Tablet (makes spectral rainbow glow vividly under AgX!)
+  [Vec3] pearlCol{Vec3{0.34f32, 0.33f32, 0.32f32}}
+  at_add_mat(sc,
+    OpenPbrMaterial{
+      [baseColor] pearlCol, [specularWeight] 0.12f32, [specularRoughness] 0.72f32
+    },
+    RenderMaterialMeta{[baseSpec] rgb_to_spec_coeffs(pearlCol)}
+  )
+
+  [vector<RenderTri> mut] tris{vector<RenderTri>()}
+
+  // Stage: Obsidian-slate floor & smooth cyclorama cove
+  at_push_quad(tris, Vec3{-9.5f32, 0.0f32, 7.5f32}, Vec3{9.5f32, 0.0f32, 7.5f32}, Vec3{9.5f32, 0.0f32, -2.35f32}, Vec3{-9.5f32, 0.0f32, -2.35f32}, 0)
+  at_push_cyclorama(tris, 1)
+
+  // Hero 1: 24k Polished Gold Torus Cradle (resting on floor y = 0.0, inner ring catches caustic light)
+  at_push_torus(tris, Vec3{0.12f32, 0.135f32, 0.12f32}, 0.88f32, 0.135f32, 0.0f32, 0.0f32, 0.0f32, 72, 36, 3)
+
+  // Hero 2: Multi-Facet Brilliant-Cut Diamond tilted 14 deg toward camera
+  push_brilliant_diamond_tris(tris, Vec3{0.12f32, 0.60f32, 0.12f32}, 0.56f32, 0.244f32, 0.31f32, 0.06f32, 2)
+
+  // Supporting 3: Tall Equilateral SF11 Flint-Glass Prism (apex toward +Z -> minimum deviation rainbow fan!)
+  at_push_prism(tris, Vec3{-1.62f32, 0.0f32, 0.45f32}, 0.0f32, 1.48f32, 0.56f32, at_pi(), 4)
+
+  // Supporting 4: Anodized Thin-Film Iridescent Titanium Torus (background center-right)
+  at_push_torus(tris, Vec3{-0.28f32, 0.88f32, -1.42f32}, 0.68f32, 0.145f32, 1.18f32, 0.42f32, 0.12f32, 72, 36, 5)
+
+  // Supporting 5: Satin Rose-Copper Sphere (right foreground accent)
+  at_push_sphere(tris, Vec3{1.42f32, 0.34f32, 0.98f32}, 0.34f32, 40, 20, 6)
+
+  // Supporting 6: Deep Emerald-Teal Beer-Lambert Crystal Sphere (left foreground accent)
+  at_push_sphere(tris, Vec3{-0.96f32, 0.34f32, 1.24f32}, 0.34f32, 40, 20, 7)
+
+  // Supporting 7: Angled Satin Pearl-Alabaster Catcher Tablet (catches the entire dispersed rainbow fan!)
+  at_push_box(tris, Vec3{1.42f32, 0.68f32, -1.25f32}, Vec3{0.055f32, 0.68f32, 0.92f32}, 0.0f32, 0.48f32, 0.0f32, 8)
+
+  // Studio AreaLight Rig (warm ivory key, cool sapphire rim, overhead caustic key, broad soft fill)
+  // 1. Warm-ivory key softbox (upper-right/front, wide for rich metal sheen)
+  at_add_area_light(sc, tris,
+    Vec3{3.0f32, 3.0f32, 2.2f32},
+    Vec3{-2.2f32, 0.0f32, -1.4f32},
+    Vec3{0.0f32, 1.6f32, -0.8f32},
+    Vec3{1.0f32, 0.88f32, 0.72f32}, 15.0f32
+  )
+  // 2. Cool sapphire-ice rim strip (upper-back-left)
+  at_add_area_light(sc, tris,
+    Vec3{-3.8f32, 2.4f32, -1.5f32},
+    Vec3{0.9f32, 0.0f32, 2.2f32},
+    Vec3{0.0f32, 1.6f32, 0.0f32},
+    Vec3{0.62f32, 0.82f32, 1.0f32}, 14.0f32
+  )
+  // 3. Overhead caustic key (directly above diamond + 24k gold torus ring, slightly offset for cardioid!)
+  at_add_area_light(sc, tris,
+    Vec3{-0.42f32, 3.45f32, -0.45f32},
+    Vec3{1.20f32, 0.0f32, 0.0f32},
+    Vec3{0.0f32, 0.0f32, 1.00f32},
+    Vec3{0.96f32, 0.97f32, 1.0f32}, 18.0f32
+  )
+  // 4. Gentle broad front-left studio fill (reveals 24k gold, rose copper & iridescent titanium contours)
+  at_add_area_light(sc, tris,
+    Vec3{-3.4f32, 1.8f32, 3.6f32},
+    Vec3{2.8f32, 0.0f32, 0.6f32},
+    Vec3{0.0f32, 1.5f32, 0.0f32},
+    Vec3{0.95f32, 0.93f32, 0.90f32}, 4.5f32
+  )
+
+  [CwbvhBlas] blas{cwbvh_blas_build(tris)}
+  [vector<TlasInstance> mut] insts{vector<TlasInstance>()}
+  insts.push(tlas_instance_new(0, 0, mat4_identity(), blas.bounds))
+  [vector<CwbvhBlas> mut] blases{vector<CwbvhBlas>()}
+  blases.push(blas)
+  sc.tlas = cwbvh_tlas_build(blases, insts)
+  scene_prepare_env(sc)
+  return(sc)
+}

@@ -1,0 +1,217 @@
+// Unit tests for src/render/gpis_stochastic.prime:
+// - Stationary isotropic covariance kernels (SE, Matern 3/2, Matern 5/2) & exact derivatives
+// - Continuum Limit 1: Deterministic SDF Limit (sigma -> 1e-4) for sphere & plane
+// - Continuum Limit 2: Smith Gaussian heightfield masking/shadowing & projected area
+// - ReCache-GPIS incremental Cholesky conditioning & far-field prior decay
+import /std/test/*
+import /std/math/*
+import<"../../src/render/gpis_stochastic.prime">
+
+[private return<bool> effects(none)]
+near([f32] a, [f32] b, [f32] eps) {
+  return(/std/math/abs(a - b) <= eps)
+}
+
+[test effects(none)]
+kernel_derivatives_match_finite_differences() {
+  [f32] sigma{0.35}
+  [f32] corrLen{0.5}
+  [f32] r{0.3}
+  [f32] h{1.0e-3}
+
+  for([i32 mut] kindIdx{0}; kindIdx < 3; ++kindIdx) {
+    [GpisKernelKind mut] kind{GpisKernelKind.squaredExponential}
+    if(kindIdx == 1) { kind = GpisKernelKind.matern32 }
+    if(kindIdx == 2) { kind = GpisKernelKind.matern52 }
+
+    [GpisKernelEval] e0{gpis_kernel_eval(kind, 0.0, sigma, corrLen)}
+    check(near(e0.k, sigma * sigma, 1.0e-6))
+    check(near(e0.dk, 0.0, 1.0e-6))
+    check(e0.d2k < 0.0)
+
+    [GpisKernelEval] e{gpis_kernel_eval(kind, r, sigma, corrLen)}
+    [GpisKernelEval] ePlus{gpis_kernel_eval(kind, r + h, sigma, corrLen)}
+    [GpisKernelEval] eMinus{gpis_kernel_eval(kind, r - h, sigma, corrLen)}
+    [f32] fd1{(ePlus.k - eMinus.k) / (2.0 * h)}
+    [f32] fd2{(ePlus.k - 2.0 * e.k + eMinus.k) / (h * h)}
+    check(near(e.dk, fd1, 5.0e-3))
+    check(near(e.d2k, fd2, 2.0e-2))
+  }
+}
+
+[test effects(none)]
+continuum_limit_1_deterministic_sdf_sphere_and_plane() {
+  // Sphere centered at origin with radius 1.0, sigma = 1e-4.
+  [GpisSurface] sphere{GpisSurface{
+    [meanKind] GpisMeanKind.sphere,
+    [center] Vec3{0.0, 0.0, 0.0},
+    [radius] 1.0,
+    [sigma] 1.0e-4,
+    [corrLength] 0.25,
+    [kernelKind] GpisKernelKind.squaredExponential,
+    [materialId] 1
+  }}
+  [Vec3] ro{Vec3{0.0, 0.0, 4.0}}
+  [Vec3] rd{Vec3{0.0, 0.0, -1.0}}
+  [f32] tExactSphere{3.0}
+
+  // Transmittance before surface is ~1.0, past surface is ~0.0.
+  [f32] tBefore{gpis_unbiased_transmittance(sphere, ro, rd, 0.0, tExactSphere - 0.05, 256)}
+  [f32] tAfter{gpis_unbiased_transmittance(sphere, ro, rd, 0.0, tExactSphere + 0.05, 256)}
+  check(tBefore > 0.99)
+  check(tAfter < 0.01)
+
+  // Free-flight samples concentrate sharply at t_exact.
+  [f32 mut] tSum{0.0}
+  [i32] nSamples{8}
+  for([i32 mut] i{0}; i < nSamples; ++i) {
+    [f32] u{(convert<f32>(i) + 0.5) / convert<f32>(nSamples)}
+    [GpisFreeFlightSample] s{gpis_sample_free_flight(sphere, ro, rd, 0.0, 8.0, u)}
+    check(s.hit)
+    check(/std/math/abs(s.t - tExactSphere) < 1.0e-2)
+    tSum = tSum + s.t
+  }
+  [f32] tMeanSphere{tSum / convert<f32>(nSamples)}
+  check(/std/math/abs(tMeanSphere - tExactSphere) < 1.0e-2)
+
+  // Planar SDF mu(z) = z with sigma = 1e-4, hit at t_exact = 2.5.
+  [GpisSurface] plane{GpisSurface{
+    [meanKind] GpisMeanKind.plane,
+    [center] Vec3{0.0, 0.0, 0.0},
+    [normal] Vec3{0.0, 0.0, 1.0},
+    [sigma] 1.0e-4,
+    [corrLength] 0.2,
+    [kernelKind] GpisKernelKind.squaredExponential,
+    [materialId] 2
+  }}
+  [Vec3] roPlane{Vec3{0.5, -0.3, 2.5}}
+  [f32] tExactPlane{2.5}
+  [GpisFreeFlightSample] pSample{gpis_sample_free_flight(plane, roPlane, rd, 0.0, 6.0, 0.5)}
+  check(pSample.hit)
+  check(/std/math/abs(pSample.t - tExactPlane) < 1.0e-2)
+}
+
+[test effects(none)]
+continuum_limit_2_smith_heightfield_masking_and_normals() {
+  [f32] sigma{0.15}
+  [f32] corrLen{0.3}
+  [GpisSurface] hf{GpisSurface{
+    [meanKind] GpisMeanKind.plane,
+    [center] Vec3{0.0, 0.0, 0.0},
+    [normal] Vec3{0.0, 0.0, 1.0},
+    [sigma] sigma,
+    [corrLength] corrLen,
+    [kernelKind] GpisKernelKind.squaredExponential,
+    [materialId] 3
+  }}
+  // For SE kernel on heightfield: slope RMS sigma_s = sigma / corrLen = 0.5.
+  [f32] sigmaSlope{sigma / corrLen}
+  check(near(gpis_grad_variance(hf), sigmaSlope * sigmaSlope, 1.0e-6))
+
+  // At normal incidence (cosTheta = 1.0), horizontal slope contribution is 0,
+  // so Lambda = 0 and G1 = 1.0.
+  [Vec3] up{Vec3{0.0, 0.0, 1.0}}
+  check(near(gpis_smith_lambda_heightfield(hf, up), 0.0, 1.0e-5))
+  check(near(gpis_smith_g1_heightfield(hf, up), 1.0, 1.0e-5))
+
+  // Across oblique angles, verify exact identity between Rice level-crossing density
+  // at z = 0 and Smith Gaussian projected area:
+  //   rho_-(0, d) = (1 / (sqrt(2*pi) * sigma)) * cos(theta) * (1 + Lambda_Smith(w))
+  [Vec3] p0{Vec3{0.0, 0.0, 0.0}}
+  [f32] pZero{gpis_norm_pdf(0.0) / sigma}
+  for([i32 mut] i{0}; i < 5; ++i) {
+    [f32] cosT{0.2 + convert<f32>(i) * 0.18}
+    [f32] sinT{math_sqrt(/std/math/max(0.0, 1.0 - cosT * cosT))}
+    [Vec3] w{Vec3{sinT, 0.0, cosT}}
+    [Vec3] d{w.mulScalar(-1.0)}
+
+    [f32] rho{gpis_heightfield_crossing_density(hf, p0, d)}
+    [f32] lam{gpis_smith_lambda_heightfield(hf, w)}
+    [f32] g1{gpis_smith_g1_heightfield(hf, w)}
+    check(g1 > 0.0 && g1 <= 1.0)
+    check(near(g1, 1.0 / (1.0 + lam), 1.0e-6))
+
+    [f32] expectedRho{pZero * cosT * (1.0 + lam)}
+    check(near(rho, expectedRho, 1.0e-5))
+
+    // Cross-check against independent closed-form Smith Gaussian Lambda formula:
+    //   a = cosT / (sigmaSlope * sinT)
+    //   Lambda = (sigmaSlope * sinT / cosT) * (phi(a) + a * Phi(a)) - 1
+    if(sinT > 1.0e-4) {
+      [f32] alpha{cosT / (sigmaSlope * sinT)}
+      [f32] refLam{(sigmaSlope * sinT / cosT) * (gpis_norm_pdf(alpha) + alpha * gpis_norm_cdf(alpha)) - 1.0}
+      check(near(lam, /std/math/max(0.0, refLam), 1.0e-5))
+    }
+  }
+
+  // Sampled crossing normals must be normalized and face the incoming ray (n . d < 0).
+  [Vec3] rdOblique{vec3_normalize(Vec3{0.6, 0.2, -0.77})}
+  for([i32 mut] i{0}; i < 8; ++i) {
+    [f32] u1{(convert<f32>(i) + 0.17) / 8.0}
+    [f32] u2{(convert<f32>(i) + 0.53) / 8.0}
+    [f32] u3{(convert<f32>(i) + 0.81) / 8.0}
+    [Vec3] n{gpis_sample_normal_given_crossing(hf, p0, rdOblique, u1, u2, u3)}
+    check(near(vec3_length(n), 1.0, 1.0e-4))
+    check(n.dot(rdOblique) < 0.0)
+  }
+}
+
+[test effects(heap_alloc)]
+recache_gpis_conditioning_and_far_field_decay() {
+  [GpisSurface] surf{GpisSurface{
+    [meanKind] GpisMeanKind.plane,
+    [center] Vec3{0.0, 0.0, 0.0},
+    [normal] Vec3{0.0, 0.0, 1.0},
+    [sigma] 0.25,
+    [corrLength] 0.4,
+    [kernelKind] GpisKernelKind.matern52,
+    [materialId] 0
+  }}
+  [f32] priorVar{surf.sigma * surf.sigma}
+  [GpisRealizationCache mut] cache{gpis_cache_create(surf)}
+
+  // Condition at p0 with observation f0 = 0.12.
+  [Vec3] p0{Vec3{0.0, 0.0, 0.0}}
+  [f32] f0{0.12}
+  [GpisConditionResult] res0{gpis_cache_condition_and_eval(cache, surf, p0, f0)}
+  cache = res0.cache
+  check(cache.count == 1)
+  check(near(res0.posterior.mean, f0, 1.0e-4))
+  check(res0.posterior.variance < 1.0e-5)
+
+  // Far from p0 (dist >> corrLength), posterior decays smoothly back to prior.
+  [Vec3] pFar{Vec3{10.0, 0.0, 0.2}}
+  [GpisPosterior] postFar{gpis_cache_eval_posterior(cache, surf, pFar)}
+  check(near(postFar.mean, gpis_eval_mean(surf, pFar).value, 1.0e-4))
+  check(near(postFar.variance, priorVar, 1.0e-4))
+
+  // Add two more points and verify exact multi-point interpolation.
+  [Vec3] p1{Vec3{0.3, 0.1, 0.05}}
+  [f32] f1{-0.08}
+  [Vec3] p2{Vec3{-0.2, 0.4, -0.02}}
+  [f32] f2{0.21}
+  cache = gpis_cache_add(cache, surf, p1, f1)
+  cache = gpis_cache_add(cache, surf, p2, f2)
+  check(cache.count == 3)
+
+  [GpisPosterior] check0{gpis_cache_eval_posterior(cache, surf, p0)}
+  [GpisPosterior] check1{gpis_cache_eval_posterior(cache, surf, p1)}
+  [GpisPosterior] check2{gpis_cache_eval_posterior(cache, surf, p2)}
+  check(near(check0.mean, f0, 1.0e-4))
+  check(near(check1.mean, f1, 1.0e-4))
+  check(near(check2.mean, f2, 1.0e-4))
+  check(check0.variance < 1.0e-5)
+  check(check1.variance < 1.0e-5)
+  check(check2.variance < 1.0e-5)
+
+  // Nearby unconditioned point has strictly reduced variance vs prior.
+  [GpisPosterior] checkNear{gpis_cache_eval_posterior(cache, surf, Vec3{0.05, 0.0, 0.0})}
+  check(checkNear.variance < priorVar * 0.25)
+
+  // Verify fixed capacity limit M = 16.
+  for([i32 mut] i{3}; i < 20; ++i) {
+    [Vec3] pi{Vec3{convert<f32>(i) * 0.25, 0.0, 0.0}}
+    cache = gpis_cache_add(cache, surf, pi, 0.05 * convert<f32>(i))
+  }
+  check(cache.count == 16)
+}

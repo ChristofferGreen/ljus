@@ -1,0 +1,719 @@
+// PRISM Wave-Optical Rays, Free-Space Diffraction & Structural Iridescence.
+//
+// Implements:
+//   - WaveRayPacket: generalized Wigner ray with ray differentials, spatial
+//     coherence radius, phase curvature, optical path length, and paraxial
+//     free-space propagation (Wave Tracing 2026 / Steinberg et al. 2024).
+//   - Accurate polynomial/asymptotic Bessel J0(x) and J1(x)/x.
+//   - Fraunhofer single-slit diffraction and circular-aperture Airy disk.
+//   - Steinberg et al. (SIGGRAPH 2024) Free-Space Diffraction (FSD) edge BSDF
+//     evaluation and importance sampling.
+//   - Exact Abeles 2x2 characteristic transfer matrix for lossless multi-layer
+//     Bragg mirrors and dielectric interference stacks (s/p polarized & F32x4).
+//   - Yang et al. (EGSR 2025) wave-optics BSDF for correlated scatterers
+//     decoupling Rayleigh/Mie form factor F(q, lambda) from 2D hard-disk
+//     pair-correlation structure factor S(q).
+//
+// Pure domain module (zero /std/ui/* or FFI imports) so primec --test runs on the VM.
+import /std/math/*
+import /std/simd/*
+import<"../math/mat4.prime">
+import<"spectrum.prime">
+import<"polarimetry.prime">
+
+[private return<f32> effects(none)]
+wo_pi() { return(3.14159265359) }
+
+[private return<f32> effects(none)]
+wo_two_pi() { return(6.28318530718) }
+
+// ---------------------------------------------------------------------------
+// Complex Scalar Helpers for Abeles 2x2 Transfer Matrices
+// ---------------------------------------------------------------------------
+
+[private struct]
+WComplex() {
+  [public f32] re{0.0}
+  [public f32] im{0.0}
+}
+
+[private return<WComplex> effects(none)]
+wc_add([WComplex] a, [WComplex] b) {
+  return(WComplex{a.re + b.re, a.im + b.im})
+}
+
+[private return<WComplex> effects(none)]
+wc_sub([WComplex] a, [WComplex] b) {
+  return(WComplex{a.re - b.re, a.im - b.im})
+}
+
+[private return<WComplex> effects(none)]
+wc_mul([WComplex] a, [WComplex] b) {
+  return(WComplex{a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re})
+}
+
+[private return<WComplex> effects(none)]
+wc_scale([WComplex] a, [f32] s) {
+  return(WComplex{a.re * s, a.im * s})
+}
+
+[private return<WComplex> effects(none)]
+wc_div([WComplex] a, [WComplex] b) {
+  [f32] den{b.re * b.re + b.im * b.im}
+  if(den <= 1.0e-20) {
+    return(WComplex{0.0, 0.0})
+  }
+  [f32] inv{1.0 / den}
+  return(WComplex{(a.re * b.re + a.im * b.im) * inv, (a.im * b.re - a.re * b.im) * inv})
+}
+
+[private return<f32> effects(none)]
+wc_norm_sq([WComplex] a) {
+  return(a.re * a.re + a.im * a.im)
+}
+
+[private struct]
+WMat2() {
+  [public WComplex] m00{WComplex{1.0, 0.0}}
+  [public WComplex] m01{WComplex{0.0, 0.0}}
+  [public WComplex] m10{WComplex{0.0, 0.0}}
+  [public WComplex] m11{WComplex{1.0, 0.0}}
+}
+
+[private return<WMat2> effects(none)]
+wm2_identity() {
+  return(WMat2{
+    WComplex{1.0, 0.0}, WComplex{0.0, 0.0},
+    WComplex{0.0, 0.0}, WComplex{1.0, 0.0}
+  })
+}
+
+[private return<WMat2> effects(none)]
+wm2_mul([WMat2] a, [WMat2] b) {
+  return(WMat2{
+    wc_add(wc_mul(a.m00, b.m00), wc_mul(a.m01, b.m10)),
+    wc_add(wc_mul(a.m00, b.m01), wc_mul(a.m01, b.m11)),
+    wc_add(wc_mul(a.m10, b.m00), wc_mul(a.m11, b.m10)),
+    wc_add(wc_mul(a.m10, b.m01), wc_mul(a.m11, b.m11))
+  })
+}
+
+// ---------------------------------------------------------------------------
+// WaveRayPacket (Generalized Wigner Ray & Paraxial Propagation)
+// ---------------------------------------------------------------------------
+
+// Generalized Wigner ray carrying ray differentials, spatial coherence radius,
+// wavefront phase curvature (1/R), and accumulated optical path length.
+[public struct]
+WaveRayPacket() {
+  [public Vec3] origin{Vec3{0.0, 0.0, 0.0}}
+  [public Vec3] dir{Vec3{0.0, 0.0, 1.0}}
+  [public f32] tMin{0.0}
+  [public f32] tMax{1.0e20}
+  [public f32] time{0.0}
+  [public Vec3] rxOrigin{Vec3{0.0, 0.0, 0.0}}
+  [public Vec3] ryOrigin{Vec3{0.0, 0.0, 0.0}}
+  [public Vec3] rxDir{Vec3{0.0, 0.0, 1.0}}
+  [public Vec3] ryDir{Vec3{0.0, 0.0, 1.0}}
+  [public f32] coherenceRadius{1.0e-3}
+  [public f32] phaseCurvature{0.0}
+  [public f32] opticalPathLen{0.0}
+}
+
+[public return<WaveRayPacket> effects(none)]
+wave_ray_make(
+  [Vec3] origin,
+  [Vec3] dir,
+  [f32] tMin,
+  [f32] tMax,
+  [f32] time,
+  [f32] coherenceRadius,
+  [f32] phaseCurvature
+) {
+  [Vec3] d{vec3_normalize(dir)}
+  return(WaveRayPacket{
+    [origin] origin,
+    [dir] d,
+    [tMin] tMin,
+    [tMax] tMax,
+    [time] time,
+    [rxOrigin] origin,
+    [ryOrigin] origin,
+    [rxDir] d,
+    [ryDir] d,
+    [coherenceRadius] /std/math/max(1.0e-9, coherenceRadius),
+    [phaseCurvature] phaseCurvature,
+    [opticalPathLen] 0.0
+  })
+}
+
+[public return<WaveRayPacket> effects(none)]
+wave_ray_with_differentials(
+  [Vec3] origin,
+  [Vec3] dir,
+  [f32] tMin,
+  [f32] tMax,
+  [f32] time,
+  [Vec3] rxOrigin,
+  [Vec3] ryOrigin,
+  [Vec3] rxDir,
+  [Vec3] ryDir,
+  [f32] coherenceRadius,
+  [f32] phaseCurvature,
+  [f32] opticalPathLen
+) {
+  return(WaveRayPacket{
+    [origin] origin,
+    [dir] vec3_normalize(dir),
+    [tMin] tMin,
+    [tMax] tMax,
+    [time] time,
+    [rxOrigin] rxOrigin,
+    [ryOrigin] ryOrigin,
+    [rxDir] vec3_normalize(rxDir),
+    [ryDir] vec3_normalize(ryDir),
+    [coherenceRadius] /std/math/max(1.0e-9, coherenceRadius),
+    [phaseCurvature] phaseCurvature,
+    [opticalPathLen] opticalPathLen
+  })
+}
+
+// Paraxial free-space propagation of a WaveRayPacket by distance dist in a
+// homogeneous medium of refractive index ior at wavelength lambdaNm.
+// Updates ray origin, differential origins, optical path length, wavefront
+// curvature, and spatial coherence radius (Gaussian-Schell beam spread).
+[public return<WaveRayPacket> effects(none)]
+wave_ray_propagate_lambda([WaveRayPacket] r, [f32] dist, [f32] ior, [f32] lambdaNm) {
+  [f32] d{/std/math/max(0.0, dist)}
+  [f32] n{/std/math/max(1.0, ior)}
+  [f32] lamMeters{/std/math/max(1.0, lambdaNm) * 1.0e-9}
+
+  [Vec3] newOrigin{r.origin.add(r.dir.mulScalar(d))}
+  [Vec3] newRxOrigin{r.rxOrigin.add(r.rxDir.mulScalar(d))}
+  [Vec3] newRyOrigin{r.ryOrigin.add(r.ryDir.mulScalar(d))}
+
+  [f32] w0{/std/math/max(1.0e-9, r.coherenceRadius)}
+  [f32] k0{r.phaseCurvature}
+
+  // Paraxial ABCD update for wavefront curvature kappa = 1 / R.
+  [f32] denom{1.0 + k0 * d}
+  [f32] safeDenom{if(/std/math/abs(denom) > 1.0e-6) { denom } else { if(denom >= 0.0) { 1.0e-6 } else { -1.0e-6 } }}
+  [f32] newCurvature{k0 / safeDenom}
+
+  // Gaussian-Schell spatial coherence radius spread:
+  //   w(d) = sqrt( (w0 * (1 + k0 * d))^2 + (lambda * d / (pi * n * w0))^2 )
+  [f32] geomTerm{w0 * denom}
+  [f32] diffTerm{(lamMeters * d) / (wo_pi() * n * w0)}
+  [f32] newCoherence{math_sqrt(geomTerm * geomTerm + diffTerm * diffTerm)}
+
+  return(WaveRayPacket{
+    [origin] newOrigin,
+    [dir] r.dir,
+    [tMin] r.tMin,
+    [tMax] r.tMax,
+    [time] r.time,
+    [rxOrigin] newRxOrigin,
+    [ryOrigin] newRyOrigin,
+    [rxDir] r.rxDir,
+    [ryDir] r.ryDir,
+    [coherenceRadius] /std/math/max(1.0e-9, newCoherence),
+    [phaseCurvature] newCurvature,
+    [opticalPathLen] r.opticalPathLen + n * d
+  })
+}
+
+// Paraxial free-space propagation in vacuum (ior = 1.0, lambdaRef = 550 nm).
+[public return<WaveRayPacket> effects(none)]
+wave_ray_propagate([WaveRayPacket] r, [f32] dist) {
+  return(wave_ray_propagate_lambda(r, dist, 1.0, 550.0))
+}
+
+// ---------------------------------------------------------------------------
+// Accurate Bessel J0(x), J1(x), and J1(x)/x (Abramowitz & Stegun 9.4)
+// ---------------------------------------------------------------------------
+
+// Bessel function of the first kind, order 0: J0(x).
+// Accurate to ~1e-7 for all real x.
+[public return<f32> effects(none)]
+bessel_j0([f32] x) {
+  [f32] ax{/std/math/abs(x)}
+  if(ax < 8.0) {
+    [f32] y{x * x}
+    [f32] num{
+      57568490574.0 + y * (
+        -13362590354.0 + y * (
+          651619640.7 + y * (
+            -11214424.18 + y * (
+              77392.33017 + y * (-184.9052456)
+            )
+          )
+        )
+      )
+    }
+    [f32] den{
+      57568490411.0 + y * (
+        1029532985.0 + y * (
+          9494680.718 + y * (
+            59272.64853 + y * (
+              267.8532712 + y * 1.0
+            )
+          )
+        )
+      )
+    }
+    return(num / den)
+  }
+  [f32] z{8.0 / ax}
+  [f32] y{z * z}
+  [f32] xx{ax - 0.785398164}
+  [f32] p{1.0 + y * (-0.1098628627e-2 + y * (0.2734510407e-4 + y * (-0.2073370639e-5 + y * 0.2093887211e-6)))}
+  [f32] q{-0.1562499995e-1 + y * (0.1430488765e-3 + y * (-0.6911147651e-5 + y * (0.7621095161e-6 - y * 0.934945152e-7)))}
+  return(math_sqrt(0.636619772 / ax) * (polar_cos(xx) * p - z * polar_sin(xx) * q))
+}
+
+// Bessel function of the first kind, order 1: J1(x).
+// Accurate to ~1e-7 for all real x; first positive zero at x ~ 3.831706.
+[public return<f32> effects(none)]
+bessel_j1([f32] x) {
+  [f32] ax{/std/math/abs(x)}
+  if(ax < 8.0) {
+    [f32] y{x * x}
+    [f32] num{
+      x * (
+        72362614232.0 + y * (
+          -7895059235.0 + y * (
+            242396853.1 + y * (
+              -2972611.439 + y * (
+                15704.48260 + y * (-30.16036606)
+              )
+            )
+          )
+        )
+      )
+    }
+    [f32] den{
+      144725228442.0 + y * (
+        2300535178.0 + y * (
+          18583304.74 + y * (
+            99447.43394 + y * (
+              376.9991397 + y * 1.0
+            )
+          )
+        )
+      )
+    }
+    return(num / den)
+  }
+  [f32] z{8.0 / ax}
+  [f32] y{z * z}
+  [f32] xx{ax - 2.356194491}
+  [f32] p{1.0 + y * (0.183105e-2 + y * (-0.3516396496e-4 + y * (0.2457520174e-5 + y * (-0.240337019e-6))))}
+  [f32] q{0.04687499995 + y * (-0.2002690873e-3 + y * (0.8449199096e-5 + y * (-0.88228987e-6 + y * 0.105787412e-6)))}
+  [f32] ans{math_sqrt(0.636619772 / ax) * (polar_cos(xx) * p - z * polar_sin(xx) * q)}
+  if(x < 0.0) {
+    return(-ans)
+  }
+  return(ans)
+}
+
+// Smooth evaluation of J1(x) / x, returning 0.5 as x -> 0.
+[public return<f32> effects(none)]
+bessel_j1_over_x([f32] x) {
+  [f32] ax{/std/math/abs(x)}
+  if(ax < 1.0e-3) {
+    [f32] x2{x * x}
+    return(0.5 - x2 * 0.0625 + x2 * x2 * 0.00260416667)
+  }
+  return(bessel_j1(x) / x)
+}
+
+// ---------------------------------------------------------------------------
+// Fraunhofer Single-Slit & Circular-Aperture Airy Disk Diffraction
+// ---------------------------------------------------------------------------
+
+// Normalized single-slit Fraunhofer diffraction intensity: (sin(beta) / beta)^2
+// where beta = pi * slitWidthUm * sinTheta / (lambdaNm * 0.001).
+// First zero occurs at sinTheta = lambda / slitWidth.
+[public return<f32> effects(none)]
+fraunhofer_slit_intensity([f32] sinTheta, [f32] slitWidthUm, [f32] lambdaNm) {
+  if(slitWidthUm <= 0.0 || lambdaNm <= 0.0) {
+    return(0.0)
+  }
+  [f32] lamUm{lambdaNm * 0.001}
+  [f32] beta{wo_pi() * slitWidthUm * sinTheta / lamUm}
+  [f32] ab{/std/math/abs(beta)}
+  if(ab < 1.0e-3) {
+    [f32] b2{beta * beta}
+    return(/std/math/max(0.0, 1.0 - b2 * 0.333333333))
+  }
+  [f32] s{polar_sin(beta) / beta}
+  return(s * s)
+}
+
+// Normalized circular-aperture Airy disk intensity: (2 * J1(x) / x)^2
+// where x = pi * apertureDiameterUm * sinTheta / (lambdaNm * 0.001).
+// First zero occurs at x ~ 3.831706 (sinTheta ~ 1.22 * lambda / D).
+[public return<f32> effects(none)]
+fraunhofer_airy_intensity([f32] sinTheta, [f32] apertureDiameterUm, [f32] lambdaNm) {
+  if(apertureDiameterUm <= 0.0 || lambdaNm <= 0.0) {
+    return(0.0)
+  }
+  [f32] lamUm{lambdaNm * 0.001}
+  [f32] x{wo_pi() * apertureDiameterUm * sinTheta / lamUm}
+  [f32] v{2.0 * bessel_j1_over_x(x)}
+  return(v * v)
+}
+
+// ---------------------------------------------------------------------------
+// Steinberg et al. (SIGGRAPH 2024) Free-Space Diffraction (FSD) Edge BSDF
+// ---------------------------------------------------------------------------
+
+[public struct]
+FsdEdgeSample() {
+  [public Vec3] dir{Vec3{0.0, 0.0, 1.0}}
+  [public f32] pdf{0.0}
+  [public f32] value{0.0}
+  [public bool] diffracted{false}
+}
+
+// Builds an orthonormal frame (t, nPerp, fwd) around forward direction wi and
+// edge tangent edgeTangent. nPerp lies in the diffraction plane perpendicular
+// to the edge.
+[private return<Vec3> effects(none)]
+fsd_perp_axis([Vec3] fwd, [Vec3] t) {
+  [Vec3] raw{t.cross(fwd)}
+  [f32] len{vec3_length(raw)}
+  if(len > 1.0e-6) {
+    return(raw.mulScalar(1.0 / len))
+  }
+  // Fallback when edgeTangent is nearly parallel to fwd.
+  [Vec3] ref{if(/std/math/abs(fwd.x) < 0.9) { Vec3{1.0, 0.0, 0.0} } else { Vec3{0.0, 1.0, 0.0} }}
+  return(vec3_normalize(ref.cross(fwd)))
+}
+
+// Evaluates wavelength-dependent free-space edge diffraction around a silhouette
+// edge. wi is the incoming propagation direction toward the edge and wo is the
+// outgoing direction past the edge (forward shadow boundary is wo == wi).
+// edgeClearance and coherenceRadius are specified in micrometers; lambdaNm in nm.
+[public return<f32> effects(none)]
+eval_fsd_edge_diffraction(
+  [Vec3] wi,
+  [Vec3] wo,
+  [Vec3] edgeTangent,
+  [f32] edgeClearance,
+  [f32] lambdaNm,
+  [f32] coherenceRadius
+) {
+  if(lambdaNm <= 0.0 || coherenceRadius <= 0.0) {
+    return(0.0)
+  }
+  [Vec3] fwd{vec3_normalize(wi)}
+  [Vec3] outD{vec3_normalize(wo)}
+  [f32] cosFwd{outD.dot(fwd)}
+  if(cosFwd <= 0.0) {
+    return(0.0)
+  }
+
+  [Vec3] t{vec3_normalize(edgeTangent)}
+  [Vec3] nPerp{fsd_perp_axis(fwd, t)}
+
+  [f32] lamUm{lambdaNm * 0.001}
+  [f32] cohUm{/std/math/max(lamUm * 0.5, coherenceRadius)}
+
+  // Angular width gamma scales linearly with wavelength and inversely with coherence radius.
+  [f32] gamma{lamUm / (wo_two_pi() * cohUm)}
+  [f32] gammaClamped{/std/math/clamp(gamma, 1.0e-4, 0.5)}
+
+  // Fresnel clearance decay from the shadow boundary (peaks at edgeClearance == 0).
+  [f32] fresnelScale{math_sqrt(lamUm * cohUm)}
+  [f32] cRatio{edgeClearance / /std/math/max(1.0e-4, fresnelScale)}
+  [f32] clearanceWeight{1.0 / (1.0 + cRatio * cRatio)}
+
+  // Perpendicular edge diffraction Lorentzian profile + tangent alignment Gaussian.
+  [f32] uPerp{outD.dot(nPerp)}
+  [f32] vTan{outD.dot(t) - fwd.dot(t)}
+  [f32] lorentzPerp{gammaClamped / (wo_pi() * (uPerp * uPerp + gammaClamped * gammaClamped))}
+  [f32] sigmaTan{/std/math/max(gammaClamped * 1.5, 0.01)}
+  [f32] tanRatio{vTan / sigmaTan}
+  [f32] tanWeight{spectral_exp(-0.5 * tanRatio * tanRatio) / (2.50662827463 * sigmaTan)}
+
+  return(clearanceWeight * lorentzPerp * tanWeight * cosFwd)
+}
+
+// Importance-samples the free-space diffraction lobe around a silhouette edge.
+[public return<FsdEdgeSample> effects(none)]
+sample_fsd_edge_diffraction(
+  [Vec3] wi,
+  [Vec3] edgeTangent,
+  [f32] edgeClearance,
+  [f32] lambdaNm,
+  [f32] coherenceRadius,
+  [f32] u0,
+  [f32] u1
+) {
+  [Vec3] fwd{vec3_normalize(wi)}
+  if(lambdaNm <= 0.0 || coherenceRadius <= 0.0) {
+    return(FsdEdgeSample{[dir] fwd, [pdf] 0.0, [value] 0.0, [diffracted] false})
+  }
+
+  [Vec3] t{vec3_normalize(edgeTangent)}
+  [Vec3] nPerp{fsd_perp_axis(fwd, t)}
+
+  [f32] lamUm{lambdaNm * 0.001}
+  [f32] cohUm{/std/math/max(lamUm * 0.5, coherenceRadius)}
+  [f32] gamma{/std/math/clamp(lamUm / (wo_two_pi() * cohUm), 1.0e-4, 0.5)}
+
+  // Inverse-CDF sample truncated Cauchy around forward shadow boundary.
+  [f32] uc0{/std/math/clamp(u0, 1.0e-4, 1.0 - 1.0e-4)}
+  [f32] uc1{/std/math/clamp(u1, 1.0e-4, 1.0 - 1.0e-4)}
+  [f32] anglePerp{gamma * polar_sin((uc0 - 0.5) * wo_pi()) / /std/math/max(1.0e-4, polar_cos((uc0 - 0.5) * wo_pi()))}
+  [f32] sinPerp{/std/math/clamp(anglePerp, -0.95, 0.95)}
+  [f32] sigmaTan{/std/math/max(gamma * 1.5, 0.01)}
+  [f32] tanOffset{(uc1 - 0.5) * 2.0 * sigmaTan}
+
+  [Vec3] rawWo{fwd.add(nPerp.mulScalar(sinPerp)).add(t.mulScalar(tanOffset))}
+  [Vec3] wo{vec3_normalize(rawWo)}
+  [f32] val{eval_fsd_edge_diffraction(fwd, wo, t, edgeClearance, lambdaNm, coherenceRadius)}
+
+  [f32] uPerp{wo.dot(nPerp)}
+  [f32] pdfPerp{gamma / (wo_pi() * (uPerp * uPerp + gamma * gamma))}
+  [f32] pdfTan{1.0 / (2.0 * sigmaTan)}
+  [f32] pdf{pdfPerp * pdfTan}
+  [bool] isDiff{wo.dot(fwd) < 0.99999}
+
+  return(FsdEdgeSample{
+    [dir] wo,
+    [pdf] pdf,
+    [value] val,
+    [diffracted] isDiff
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Exact Abeles 2x2 Characteristic Transfer Matrix for Bragg Multilayer Stacks
+// ---------------------------------------------------------------------------
+
+[public struct]
+BraggResult() {
+  [public f32] reflectS{0.0}
+  [public f32] reflectP{0.0}
+  [public f32] reflectAvg{0.0}
+  [public f32] transmitS{1.0}
+  [public f32] transmitP{1.0}
+  [public f32] transmitAvg{1.0}
+}
+
+// Builds the 2x2 characteristic matrix of a single lossless dielectric layer.
+[private return<WMat2> effects(none)]
+abeles_layer_matrix([f32] nLayer, [f32] dNm, [f32] n0SinTheta, [f32] lambdaNm, [bool] isS) {
+  [f32] sinT{n0SinTheta / /std/math/max(1.0e-5, nLayer)}
+  [f32] cos2T{1.0 - sinT * sinT}
+  if(cos2T <= 1.0e-8) {
+    return(wm2_identity())
+  }
+  [f32] cosT{math_sqrt(cos2T)}
+  [f32] delta{wo_two_pi() * nLayer * dNm * cosT / /std/math/max(1.0, lambdaNm)}
+  [f32] cD{polar_cos(delta)}
+  [f32] sD{polar_sin(delta)}
+  [f32] y{if(isS) { nLayer * cosT } else { nLayer / cosT }}
+  [f32] invY{1.0 / /std/math/max(1.0e-6, y)}
+  return(WMat2{
+    WComplex{cD, 0.0}, WComplex{0.0, -sD * invY},
+    WComplex{0.0, -sD * y}, WComplex{cD, 0.0}
+  })
+}
+
+[private return<Vec3> effects(none)]
+abeles_solve_rt([WMat2] m, [f32] y0, [f32] yS) {
+  // D = y0 * m00 + y0 * yS * m01 + m10 + yS * m11
+  [WComplex] t0{wc_scale(m.m00, y0)}
+  [WComplex] t1{wc_scale(m.m01, y0 * yS)}
+  [WComplex] t2{m.m10}
+  [WComplex] t3{wc_scale(m.m11, yS)}
+
+  [WComplex] den{wc_add(wc_add(t0, t1), wc_add(t2, t3))}
+  [WComplex] numR{wc_sub(wc_add(t0, t1), wc_add(t2, t3))}
+  [WComplex] r{wc_div(numR, den)}
+  [WComplex] tr{wc_div(WComplex{2.0 * y0, 0.0}, den)}
+
+  [f32] bigR{wc_norm_sq(r)}
+  [f32] bigT{(yS / /std/math/max(1.0e-6, y0)) * wc_norm_sq(tr)}
+  return(Vec3{bigR, bigT, bigR + bigT})
+}
+
+// Evaluates exact s- and p-polarized reflectance and transmittance of an
+// alternating lossless dielectric Bragg stack with pairCount (High, Low) bilayers
+// between incident medium nIncident and substrate nSubstrate.
+[public return<BraggResult> effects(none)]
+eval_bragg_stack_scalar(
+  [f32] cosThetaI,
+  [f32] nHigh,
+  [f32] nLow,
+  [f32] dHighNm,
+  [f32] dLowNm,
+  [i32] pairCount,
+  [f32] lambdaNm,
+  [f32] nIncident,
+  [f32] nSubstrate
+) {
+  [f32] cosI{/std/math/clamp(/std/math/abs(cosThetaI), 1.0e-4, 1.0)}
+  [f32] sinI{math_sqrt(/std/math/max(0.0, 1.0 - cosI * cosI))}
+  [f32] n0{/std/math/max(1.0e-4, nIncident)}
+  [f32] nS{/std/math/max(1.0e-4, nSubstrate)}
+  [f32] n0Sin{n0 * sinI}
+
+  [f32] sinSub{n0Sin / nS}
+  [f32] cos2Sub{1.0 - sinSub * sinSub}
+  if(cos2Sub <= 1.0e-8) {
+    // Total internal reflection into substrate.
+    return(BraggResult{1.0, 1.0, 1.0, 0.0, 0.0, 0.0})
+  }
+  [f32] cosSub{math_sqrt(cos2Sub)}
+
+  [i32] pairs{if(pairCount > 0) { pairCount } else { 0 }}
+  [WMat2] mHs{abeles_layer_matrix(nHigh, dHighNm, n0Sin, lambdaNm, true)}
+  [WMat2] mLs{abeles_layer_matrix(nLow, dLowNm, n0Sin, lambdaNm, true)}
+  [WMat2] pairS{wm2_mul(mHs, mLs)}
+
+  [WMat2] mHp{abeles_layer_matrix(nHigh, dHighNm, n0Sin, lambdaNm, false)}
+  [WMat2] mLp{abeles_layer_matrix(nLow, dLowNm, n0Sin, lambdaNm, false)}
+  [WMat2] pairP{wm2_mul(mHp, mLp)}
+
+  [WMat2 mut] totalS{wm2_identity()}
+  [WMat2 mut] totalP{wm2_identity()}
+  for([i32 mut] i{0}; i < pairs; ++i) {
+    totalS = wm2_mul(totalS, pairS)
+    totalP = wm2_mul(totalP, pairP)
+  }
+
+  [f32] y0S{n0 * cosI}
+  [f32] ySS{nS * cosSub}
+  [Vec3] rtS{abeles_solve_rt(totalS, y0S, ySS)}
+
+  [f32] y0P{n0 / cosI}
+  [f32] ySP{nS / cosSub}
+  [Vec3] rtP{abeles_solve_rt(totalP, y0P, ySP)}
+
+  return(BraggResult{
+    [reflectS] rtS.x,
+    [reflectP] rtP.x,
+    [reflectAvg] 0.5 * (rtS.x + rtP.x),
+    [transmitS] rtS.y,
+    [transmitP] rtP.y,
+    [transmitAvg] 0.5 * (rtS.y + rtP.y)
+  })
+}
+
+// Evaluates unpolarized reflectance R = 0.5 * (R_s + R_p) across 4 hero
+// wavelengths in parallel for an alternating dielectric Bragg mirror in air
+// (nIncident = nSubstrate = 1.0).
+[public return<F32x4> effects(none)]
+eval_bragg_stack_reflectance_f32x4(
+  [f32] cosThetaI,
+  [f32] nHigh,
+  [f32] nLow,
+  [f32] dHighNm,
+  [f32] dLowNm,
+  [i32] pairCount,
+  [F32x4] lambdaNm
+) {
+  [BraggResult] r0{eval_bragg_stack_scalar(cosThetaI, nHigh, nLow, dHighNm, dLowNm, pairCount, lambdaNm.x, 1.0, 1.0)}
+  [BraggResult] r1{eval_bragg_stack_scalar(cosThetaI, nHigh, nLow, dHighNm, dLowNm, pairCount, lambdaNm.y, 1.0, 1.0)}
+  [BraggResult] r2{eval_bragg_stack_scalar(cosThetaI, nHigh, nLow, dHighNm, dLowNm, pairCount, lambdaNm.z, 1.0, 1.0)}
+  [BraggResult] r3{eval_bragg_stack_scalar(cosThetaI, nHigh, nLow, dHighNm, dLowNm, pairCount, lambdaNm.w, 1.0, 1.0)}
+  return(F32x4{r0.reflectAvg, r1.reflectAvg, r2.reflectAvg, r3.reflectAvg})
+}
+
+// ---------------------------------------------------------------------------
+// Yang et al. (EGSR 2025) Wave-Optics BSDF for Correlated Scatterers
+// ---------------------------------------------------------------------------
+
+// Individual particle form factor F(q, lambda) bridging Rayleigh scattering
+// (lambda^-4 for sub-wavelength particles) and Mie/Airy diffraction envelope
+// (for larger droplets/flakes). qUmInv is in rad/um; particleRadiusUm in um.
+[public return<f32> effects(none)]
+rayleigh_mie_form_factor([f32] qUmInv, [f32] particleRadiusUm, [f32] lambdaNm) {
+  if(particleRadiusUm <= 0.0 || lambdaNm <= 0.0) {
+    return(0.0)
+  }
+  [f32] lamUm{lambdaNm * 0.001}
+  [f32] sizeParam{wo_two_pi() * particleRadiusUm / lamUm}
+
+  // Airy disk angular scattering envelope for circular cross-section.
+  [f32] airy{2.0 * bessel_j1_over_x(/std/math/abs(qUmInv) * particleRadiusUm)}
+  [f32] airySq{airy * airy}
+
+  // Rayleigh scaling weight for small size parameter x << 1.
+  [f32] x2{sizeParam * sizeParam}
+  [f32] rayleighStrength{x2 * x2 / (1.0 + x2 * x2)}
+  // Normalized relative to reference wavelength 550 nm for Rayleigh regime.
+  [f32] refRatio{0.55 / lamUm}
+  [f32] ref2{refRatio * refRatio}
+  [f32] rayleighFactor{ref2 * ref2 * (1.0 - rayleighStrength)}
+  [f32] mieFactor{airySq * rayleighStrength}
+
+  return(/std/math/max(0.0, rayleighFactor * airySq + mieFactor))
+}
+
+// 2D hard-disk pair-correlation structure factor S(q) via scaled-particle
+// compressibility and Fourier-Bessel direct correlation approximation.
+//   - At q = 0: S(0) = (1 - eta)^3 / (1 + eta) (suppresses small-angle scatter).
+//   - As q -> inf: S(q) -> 1.0 (uncorrelated limit).
+//   - At eta = 0: S(q) == 1.0 identically.
+[public return<f32> effects(none)]
+structure_factor_percus_yevick_2d([f32] qUmInv, [f32] particleRadiusUm, [f32] packingFraction) {
+  [f32] eta{/std/math/clamp(packingFraction, 0.0, 0.7)}
+  if(eta <= 1.0e-6 || particleRadiusUm <= 0.0) {
+    return(1.0)
+  }
+  [f32] oneMinusEta{1.0 - eta}
+  [f32] denom0{oneMinusEta * oneMinusEta * oneMinusEta}
+  [f32] invS0{(1.0 + eta) / denom0}
+  [f32] cScale{invS0 - 1.0}
+
+  [f32] k{/std/math/abs(qUmInv) * 2.0 * particleRadiusUm}
+  [f32] term1{2.0 * bessel_j1_over_x(k)}
+  [f32] halfTerm{2.0 * bessel_j1_over_x(0.5 * k)}
+  [f32] kernel{oneMinusEta * term1 + eta * halfTerm * halfTerm}
+
+  [f32] den{1.0 + cScale * kernel}
+  if(den <= 1.0e-4) {
+    return(1.0)
+  }
+  return(1.0 / den)
+}
+
+// Evaluates the correlated-scatterer wave-optics BSDF decoupling individual
+// particle form factor F(q, lambda) from 2D hard-disk structure factor S(q).
+[public return<f32> effects(none)]
+eval_correlated_scatterer_bsdf(
+  [Vec3] wi,
+  [Vec3] wo,
+  [Vec3] normal,
+  [f32] particleRadiusUm,
+  [f32] packingFraction,
+  [f32] lambdaNm
+) {
+  if(lambdaNm <= 0.0 || particleRadiusUm <= 0.0 || packingFraction <= 0.0) {
+    return(0.0)
+  }
+  [Vec3] n{vec3_normalize(normal)}
+  [Vec3] vIn{vec3_normalize(wi)}
+  [Vec3] vOut{vec3_normalize(wo)}
+  [f32] cosO{vOut.dot(n)}
+  if(cosO <= 0.0) {
+    return(0.0)
+  }
+
+  // In-plane momentum transfer vector q_parallel = (2*pi / lambda) * (wo - wi)_parallel.
+  [Vec3] diff{vOut.sub(vIn)}
+  [Vec3] diffTan{diff.sub(n.mulScalar(diff.dot(n)))}
+  [f32] lamUm{lambdaNm * 0.001}
+  [f32] qUmInv{(wo_two_pi() / lamUm) * vec3_length(diffTan)}
+
+  [f32] formF{rayleigh_mie_form_factor(qUmInv, particleRadiusUm, lambdaNm)}
+  [f32] structS{structure_factor_percus_yevick_2d(qUmInv, particleRadiusUm, packingFraction)}
+  [f32] eta{/std/math/clamp(packingFraction, 0.0, 0.7)}
+
+  return(eta * formF * structS)
+}

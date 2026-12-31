@@ -1,0 +1,668 @@
+// PRISM Blue-Noise Owen-Scrambled Sobol Sampler & Optimal MIS (Kondapaneni et al., SIGGRAPH 2019).
+// Pure domain module: zero /std/ui/* or FFI imports, runs directly on the PrimeStruct VM.
+// PrimeStruct has no bitwise operators (&, |, ^, <<, >>, ~); all bit ops use pure arithmetic.
+import /std/math/*
+import /std/collections/*
+import<"../math/mat4.prime">
+
+// Standard rendering dimension layout for SobolSampler.
+[public return<i32> effects(none)] DIM_PIXEL_X() { return(0) }
+[public return<i32> effects(none)] DIM_PIXEL_Y() { return(1) }
+[public return<i32> effects(none)] DIM_LENS_U() { return(2) }
+[public return<i32> effects(none)] DIM_LENS_V() { return(3) }
+[public return<i32> effects(none)] DIM_HERO_WAVELENGTH() { return(4) }
+[public return<i32> effects(none)] DIM_TIME() { return(5) }
+[public return<i32> effects(none)] DIM_BOUNCE_BASE() { return(6) }
+[public return<i32> effects(none)] DIM_BOUNCE_STRIDE() { return(8) }
+[public return<i32> effects(none)] OPT_MIS_MAX_TECHNIQUES() { return(4) }
+
+// --- Pure-arithmetic u64 bitwise primitives ---
+
+[public return<u64> effects(none)]
+u64_mask32([u64] x) {
+  [u64] q{x / 4294967296u64}
+  return(x - q * 4294967296u64)
+}
+
+[public return<u64> effects(none)]
+u64_add32([u64] a, [u64] b) {
+  return(u64_mask32(u64_mask32(a) + u64_mask32(b)))
+}
+
+[public return<u64> effects(none)]
+u64_mul32([u64] a, [u64] b) {
+  // (2^32 - 1)^2 < 2^64, so this product never overflows u64.
+  return(u64_mask32(u64_mask32(a) * u64_mask32(b)))
+}
+
+[public return<u64> effects(none)]
+u64_pow2([i32] n) {
+  if(n <= 0) {
+    return(1u64)
+  }
+  [u64 mut] r{1u64}
+  for([i32 mut] i{0}; i < n; ++i) {
+    r = r * 2u64
+  }
+  return(r)
+}
+
+[public return<u64> effects(none)]
+u64_xor([u64] a, [u64] b) {
+  [u64 mut] ra{a}
+  [u64 mut] rb{b}
+  [u64 mut] place{1u64}
+  [u64 mut] result{0u64}
+  for([i32 mut] i{0}; i < 64; ++i) {
+    [u64] ba{ra - (ra / 2u64) * 2u64}
+    [u64] bb{rb - (rb / 2u64) * 2u64}
+    if(ba != bb) {
+      result = result + place
+    }
+    ra = ra / 2u64
+    rb = rb / 2u64
+    if(ra == 0u64 && rb == 0u64) {
+      return(result)
+    }
+    if(i < 63) {
+      place = place * 2u64
+    }
+  }
+  return(result)
+}
+
+[public return<u64> effects(none)]
+u64_xor32([u64] a, [u64] b) {
+  [u64 mut] ra{u64_mask32(a)}
+  [u64 mut] rb{u64_mask32(b)}
+  [u64 mut] place{1u64}
+  [u64 mut] result{0u64}
+  for([i32 mut] i{0}; i < 32; ++i) {
+    [u64] ba{ra - (ra / 2u64) * 2u64}
+    [u64] bb{rb - (rb / 2u64) * 2u64}
+    if(ba != bb) {
+      result = result + place
+    }
+    ra = ra / 2u64
+    rb = rb / 2u64
+    if(ra == 0u64 && rb == 0u64) {
+      return(result)
+    }
+    if(i < 31) {
+      place = place * 2u64
+    }
+  }
+  return(result)
+}
+
+[public return<u64> effects(none)]
+u64_bit_reverse32([u64] x) {
+  [u64 mut] v{u64_mask32(x)}
+  [u64 mut] out{0u64}
+  for([i32 mut] i{0}; i < 32; ++i) {
+    [u64] bit{v - (v / 2u64) * 2u64}
+    out = out * 2u64 + bit
+    v = v / 2u64
+  }
+  return(out)
+}
+
+// 32-bit Murmur3-style avalanche finalizer using pure arithmetic.
+[public return<u64> effects(none)]
+u64_hash_mix([u64] x) {
+  [u64 mut] h{u64_mask32(x)}
+  h = u64_xor32(h, h / 65536u64)
+  h = u64_mul32(h, 2246822507u64) // 0x85ebca6b
+  h = u64_xor32(h, h / 8192u64)
+  h = u64_mul32(h, 3266489909u64) // 0xc2b2ae35
+  h = u64_xor32(h, h / 65536u64)
+  return(h)
+}
+
+// Laine-Karras / Burley (2020) Owen scrambling permutation on 32-bit integers.
+// Each step x ^= x * C with even C is a bijection whose bit k depends only on bits < k,
+// so bracketing with bit reversal yields a valid MSB-to-LSB binary tree scramble that
+// preserves all (t, m, s)-net elementary interval stratification properties.
+[public return<u64> effects(none)]
+owen_scramble_u32([u64] x, [u64] seed) {
+  [u64 mut] v{u64_bit_reverse32(x)}
+  v = u64_add32(v, seed)
+  v = u64_xor32(v, u64_mul32(v, 1817228412u64)) // 0x6c50b47c
+  v = u64_xor32(v, u64_mul32(v, 3090095698u64)) // 0xb82f1e52
+  v = u64_xor32(v, u64_mul32(v, 3350226488u64)) // 0xc7afe638
+  v = u64_xor32(v, u64_mul32(v, 2367878886u64)) // 0x8d22f6e6
+  return(u64_bit_reverse32(v))
+}
+
+// Convert a 32-bit unsigned value (stored in u64) to [0.0, 1.0) without rounding to 1.0.
+[public return<f32> effects(none)]
+u32_to_unit_f32([u64] x) {
+  [u64] hi24{u64_mask32(x) / 256u64}
+  return(convert<f32>(hi24) * (1.0 / 16777216.0))
+}
+
+// --- Sobol direction vector generation (Joe & Kuo 2008 primitive polynomials) ---
+
+[private return<void> effects(heap_alloc)]
+sobol_fill_directions([i32] dim, [vector<u64> mut] v) {
+  v.clear()
+  // Degree s, polynomial coefficient mask a, and initial odd values m[0..s-1].
+  [i32 mut] s{1}
+  [i32 mut] a{0}
+  [vector<u64> mut] m{vector<u64>()}
+  [i32] d{dim - (dim / 16) * 16}
+
+  if(d == 1) {
+    s = 1
+    a = 0
+    m.push(1u64)
+  }
+  if(d == 2) {
+    s = 2
+    a = 1
+    m.push(1u64)
+    m.push(3u64)
+  }
+  if(d == 3) {
+    s = 3
+    a = 1
+    m.push(1u64)
+    m.push(3u64)
+    m.push(1u64)
+  }
+  if(d == 4) {
+    s = 3
+    a = 2
+    m.push(1u64)
+    m.push(1u64)
+    m.push(1u64)
+  }
+  if(d == 5) {
+    s = 4
+    a = 1
+    m.push(1u64)
+    m.push(1u64)
+    m.push(3u64)
+    m.push(3u64)
+  }
+  if(d == 6) {
+    s = 4
+    a = 4
+    m.push(1u64)
+    m.push(3u64)
+    m.push(5u64)
+    m.push(13u64)
+  }
+  if(d == 7) {
+    s = 5
+    a = 2
+    m.push(1u64)
+    m.push(1u64)
+    m.push(5u64)
+    m.push(5u64)
+    m.push(17u64)
+  }
+  if(d == 8) {
+    s = 5
+    a = 4
+    m.push(1u64)
+    m.push(1u64)
+    m.push(5u64)
+    m.push(5u64)
+    m.push(5u64)
+  }
+  if(d == 9) {
+    s = 5
+    a = 7
+    m.push(1u64)
+    m.push(1u64)
+    m.push(7u64)
+    m.push(11u64)
+    m.push(19u64)
+  }
+  if(d == 10) {
+    s = 5
+    a = 11
+    m.push(1u64)
+    m.push(1u64)
+    m.push(5u64)
+    m.push(1u64)
+    m.push(1u64)
+  }
+  if(d == 11) {
+    s = 5
+    a = 13
+    m.push(1u64)
+    m.push(1u64)
+    m.push(1u64)
+    m.push(3u64)
+    m.push(11u64)
+  }
+  if(d == 12) {
+    s = 5
+    a = 14
+    m.push(1u64)
+    m.push(3u64)
+    m.push(5u64)
+    m.push(5u64)
+    m.push(31u64)
+  }
+  if(d == 13) {
+    s = 6
+    a = 1
+    m.push(1u64)
+    m.push(3u64)
+    m.push(3u64)
+    m.push(9u64)
+    m.push(7u64)
+    m.push(49u64)
+  }
+  if(d == 14) {
+    s = 6
+    a = 13
+    m.push(1u64)
+    m.push(1u64)
+    m.push(1u64)
+    m.push(15u64)
+    m.push(21u64)
+    m.push(21u64)
+  }
+  if(d == 15) {
+    s = 6
+    a = 16
+    m.push(1u64)
+    m.push(3u64)
+    m.push(1u64)
+    m.push(13u64)
+    m.push(27u64)
+    m.push(49u64)
+  }
+  if(m.count() == 0) {
+    s = 1
+    a = 0
+    m.push(1u64)
+  }
+
+  for([i32 mut] i{0}; i < s; ++i) {
+    v.push(u64_mask32(m[i] * u64_pow2(31 - i)))
+  }
+
+  [u64] shiftS{u64_pow2(s)}
+  for([i32 mut] i{s}; i < 32; ++i) {
+    [u64] prev{v[i - s]}
+    [u64 mut] val{u64_xor32(prev, prev / shiftS)}
+    for([i32 mut] k{1}; k < s; ++k) {
+      [i32] bitShift{s - 1 - k}
+      [i32] coeff{a / convert<i32>(u64_pow2(bitShift))}
+      if(coeff - (coeff / 2) * 2 == 1) {
+        val = u64_xor32(val, v[i - k])
+      }
+    }
+    v.push(u64_mask32(val))
+  }
+}
+
+// Raw unscrambled 32-bit Sobol integer for sample `index` and dimension `dim`.
+[public return<u64> effects(heap_alloc)]
+sobol_sample_u32([u64] index, [i32] dim) {
+  [u64] idx{u64_mask32(index)}
+  [i32] d{dim - (dim / 16) * 16}
+  if(d == 0) {
+    return(u64_bit_reverse32(idx))
+  }
+  [vector<u64> mut] dirs{vector<u64>()}
+  sobol_fill_directions(d, dirs)
+  [u64 mut] r{idx}
+  [u64 mut] out{0u64}
+  for([i32 mut] b{0}; b < 32; ++b) {
+    if(r == 0u64) {
+      return(out)
+    }
+    [u64] bit{r - (r / 2u64) * 2u64}
+    if(bit == 1u64) {
+      out = u64_xor32(out, dirs[b])
+    }
+    r = r / 2u64
+  }
+  return(out)
+}
+
+// Screen-space blue-noise-decorrelated pixel hash seed.
+[public return<u64> effects(none)]
+sampler_pixel_seed([i32] px, [i32] py, [u64] baseSeed) {
+  [u64] ux{u64_mask32(convert<u64>(px))}
+  [u64] uy{u64_mask32(convert<u64>(py))}
+  [u64] mixA{u64_mul32(ux, 2654435761u64)} // 0x9e3779b1
+  [u64] mixB{u64_mul32(uy, 2246822519u64)} // 0x85ebca77
+  [u64] mixS{u64_add32(mixB, baseSeed)}
+  return(u64_hash_mix(u64_xor32(mixA, mixS)))
+}
+
+// --- Owen-Scrambled Sobol Sampler ---
+
+[public struct]
+SobolSampler() {
+  [public u64] sampleIndex{0u64}
+  [public u64] pixelSeed{0u64}
+  [public u64] indexScramble{0u64}
+  [public i32] dim{0}
+  [public i32] px{0}
+  [public i32] py{0}
+}
+
+[public return<SobolSampler> effects(none)]
+sampler_create() {
+  return(SobolSampler{})
+}
+
+[public return<void> effects(none)]
+sampler_start_pixel([SobolSampler mut] s, [i32] px, [i32] py, [i32] sampleIndex, [u64] baseSeed) {
+  [u64] pSeed{sampler_pixel_seed(px, py, baseSeed)}
+  s.px = px
+  s.py = py
+  s.pixelSeed = pSeed
+  s.indexScramble = u64_hash_mix(u64_add32(pSeed, 1597334677u64))
+  s.sampleIndex = u64_mask32(convert<u64>(sampleIndex))
+  s.dim = 0
+}
+
+[public return<void> effects(none)]
+sampler_set_dim([SobolSampler mut] s, [i32] dim) {
+  s.dim = dim
+}
+
+[public return<i32> effects(none)]
+sampler_bounce_dim([i32] bounce, [i32] offset) {
+  return(DIM_BOUNCE_BASE() + bounce * DIM_BOUNCE_STRIDE() + offset)
+}
+
+[public return<f32> effects(heap_alloc)]
+sampler_next_1d([SobolSampler mut] s) {
+  [i32] curDim{s.dim}
+  s.dim = curDim + 1
+  // XORing sampleIndex with a fixed per-pixel mask preserves all dyadic blocks [0, 2^k).
+  [u64] scrambledIdx{u64_xor32(s.sampleIndex, s.indexScramble)}
+  [u64] dimSeed{u64_hash_mix(u64_xor32(s.pixelSeed, u64_mul32(convert<u64>(curDim + 1), 3266489917u64)))}
+  [u64] raw{sobol_sample_u32(scrambledIdx, curDim)}
+  [u64] scrambled{owen_scramble_u32(raw, dimSeed)}
+  return(u32_to_unit_f32(scrambled))
+}
+
+[public return<Vec2> effects(heap_alloc)]
+sampler_next_2d([SobolSampler mut] s) {
+  [f32] u{sampler_next_1d(s)}
+  [f32] v{sampler_next_1d(s)}
+  return(Vec2{u, v})
+}
+
+// --- Stratified 1D/2D & Hemisphere Warp Helpers ---
+
+[public return<f32> effects(none)]
+sample_stratified_1d([i32] stratum, [i32] numStrata, [f32] u) {
+  if(numStrata <= 0) {
+    return(0.0)
+  }
+  [f32] clampedU{/std/math/clamp(u, 0.0, 0.99999994)}
+  return((convert<f32>(stratum) + clampedU) / convert<f32>(numStrata))
+}
+
+[public return<Vec2> effects(none)]
+sample_stratified_2d([i32] sx, [i32] sy, [i32] nx, [i32] ny, [f32] u, [f32] v) {
+  return(Vec2{
+    sample_stratified_1d(sx, nx, u),
+    sample_stratified_1d(sy, ny, v)
+  })
+}
+
+// Shirley-Chiu concentric unit disk mapping.
+[public return<Vec2> effects(none)]
+sample_concentric_disk([f32] u, [f32] v) {
+  [f32] ux{2.0 * u - 1.0}
+  [f32] uy{2.0 * v - 1.0}
+  if(ux == 0.0 && uy == 0.0) {
+    return(Vec2{0.0, 0.0})
+  }
+  [f32] piOver4{0.78539816339}
+  [f32] piOver2{1.57079632679}
+  [f32 mut] r{0.0}
+  [f32 mut] theta{0.0}
+  if(/std/math/abs(ux) > /std/math/abs(uy)) {
+    r = ux
+    theta = piOver4 * (uy / ux)
+  } else {
+    r = uy
+    theta = piOver2 - piOver4 * (ux / uy)
+  }
+  return(Vec2{r * /std/math/cos(theta), r * /std/math/sin(theta)})
+}
+
+// Malley's method: cosine-weighted hemisphere sampling in local +Z frame.
+[public return<Vec3> effects(none)]
+sample_cosine_hemisphere([f32] u, [f32] v) {
+  [Vec2] d{sample_concentric_disk(u, v)}
+  [f32] z2{/std/math/max(0.0, 1.0 - d.x * d.x - d.y * d.y)}
+  return(Vec3{d.x, d.y, math_sqrt(z2)})
+}
+
+// --- Multiple Importance Sampling ---
+
+[public return<f32> effects(none)]
+mis_balance_weight([f32] pdfA, [f32] pdfB) {
+  if(pdfA <= 0.0) {
+    return(0.0)
+  }
+  [f32] denom{pdfA + pdfB}
+  if(denom <= 0.0) {
+    return(0.0)
+  }
+  return(pdfA / denom)
+}
+
+[public return<f32> effects(none)]
+mis_power_weight([f32] pdfA, [f32] pdfB) {
+  if(pdfA <= 0.0) {
+    return(0.0)
+  }
+  [f32] a2{pdfA * pdfA}
+  [f32] b2{pdfB * pdfB}
+  [f32] denom{a2 + b2}
+  if(denom <= 0.0) {
+    return(0.0)
+  }
+  return(a2 / denom)
+}
+
+// Kondapaneni et al. (SIGGRAPH 2019) Optimal MIS estimator for N <= 4 techniques.
+// Accumulates the empirical N x N Gram matrix A[i,j] = sum p_i(x) p_j(x) / p_comb(x)^2
+// and right-hand side b[i] = sum f(x) p_i(x) / p_comb(x)^2, plus running sums for
+// the unbiased control-variate estimator:
+//   I_opt = sum_i alpha_i + (1/M) * sum_m (f(x_m) - sum_i alpha_i * p_i(x_m)) / p_comb(x_m)
+[public struct]
+OptimalMisEstimator() {
+  [public i32] numTechniques{2}
+  [public i32] sampleCount{0}
+  [public f32] sumFOverP{0.0}
+  [public f32] sumFOverPSq{0.0}
+  [public vector<f32>] gram{vector<f32>()}     // N x N row-major (sized 16)
+  [public vector<f32>] rhs{vector<f32>()}      // N (sized 4)
+  [public vector<f32>] sumPOverP{vector<f32>()} // N (sized 4)
+}
+
+[public return<OptimalMisEstimator> effects(heap_alloc)]
+opt_mis_create([i32] numTechniques) {
+  [i32] n{/std/math/clamp(numTechniques, 1, OPT_MIS_MAX_TECHNIQUES())}
+  [vector<f32> mut] gram{vector<f32>()}
+  [vector<f32> mut] rhs{vector<f32>()}
+  [vector<f32> mut] sumP{vector<f32>()}
+  for([i32 mut] i{0}; i < 16; ++i) {
+    gram.push(0.0)
+  }
+  for([i32 mut] i{0}; i < 4; ++i) {
+    rhs.push(0.0)
+    sumP.push(0.0)
+  }
+  return(OptimalMisEstimator{
+    [numTechniques] n,
+    [sampleCount] 0,
+    [sumFOverP] 0.0,
+    [sumFOverPSq] 0.0,
+    [gram] gram,
+    [rhs] rhs,
+    [sumPOverP] sumP
+  })
+}
+
+[public return<void> effects(heap_alloc)]
+opt_mis_reset([OptimalMisEstimator mut] est) {
+  est.sampleCount = 0
+  est.sumFOverP = 0.0
+  est.sumFOverPSq = 0.0
+  for([i32 mut] i{0}; i < 16; ++i) {
+    est.gram[i] = 0.0
+  }
+  for([i32 mut] i{0}; i < 4; ++i) {
+    est.rhs[i] = 0.0
+    est.sumPOverP[i] = 0.0
+  }
+}
+
+[public return<void> effects(heap_alloc)]
+opt_mis_accumulate([OptimalMisEstimator mut] est, [f32] f, [vector<f32>] pdfs, [f32] pdfComb) {
+  if(pdfComb <= 1.0e-12) {
+    return()
+  }
+  [i32] n{est.numTechniques}
+  [f32] invP{1.0 / pdfComb}
+  [f32] invP2{invP * invP}
+  [f32] fOverP{f * invP}
+
+  est.sampleCount = est.sampleCount + 1
+  est.sumFOverP = est.sumFOverP + fOverP
+  est.sumFOverPSq = est.sumFOverPSq + fOverP * fOverP
+
+  for([i32 mut] i{0}; i < n; ++i) {
+    [f32] pi{pdfs[i]}
+    est.sumPOverP[i] = est.sumPOverP[i] + pi * invP
+    est.rhs[i] = est.rhs[i] + f * pi * invP2
+    for([i32 mut] j{0}; j < n; ++j) {
+      [i32] idx{i * 4 + j}
+      est.gram[idx] = est.gram[idx] + pi * pdfs[j] * invP2
+    }
+  }
+}
+
+// Solve dense N x N linear system A * alpha = b via Gaussian elimination with partial pivoting
+// and Tikhonov regularization fallback when A is near-singular.
+[public return<vector<f32>> effects(heap_alloc)]
+opt_mis_solve_alpha([OptimalMisEstimator] est, [f32] regLambda) {
+  [i32] n{est.numTechniques}
+  [vector<f32> mut] mat{vector<f32>()}
+  [vector<f32> mut] b{vector<f32>()}
+  for([i32 mut] i{0}; i < n; ++i) {
+    b.push(est.rhs[i])
+    for([i32 mut] j{0}; j < n; ++j) {
+      [f32 mut] aij{est.gram[i * 4 + j]}
+      if(i == j) {
+        aij = aij + regLambda
+      }
+      mat.push(aij)
+    }
+  }
+
+  // Forward elimination with partial pivoting
+  for([i32 mut] k{0}; k < n; ++k) {
+    [i32 mut] pivotRow{k}
+    [f32 mut] maxAbs{/std/math/abs(mat[k * n + k])}
+    for([i32 mut] r{k + 1}; r < n; ++r) {
+      [f32] cand{/std/math/abs(mat[r * n + k])}
+      if(cand > maxAbs) {
+        maxAbs = cand
+        pivotRow = r
+      }
+    }
+    if(pivotRow != k) {
+      for([i32 mut] c{k}; c < n; ++c) {
+        [f32] tmp{mat[k * n + c]}
+        mat[k * n + c] = mat[pivotRow * n + c]
+        mat[pivotRow * n + c] = tmp
+      }
+      [f32] tmpB{b[k]}
+      b[k] = b[pivotRow]
+      b[pivotRow] = tmpB
+    }
+
+    [f32] diag{mat[k * n + k]}
+    if(/std/math/abs(diag) <= 1.0e-10) {
+      // Singular fallback: return zero vector (degrades gracefully to balance heuristic).
+      [vector<f32> mut] zero{vector<f32>()}
+      for([i32 mut] z{0}; z < n; ++z) {
+        zero.push(0.0)
+      }
+      return(zero)
+    }
+
+    for([i32 mut] r{k + 1}; r < n; ++r) {
+      [f32] factor{mat[r * n + k] / diag}
+      mat[r * n + k] = 0.0
+      for([i32 mut] c{k + 1}; c < n; ++c) {
+        mat[r * n + c] = mat[r * n + c] - factor * mat[k * n + c]
+      }
+      b[r] = b[r] - factor * b[k]
+    }
+  }
+
+  // Back substitution
+  [vector<f32> mut] alpha{vector<f32>()}
+  for([i32 mut] i{0}; i < n; ++i) {
+    alpha.push(0.0)
+  }
+  for([i32 mut] ii{0}; ii < n; ++ii) {
+    [i32] i{n - 1 - ii}
+    [f32 mut] sum{b[i]}
+    for([i32 mut] c{i + 1}; c < n; ++c) {
+      sum = sum - mat[i * n + c] * alpha[c]
+    }
+    alpha[i] = sum / mat[i * n + i]
+  }
+  return(alpha)
+}
+
+// Balance heuristic estimate (alpha = 0).
+[public return<f32> effects(none)]
+opt_mis_balance_estimate([OptimalMisEstimator] est) {
+  if(est.sampleCount <= 0) {
+    return(0.0)
+  }
+  return(est.sumFOverP / convert<f32>(est.sampleCount))
+}
+
+// Optimal MIS estimate using solved alpha vector.
+[public return<f32> effects(heap_alloc)]
+opt_mis_estimate([OptimalMisEstimator] est, [f32] regLambda) {
+  if(est.sampleCount <= 0) {
+    return(0.0)
+  }
+  [vector<f32>] alpha{opt_mis_solve_alpha(est, regLambda)}
+  [f32 mut] sumAlpha{0.0}
+  [f32 mut] residualSum{est.sumFOverP}
+  for([i32 mut] i{0}; i < est.numTechniques; ++i) {
+    sumAlpha = sumAlpha + alpha[i]
+    residualSum = residualSum - alpha[i] * est.sumPOverP[i]
+  }
+  return(sumAlpha + residualSum / convert<f32>(est.sampleCount))
+}
+
+// Evaluate a single independent sample against a fixed alpha vector (strictly unbiased).
+[public return<f32> effects(none)]
+opt_mis_eval_sample([f32] f, [vector<f32>] pdfs, [f32] pdfComb, [vector<f32>] alpha) {
+  if(pdfComb <= 1.0e-12) {
+    return(0.0)
+  }
+  [f32 mut] sumAlpha{0.0}
+  [f32 mut] control{0.0}
+  for([i32 mut] i{0}; i < alpha.count(); ++i) {
+    sumAlpha = sumAlpha + alpha[i]
+    control = control + alpha[i] * pdfs[i]
+  }
+  return(sumAlpha + (f - control) / pdfComb)
+}

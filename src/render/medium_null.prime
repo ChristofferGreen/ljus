@@ -1,0 +1,981 @@
+// PRISM Null-Scattering Heterogeneous Volumes, Volumetric 3D Gaussians,
+// Henyey-Greenstein / Microflake Closures & Non-Exponential Random-Walk SSS.
+//
+// References:
+//   - Miller, Georgiev, Jarosz (SIGGRAPH 2019): "A Null-Scattering Path Integral
+//     Formulation of Light Transport"
+//   - Condor, Speierer, Bode, Bozic, Green, Didyk, Jarosz (SIGGRAPH 2025):
+//     "Don't Splat your Gaussians: Volumetric Ray-Traced Primitives for
+//     Modeling and Rendering Scattering and Emissive Media"
+//   - Wrenninge, Villemin, Hery (2017): "Path Traced Subsurface Scattering using
+//     Anisotropic Phase Functions and Non-Exponential Free Flights"
+//   - Chiang, Kulla, Burley (2016): "Approximate Reflectance Profiles for
+//     Efficient Subsurface Scattering" (albedo inversion fit)
+//
+// Pure domain module (zero /std/ui/* or FFI imports) so primec --test runs on the VM.
+import /std/math/*
+import /std/simd/*
+import /std/collections/*
+import<"../math/mat4.prime">
+import<"../math/quat_ext.prime">
+import<"spectrum.prime">
+import<"sampler.prime">
+
+// ---------------------------------------------------------------------------
+// Deterministic Math & F32x4 Helpers
+// ---------------------------------------------------------------------------
+
+[public return<f32> effects(none)]
+medium_pi() { return(3.1415926535897932) }
+
+[public return<f32> effects(none)]
+medium_inv_4pi() { return(0.07957747154594767) }
+
+[public return<f32> effects(none)]
+medium_sqrt_pi() { return(1.772453850905516) }
+
+[public return<f32> effects(none)]
+medium_exp([f32] x) {
+  return(spectral_exp(x))
+}
+
+// Deterministic natural logarithm ln(x) via binary range reduction to [sqrt(1/2), sqrt(2)]
+// and an odd-power atanh series (accurate to ~1e-7 on f32, immune to VM libm quirks).
+[public return<f32> effects(none)]
+medium_ln([f32] x) {
+  if(x <= 0.0) {
+    return(-88.0)
+  }
+  [f32] ln2{0.6931471805599453}
+  [f32 mut] m{x}
+  [i32 mut] k{0}
+  while(m >= 1.41421356237) {
+    m = m * 0.5
+    k = k + 1
+  }
+  while(m < 0.70710678118) {
+    m = m * 2.0
+    k = k - 1
+  }
+  [f32] y{(m - 1.0) / (m + 1.0)}
+  [f32] y2{y * y}
+  [f32] series{y * (1.0 + y2 * (0.3333333333 + y2 * (0.2 + y2 * (0.1428571429 + y2 * (0.1111111111 + y2 * 0.0909090909)))))}
+  return(2.0 * series + convert<f32>(k) * ln2)
+}
+
+[public return<f32> effects(none)]
+medium_pow([f32] base, [f32] exponent) {
+  if(base <= 0.0) {
+    if(exponent <= 0.0) {
+      return(1.0)
+    }
+    return(0.0)
+  }
+  if(exponent == 0.0) {
+    return(1.0)
+  }
+  return(spectral_exp(exponent * medium_ln(base)))
+}
+
+// Abramowitz & Stegun 7.1.26 error function approximation (max |err| < 1.5e-7).
+[public return<f32> effects(none)]
+medium_erf([f32] x) {
+  [f32] ax{/std/math/abs(x)}
+  if(ax >= 6.0) {
+    if(x >= 0.0) { return(1.0) }
+    return(-1.0)
+  }
+  [f32] t{1.0 / (1.0 + 0.3275911 * ax)}
+  [f32] poly{((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t}
+  [f32] mag{1.0 - poly * spectral_exp(-ax * ax)}
+  if(x >= 0.0) {
+    return(mag)
+  }
+  return(-mag)
+}
+
+// Inverse error function erfinv(y) on (-1, 1) via Winitzki initial guess
+// refined with 3 Halley/Newton iterations (accuracy < 1e-6).
+[public return<f32> effects(none)]
+medium_erfinv([f32] y) {
+  [f32] yc{/std/math/clamp(y, -0.999999, 0.999999)}
+  if(/std/math/abs(yc) < 1.0e-7) {
+    return(yc * 0.88622692545)
+  }
+  [f32] a{0.147}
+  [f32] lnTerm{medium_ln(1.0 - yc * yc)}
+  [f32] s1{2.0 / (medium_pi() * a) + 0.5 * lnTerm}
+  [f32] inside{/std/math/max(0.0, s1 * s1 - lnTerm / a)}
+  [f32] mag{math_sqrt(/std/math/max(0.0, math_sqrt(inside) - s1))}
+  [f32 mut] x{mag}
+  if(yc < 0.0) {
+    x = -mag
+  }
+  [f32] invSqrtPiOver2{0.886226925452758}
+  for([i32 mut] iter{0}; iter < 3; ++iter) {
+    [f32] err{medium_erf(x) - yc}
+    [f32] deriv{spectral_exp(-x * x) / invSqrtPiOver2}
+    if(deriv > 1.0e-12) {
+      x = x - err / deriv
+    }
+  }
+  return(x)
+}
+
+// Deterministic PCG/Murmur-mixed RNG helper for pure VM tracking loops.
+[private return<f32> effects(none)]
+medium_rand01_of([u64] state) {
+  return(u32_to_unit_f32(u64_hash_mix(state)))
+}
+
+[private return<f32> effects(none)]
+medium_rand_open01_of([u64] state) {
+  return(/std/math/clamp(medium_rand01_of(state), 1.0e-7, 0.9999999))
+}
+
+[private return<Vec3> effects(none)]
+medium_quat_rotate_vec3([Quat] q, [Vec3] v) {
+  [Vec3] qv{Vec3{q.x, q.y, q.z}}
+  [Vec3] t{qv.cross(v).mulScalar(2.0)}
+  return(v.add(t.mulScalar(q.w)).add(qv.cross(t)))
+}
+
+[public return<F32x4> effects(none)]
+medium_f32x4_add([F32x4] a, [F32x4] b) {
+  return(F32x4{a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w})
+}
+
+[public return<F32x4> effects(none)]
+medium_f32x4_sub([F32x4] a, [F32x4] b) {
+  return(F32x4{a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w})
+}
+
+[public return<F32x4> effects(none)]
+medium_f32x4_mul([F32x4] a, [F32x4] b) {
+  return(F32x4{a.x * b.x, a.y * b.y, a.z * b.z, a.w * b.w})
+}
+
+[public return<F32x4> effects(none)]
+medium_f32x4_scale([F32x4] a, [f32] s) {
+  return(F32x4{a.x * s, a.y * s, a.z * s, a.w * s})
+}
+
+[public return<F32x4> effects(none)]
+medium_f32x4_exp([F32x4] a) {
+  return(F32x4{
+    spectral_exp(a.x),
+    spectral_exp(a.y),
+    spectral_exp(a.z),
+    spectral_exp(a.w)
+  })
+}
+
+[public return<F32x4> effects(none)]
+medium_f32x4_max_zero([F32x4] a) {
+  return(F32x4{
+    /std/math/max(0.0, a.x),
+    /std/math/max(0.0, a.y),
+    /std/math/max(0.0, a.z),
+    /std/math/max(0.0, a.w)
+  })
+}
+
+[public return<f32> effects(none)]
+medium_f32x4_max_lane([F32x4] a) {
+  return(/std/math/max(/std/math/max(a.x, a.y), /std/math/max(a.z, a.w)))
+}
+
+[public return<f32> effects(none)]
+medium_f32x4_avg([F32x4] a) {
+  return((a.x + a.y + a.z + a.w) * 0.25)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Miller et al. (SIGGRAPH 2019) Spectral Null-Scattering Path Integral
+// ---------------------------------------------------------------------------
+
+[public struct]
+MediumSample() {
+  [public bool] hitMedium{false}
+  [public f32] t{0.0}
+  [public F32x4] sigmaA{F32x4{}}
+  [public F32x4] sigmaS{F32x4{}}
+  [public F32x4] sigmaN{F32x4{}}
+  [public F32x4] sigmaMaj{F32x4{}}
+  [public F32x4] throughputWeight{F32x4{1.0, 1.0, 1.0, 1.0}}
+}
+
+[public enum]
+MediumFieldKind() {
+  uniform = 0i32
+  sinusoidalZ
+  heightExp
+  radialFalloff
+}
+
+// Analytic heterogeneous participating medium field over 4 hero wavelengths.
+// For MediumFieldKind.sinusoidalZ:
+//   density(p) = max(0, 1 + amp * sin(freq * p.z))
+//   sigmaT(p)  = (baseSigmaA + baseSigmaS) * density(p)
+[public struct]
+HeterogeneousField() {
+  [public MediumFieldKind] kind{MediumFieldKind.sinusoidalZ}
+  [public F32x4] baseSigmaA{F32x4{}}
+  [public F32x4] baseSigmaS{F32x4{}}
+  [public f32] amp{0.0}
+  [public f32] freq{1.0}
+  [public f32] falloff{1.0}
+  [public f32] majMargin{1.0}
+  [public Vec3] boundsMin{Vec3{-1.0, -1.0, -1.0}}
+  [public Vec3] boundsMax{Vec3{1.0, 1.0, 1.0}}
+}
+
+[public return<f32> effects(none)]
+eval_field_density([HeterogeneousField] field, [Vec3] p) {
+  if(field.kind == MediumFieldKind.uniform) {
+    return(1.0)
+  }
+  if(field.kind == MediumFieldKind.sinusoidalZ) {
+    return(/std/math/max(0.0, 1.0 + field.amp * /std/math/sin(field.freq * p.z)))
+  }
+  if(field.kind == MediumFieldKind.heightExp) {
+    [f32] h{/std/math/max(0.0, p.y - field.boundsMin.y)}
+    return(spectral_exp(-field.falloff * h))
+  }
+  // MediumFieldKind.radialFalloff
+  [Vec3] center{field.boundsMin.add(field.boundsMax).mulScalar(0.5)}
+  [Vec3] halfExt{field.boundsMax.sub(field.boundsMin).mulScalar(0.5)}
+  [f32] r{math_sqrt(halfExt.x * halfExt.x + halfExt.y * halfExt.y + halfExt.z * halfExt.z)}
+  if(r <= 1.0e-6) {
+    return(0.0)
+  }
+  [Vec3] d{p.sub(center)}
+  [f32] normDist2{d.dot(d) / (r * r)}
+  if(normDist2 >= 1.0) {
+    return(0.0)
+  }
+  [f32] w{1.0 - normDist2}
+  return(w * w * (1.0 + field.amp * spectral_exp(-field.falloff * normDist2)))
+}
+
+[public return<F32x4> effects(none)]
+eval_field_sigma_a([HeterogeneousField] field, [Vec3] p) {
+  return(medium_f32x4_scale(field.baseSigmaA, eval_field_density(field, p)))
+}
+
+[public return<F32x4> effects(none)]
+eval_field_sigma_s([HeterogeneousField] field, [Vec3] p) {
+  return(medium_f32x4_scale(field.baseSigmaS, eval_field_density(field, p)))
+}
+
+[public return<F32x4> effects(none)]
+eval_field_sigma_t([HeterogeneousField] field, [Vec3] p) {
+  [F32x4] baseT{medium_f32x4_add(field.baseSigmaA, field.baseSigmaS)}
+  return(medium_f32x4_scale(baseT, eval_field_density(field, p)))
+}
+
+// Strict global bounding majorant across the field times majMargin (>= 1.0).
+[public return<F32x4> effects(none)]
+eval_field_majorant([HeterogeneousField] field) {
+  [f32] margin{/std/math/max(1.0, field.majMargin)}
+  [f32 mut] maxDensity{1.0}
+  if(field.kind == MediumFieldKind.sinusoidalZ) {
+    maxDensity = 1.0 + /std/math/abs(field.amp)
+  } else {
+    if(field.kind == MediumFieldKind.radialFalloff) {
+      maxDensity = 1.0 + /std/math/max(0.0, field.amp)
+    }
+  }
+  [F32x4] baseT{medium_f32x4_add(field.baseSigmaA, field.baseSigmaS)}
+  return(medium_f32x4_scale(baseT, maxDensity * margin))
+}
+
+// Closed-form optical depth integral of sigma_t(z) = a + b * sin(k * z) on [z0, z1]
+// (exact when a >= |b| so sigma_t >= 0 everywhere).
+[public return<f32> effects(none)]
+eval_sinusoidal_z_optical_depth([f32] a, [f32] b, [f32] k, [f32] z0, [f32] z1) {
+  [f32] dz{z1 - z0}
+  if(/std/math/abs(k) < 1.0e-7) {
+    return((a + b * /std/math/sin(k * z0)) * dz)
+  }
+  return(a * dz + (b / k) * (/std/math/cos(k * z0) - /std/math/cos(k * z1)))
+}
+
+// Spectral balance-heuristic MIS weight across the 4 hero wavelength channels.
+[public return<f32> effects(none)]
+null_spectral_mis_weight([F32x4] pdfByChannel, [i32] chosenChannel) {
+  [f32] sum{pdfByChannel.x + pdfByChannel.y + pdfByChannel.z + pdfByChannel.w}
+  if(sum <= 1.0e-12) {
+    return(0.0)
+  }
+  return(pdfByChannel.get(chosenChannel) / sum)
+}
+
+// Unbiased spectral ratio tracking transmittance (Miller et al. 2019) over 4 hero
+// wavelengths using a constant bounding majorant `sigmaMaj`.
+// Uses bar_mu = max_lane(sigmaMaj) as the sampling majorant so sigmaN_k = bar_mu - sigmaT_k >= 0
+// across all 4 chromatic extinction channels simultaneously without variance blowup.
+[public return<F32x4> effects(none)]
+null_ratio_tracking_transmittance([HeterogeneousField] field, [Vec3] rayOrigin, [Vec3] rayDir,
+                                  [f32] tMax, [F32x4] sigmaMaj, [u64] seed) {
+  if(tMax <= 0.0) {
+    return(F32x4{1.0, 1.0, 1.0, 1.0})
+  }
+  [f32] barMu{medium_f32x4_max_lane(sigmaMaj)}
+  if(barMu <= 1.0e-8) {
+    return(F32x4{1.0, 1.0, 1.0, 1.0})
+  }
+  [f32] invBarMu{1.0 / barMu}
+  [u64 mut] rng{u64_hash_mix(u64_add32(seed, 2654435761u64))}
+  [f32 mut] t{0.0}
+  [F32x4 mut] tr{F32x4{1.0, 1.0, 1.0, 1.0}}
+
+  for([i32 mut] step{0}; step < 4096; ++step) {
+    rng = u64_add32(rng, 1831565813u64)
+    [f32] u{medium_rand_open01_of(rng)}
+    [f32] dt{-medium_ln(1.0 - u) * invBarMu}
+    t = t + dt
+    if(t >= tMax) {
+      return(tr)
+    }
+    [Vec3] p{rayOrigin.add(rayDir.mulScalar(t))}
+    [F32x4] sigmaT{eval_field_sigma_t(field, p)}
+    [F32x4] sigmaN{medium_f32x4_max_zero(medium_f32x4_sub(f32x4_splat(barMu), sigmaT))}
+    [F32x4] ratio{medium_f32x4_scale(sigmaN, invBarMu)}
+    tr = medium_f32x4_mul(tr, ratio)
+    if(medium_f32x4_max_lane(tr) <= 1.0e-7) {
+      return(tr)
+    }
+  }
+  return(tr)
+}
+
+// Unbiased spectral delta/null-scattering free-flight sampling (Miller et al. 2019)
+// over 4 hero wavelengths with spectral MIS balancing real vs. null collisions.
+// Contract:
+//   - On real collision (hitMedium == true): throughputWeight = T * sigmaT / (barMu * pReal)
+//   - On escape (hitMedium == false):        throughputWeight = T (unbiased transmittance estimator)
+[public return<MediumSample> effects(none)]
+null_delta_tracking_sample_distance([HeterogeneousField] field, [Vec3] rayOrigin, [Vec3] rayDir,
+                                    [f32] tMax, [F32x4] sigmaMaj, [u64] seed) {
+  [f32] barMu{medium_f32x4_max_lane(sigmaMaj)}
+  if(tMax <= 0.0 || barMu <= 1.0e-8) {
+    return(MediumSample{
+      [hitMedium] false,
+      [t] /std/math/max(0.0, tMax),
+      [sigmaA] F32x4{},
+      [sigmaS] F32x4{},
+      [sigmaN] F32x4{},
+      [sigmaMaj] sigmaMaj,
+      [throughputWeight] F32x4{1.0, 1.0, 1.0, 1.0}
+    })
+  }
+  [f32] invBarMu{1.0 / barMu}
+  [F32x4] majVec{f32x4_splat(barMu)}
+  [u64 mut] rng{u64_hash_mix(u64_add32(seed, 3266489917u64))}
+  [f32 mut] t{0.0}
+  [F32x4 mut] throughput{F32x4{1.0, 1.0, 1.0, 1.0}}
+
+  for([i32 mut] step{0}; step < 4096; ++step) {
+    rng = u64_add32(rng, 1831565813u64)
+    [f32] uDist{medium_rand_open01_of(rng)}
+    [f32] dt{-medium_ln(1.0 - uDist) * invBarMu}
+    t = t + dt
+    if(t >= tMax) {
+      return(MediumSample{
+        [hitMedium] false,
+        [t] tMax,
+        [sigmaA] F32x4{},
+        [sigmaS] F32x4{},
+        [sigmaN] F32x4{},
+        [sigmaMaj] majVec,
+        [throughputWeight] throughput
+      })
+    }
+    [Vec3] p{rayOrigin.add(rayDir.mulScalar(t))}
+    [F32x4] sigmaA{eval_field_sigma_a(field, p)}
+    [F32x4] sigmaS{eval_field_sigma_s(field, p)}
+    [F32x4] sigmaT{medium_f32x4_add(sigmaA, sigmaS)}
+    [F32x4] sigmaN{medium_f32x4_max_zero(medium_f32x4_sub(majVec, sigmaT))}
+
+    // Spectral MIS probability of a real scattering/absorption event.
+    [f32] avgT{medium_f32x4_avg(sigmaT)}
+    [f32] pReal{/std/math/clamp(avgT * invBarMu, 0.0, 1.0)}
+    [f32] pNull{1.0 - pReal}
+    rng = u64_add32(rng, 1831565813u64)
+    [f32] uEvent{medium_rand01_of(rng)}
+
+    if((uEvent < pReal && pReal > 1.0e-7) || pNull <= 1.0e-7) {
+      [f32] invPdf{1.0 / /std/math/max(pReal, 1.0e-7)}
+      [F32x4] w{medium_f32x4_mul(throughput, medium_f32x4_scale(sigmaT, invBarMu * invPdf))}
+      return(MediumSample{
+        [hitMedium] true,
+        [t] t,
+        [sigmaA] sigmaA,
+        [sigmaS] sigmaS,
+        [sigmaN] sigmaN,
+        [sigmaMaj] majVec,
+        [throughputWeight] w
+      })
+    }
+
+    // Null collision: keep marching, reweighting all 4 lanes by sigmaN / (barMu * pNull).
+    [f32] invNull{invBarMu / pNull}
+    throughput = medium_f32x4_mul(throughput, medium_f32x4_scale(sigmaN, invNull))
+    if(medium_f32x4_max_lane(throughput) <= 1.0e-7) {
+      return(MediumSample{
+        [hitMedium] false,
+        [t] tMax,
+        [sigmaA] F32x4{},
+        [sigmaS] F32x4{},
+        [sigmaN] F32x4{},
+        [sigmaMaj] majVec,
+        [throughputWeight] throughput
+      })
+    }
+  }
+
+  return(MediumSample{
+    [hitMedium] false,
+    [t] tMax,
+    [sigmaA] F32x4{},
+    [sigmaS] F32x4{},
+    [sigmaN] F32x4{},
+    [sigmaMaj] majVec,
+    [throughputWeight] throughput
+  })
+}
+
+// ---------------------------------------------------------------------------
+// 2. Adaptive Majorant Grid (MajorantGrid3D) with DDA Stepping
+// ---------------------------------------------------------------------------
+
+[public struct]
+MajorantGrid3D() {
+  [public i32] nx{0}
+  [public i32] ny{0}
+  [public i32] nz{0}
+  [public Vec3] boundsMin{Vec3{0.0, 0.0, 0.0}}
+  [public Vec3] boundsMax{Vec3{1.0, 1.0, 1.0}}
+  [public vector<f32>] cellMax{vector<f32>()}
+}
+
+[public struct]
+DdaStepResult() {
+  [public bool] valid{false}
+  [public i32] cx{0}
+  [public i32] cy{0}
+  [public i32] cz{0}
+  [public f32] tEnter{0.0}
+  [public f32] tExit{0.0}
+  [public f32] majorant{0.0}
+}
+
+[public return<MajorantGrid3D> effects(heap_alloc)]
+majorant_grid_create([i32] nx, [i32] ny, [i32] nz, [Vec3] bMin, [Vec3] bMax) {
+  [i32] sx{/std/math/max(1, nx)}
+  [i32] sy{/std/math/max(1, ny)}
+  [i32] sz{/std/math/max(1, nz)}
+  [i32] total{sx * sy * sz}
+  [vector<f32> mut] cells{vector<f32>()}
+  for([i32 mut] i{0}; i < total; ++i) {
+    cells.push(0.0)
+  }
+  return(MajorantGrid3D{
+    [nx] sx,
+    [ny] sy,
+    [nz] sz,
+    [boundsMin] bMin,
+    [boundsMax] bMax,
+    [cellMax] cells
+  })
+}
+
+[public return<i32> effects(none)]
+majorant_grid_cell_index([MajorantGrid3D] g, [i32] cx, [i32] cy, [i32] cz) {
+  return((cz * g.ny + cy) * g.nx + cx)
+}
+
+[public return<f32> effects(none)]
+majorant_grid_get([MajorantGrid3D] g, [i32] cx, [i32] cy, [i32] cz) {
+  if(cx < 0 || cx >= g.nx || cy < 0 || cy >= g.ny || cz < 0 || cz >= g.nz) {
+    return(0.0)
+  }
+  return(g.cellMax[majorant_grid_cell_index(g, cx, cy, cz)])
+}
+
+[public return<void> effects(heap_alloc)]
+majorant_grid_set([MajorantGrid3D mut] g, [i32] cx, [i32] cy, [i32] cz, [f32] val) {
+  if(cx < 0 || cx >= g.nx || cy < 0 || cy >= g.ny || cz < 0 || cz >= g.nz) {
+    return()
+  }
+  g.cellMax[majorant_grid_cell_index(g, cx, cy, cz)] = val
+}
+
+// Builds a piecewise-constant 3D bounding majorant grid from an analytic field.
+[public return<MajorantGrid3D> effects(heap_alloc)]
+majorant_grid_build_from_field([HeterogeneousField] field, [i32] nx, [i32] ny, [i32] nz,
+                               [i32] samplesPerAxis) {
+  [MajorantGrid3D mut] grid{majorant_grid_create(nx, ny, nz, field.boundsMin, field.boundsMax)}
+  [i32] sp{/std/math/max(2, samplesPerAxis)}
+  [f32] invSpMinus1{1.0 / convert<f32>(sp - 1)}
+  [Vec3] extent{grid.boundsMax.sub(grid.boundsMin)}
+  [f32] margin{/std/math/max(1.0, field.majMargin)}
+
+  for([i32 mut] cz{0}; cz < grid.nz; ++cz) {
+    [f32] z0{grid.boundsMin.z + extent.z * (convert<f32>(cz) / convert<f32>(grid.nz))}
+    [f32] z1{grid.boundsMin.z + extent.z * (convert<f32>(cz + 1) / convert<f32>(grid.nz))}
+    for([i32 mut] cy{0}; cy < grid.ny; ++cy) {
+      [f32] y0{grid.boundsMin.y + extent.y * (convert<f32>(cy) / convert<f32>(grid.ny))}
+      [f32] y1{grid.boundsMin.y + extent.y * (convert<f32>(cy + 1) / convert<f32>(grid.ny))}
+      for([i32 mut] cx{0}; cx < grid.nx; ++cx) {
+        [f32] x0{grid.boundsMin.x + extent.x * (convert<f32>(cx) / convert<f32>(grid.nx))}
+        [f32] x1{grid.boundsMin.x + extent.x * (convert<f32>(cx + 1) / convert<f32>(grid.nx))}
+        [f32 mut] cellPeak{0.0}
+        for([i32 mut] sz{0}; sz < sp; ++sz) {
+          [f32] pz{z0 + (z1 - z0) * (convert<f32>(sz) * invSpMinus1)}
+          for([i32 mut] sy{0}; sy < sp; ++sy) {
+            [f32] py{y0 + (y1 - y0) * (convert<f32>(sy) * invSpMinus1)}
+            for([i32 mut] sx{0}; sx < sp; ++sx) {
+              [f32] px{x0 + (x1 - x0) * (convert<f32>(sx) * invSpMinus1)}
+              [F32x4] st{eval_field_sigma_t(field, Vec3{px, py, pz})}
+              [f32] m{medium_f32x4_max_lane(st)}
+              if(m > cellPeak) {
+                cellPeak = m
+              }
+            }
+          }
+        }
+        majorant_grid_set(grid, cx, cy, cz, cellPeak * margin)
+      }
+    }
+  }
+  return(grid)
+}
+
+// Ray-AABB slab intersection returning Vec2{tEnter, tExit}. Empty if tEnter > tExit.
+[public return<Vec2> effects(none)]
+majorant_grid_intersect_aabb([MajorantGrid3D] g, [Vec3] ro, [Vec3] rd, [f32] tMin, [f32] tMax) {
+  [f32 mut] t0{tMin}
+  [f32 mut] t1{tMax}
+
+  // X slab
+  if(/std/math/abs(rd.x) < 1.0e-8) {
+    if(ro.x < g.boundsMin.x || ro.x > g.boundsMax.x) { return(Vec2{1.0, 0.0}) }
+  } else {
+    [f32] inv{1.0 / rd.x}
+    [f32 mut] nearT{(g.boundsMin.x - ro.x) * inv}
+    [f32 mut] farT{(g.boundsMax.x - ro.x) * inv}
+    if(nearT > farT) { [f32] tmp{nearT} nearT = farT farT = tmp }
+    if(nearT > t0) { t0 = nearT }
+    if(farT < t1) { t1 = farT }
+    if(t0 > t1) { return(Vec2{1.0, 0.0}) }
+  }
+
+  // Y slab
+  if(/std/math/abs(rd.y) < 1.0e-8) {
+    if(ro.y < g.boundsMin.y || ro.y > g.boundsMax.y) { return(Vec2{1.0, 0.0}) }
+  } else {
+    [f32] inv{1.0 / rd.y}
+    [f32 mut] nearT{(g.boundsMin.y - ro.y) * inv}
+    [f32 mut] farT{(g.boundsMax.y - ro.y) * inv}
+    if(nearT > farT) { [f32] tmp{nearT} nearT = farT farT = tmp }
+    if(nearT > t0) { t0 = nearT }
+    if(farT < t1) { t1 = farT }
+    if(t0 > t1) { return(Vec2{1.0, 0.0}) }
+  }
+
+  // Z slab
+  if(/std/math/abs(rd.z) < 1.0e-8) {
+    if(ro.z < g.boundsMin.z || ro.z > g.boundsMax.z) { return(Vec2{1.0, 0.0}) }
+  } else {
+    [f32] inv{1.0 / rd.z}
+    [f32 mut] nearT{(g.boundsMin.z - ro.z) * inv}
+    [f32 mut] farT{(g.boundsMax.z - ro.z) * inv}
+    if(nearT > farT) { [f32] tmp{nearT} nearT = farT farT = tmp }
+    if(nearT > t0) { t0 = nearT }
+    if(farT < t1) { t1 = farT }
+    if(t0 > t1) { return(Vec2{1.0, 0.0}) }
+  }
+
+  return(Vec2{t0, t1})
+}
+
+// Single Amanatides & Woo DDA step through MajorantGrid3D from `tCurrent` up to `tMax`.
+[public return<DdaStepResult> effects(none)]
+dda_step_majorant_grid([MajorantGrid3D] g, [Vec3] rayOrigin, [Vec3] rayDir,
+                       [f32] tCurrent, [f32] tMax) {
+  if(tCurrent >= tMax) {
+    return(DdaStepResult{[valid] false})
+  }
+  [Vec2] span{majorant_grid_intersect_aabb(g, rayOrigin, rayDir, tCurrent, tMax)}
+  if(span.x >= span.y) {
+    return(DdaStepResult{[valid] false})
+  }
+  [f32] tEnter{span.x}
+  [f32] tClipEnd{span.y}
+  [Vec3] extent{g.boundsMax.sub(g.boundsMin)}
+  [f32] dx{extent.x / convert<f32>(g.nx)}
+  [f32] dy{extent.y / convert<f32>(g.ny)}
+  [f32] dz{extent.z / convert<f32>(g.nz)}
+
+  // Probe slightly inside the cell interval so rays starting exactly on a boundary
+  // select the cell they are entering.
+  [f32] eps{/std/math/min(1.0e-5, (tClipEnd - tEnter) * 0.25)}
+  [Vec3] p{rayOrigin.add(rayDir.mulScalar(tEnter + eps))}
+  [i32] cx{/std/math/clamp(convert<i32>((p.x - g.boundsMin.x) / dx), 0, g.nx - 1)}
+  [i32] cy{/std/math/clamp(convert<i32>((p.y - g.boundsMin.y) / dy), 0, g.ny - 1)}
+  [i32] cz{/std/math/clamp(convert<i32>((p.z - g.boundsMin.z) / dz), 0, g.nz - 1)}
+
+  [f32 mut] tExitX{1.0e30}
+  if(rayDir.x > 1.0e-8) {
+    tExitX = (g.boundsMin.x + convert<f32>(cx + 1) * dx - rayOrigin.x) / rayDir.x
+  } else {
+    if(rayDir.x < -1.0e-8) {
+      tExitX = (g.boundsMin.x + convert<f32>(cx) * dx - rayOrigin.x) / rayDir.x
+    }
+  }
+
+  [f32 mut] tExitY{1.0e30}
+  if(rayDir.y > 1.0e-8) {
+    tExitY = (g.boundsMin.y + convert<f32>(cy + 1) * dy - rayOrigin.y) / rayDir.y
+  } else {
+    if(rayDir.y < -1.0e-8) {
+      tExitY = (g.boundsMin.y + convert<f32>(cy) * dy - rayOrigin.y) / rayDir.y
+    }
+  }
+
+  [f32 mut] tExitZ{1.0e30}
+  if(rayDir.z > 1.0e-8) {
+    tExitZ = (g.boundsMin.z + convert<f32>(cz + 1) * dz - rayOrigin.z) / rayDir.z
+  } else {
+    if(rayDir.z < -1.0e-8) {
+      tExitZ = (g.boundsMin.z + convert<f32>(cz) * dz - rayOrigin.z) / rayDir.z
+    }
+  }
+
+  [f32] tExit{/std/math/min(tClipEnd, /std/math/min(tExitX, /std/math/min(tExitY, tExitZ)))}
+  return(DdaStepResult{
+    [valid] true,
+    [cx] cx,
+    [cy] cy,
+    [cz] cz,
+    [tEnter] tEnter,
+    [tExit] /std/math/max(tExit, tEnter + 1.0e-6),
+    [majorant] majorant_grid_get(g, cx, cy, cz)
+  })
+}
+
+// Grid-accelerated spectral ratio tracking transmittance using DDA cell majorants.
+[public return<F32x4> effects(none)]
+null_ratio_tracking_transmittance_grid([MajorantGrid3D] grid, [HeterogeneousField] field,
+                                       [Vec3] rayOrigin, [Vec3] rayDir, [f32] tMax, [u64] seed) {
+  if(tMax <= 0.0) {
+    return(F32x4{1.0, 1.0, 1.0, 1.0})
+  }
+  [u64 mut] rng{u64_hash_mix(u64_add32(seed, 1597334677u64))}
+  [f32 mut] tCursor{0.0}
+  [F32x4 mut] tr{F32x4{1.0, 1.0, 1.0, 1.0}}
+
+  for([i32 mut] cellIter{0}; cellIter < 512; ++cellIter) {
+    if(tCursor >= tMax) {
+      return(tr)
+    }
+    [DdaStepResult] step{dda_step_majorant_grid(grid, rayOrigin, rayDir, tCursor, tMax)}
+    if(!step.valid) {
+      return(tr)
+    }
+    [f32] barMu{step.majorant}
+    if(barMu > 1.0e-8) {
+      [f32] invBarMu{1.0 / barMu}
+      [f32 mut] t{step.tEnter}
+      for([i32 mut] k{0}; k < 1024; ++k) {
+        rng = u64_add32(rng, 1831565813u64)
+        [f32] u{medium_rand_open01_of(rng)}
+        t = t - medium_ln(1.0 - u) * invBarMu
+        if(t >= step.tExit) {
+          k = 1024
+        } else {
+          [Vec3] p{rayOrigin.add(rayDir.mulScalar(t))}
+          [F32x4] sigmaT{eval_field_sigma_t(field, p)}
+          [F32x4] sigmaN{medium_f32x4_max_zero(medium_f32x4_sub(f32x4_splat(barMu), sigmaT))}
+          tr = medium_f32x4_mul(tr, medium_f32x4_scale(sigmaN, invBarMu))
+          if(medium_f32x4_max_lane(tr) <= 1.0e-7) {
+            return(tr)
+          }
+        }
+      }
+    }
+    tCursor = step.tExit + 1.0e-6
+  }
+  return(tr)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Condor et al. (SIGGRAPH 2025) Volumetric 3D Gaussian Primitives
+// ---------------------------------------------------------------------------
+
+// Anisotropic 3D Gaussian density primitive:
+//   sigma(p) = peakDensity * exp(-0.5 * || S^-1 R^T (p - mean) ||^2)
+[public struct]
+VolumetricGaussian3D() {
+  [public Vec3] mean{Vec3{0.0, 0.0, 0.0}}
+  [public Vec3] scale{Vec3{1.0, 1.0, 1.0}}
+  [public Quat] rotation{quat_identity()}
+  [public f32] peakDensity{1.0}
+  [public F32x4] sigmaScale{F32x4{1.0, 1.0, 1.0, 1.0}}
+}
+
+[private return<Vec3> effects(none)]
+gaussian_world_to_normalized_local([VolumetricGaussian3D] g, [Vec3] v, [bool] isPoint) {
+  [Quat] qInv{quat_conjugate(quat_normalize(g.rotation))}
+  [Vec3 mut] r{v}
+  if(isPoint) {
+    r = v.sub(g.mean)
+  }
+  [Vec3] loc{medium_quat_rotate_vec3(qInv, r)}
+  [f32] sx{/std/math/max(g.scale.x, 1.0e-6)}
+  [f32] sy{/std/math/max(g.scale.y, 1.0e-6)}
+  [f32] sz{/std/math/max(g.scale.z, 1.0e-6)}
+  return(Vec3{loc.x / sx, loc.y / sy, loc.z / sz})
+}
+
+[public return<f32> effects(none)]
+eval_volumetric_gaussian_density([VolumetricGaussian3D] g, [Vec3] p) {
+  [Vec3] loc{gaussian_world_to_normalized_local(g, p, true)}
+  [f32] d2{loc.dot(loc)}
+  if(d2 > 80.0) {
+    return(0.0)
+  }
+  return(/std/math/max(0.0, g.peakDensity) * spectral_exp(-0.5 * d2))
+}
+
+// Closed-form analytical ray-integral optical depth through a 3D anisotropic Gaussian
+// along rayOrigin + t * rayDir for t in [tMin, tMax].
+[public return<f32> effects(none)]
+eval_volumetric_gaussian_optical_depth([VolumetricGaussian3D] g, [Vec3] rayOrigin,
+                                       [Vec3] rayDir, [f32] tMin, [f32] tMax) {
+  if(tMax <= tMin || g.peakDensity <= 0.0) {
+    return(0.0)
+  }
+  [Vec3] o{gaussian_world_to_normalized_local(g, rayOrigin, true)}
+  [Vec3] d{gaussian_world_to_normalized_local(g, rayDir, false)}
+  [f32] a{d.dot(d)}
+  if(a <= 1.0e-12) {
+    return(eval_volumetric_gaussian_density(g, rayOrigin) * (tMax - tMin))
+  }
+  [f32] b{o.dot(d)}
+  [f32] c{o.dot(o)}
+  [f32] tPeak{-b / a}
+  [f32] d2Min{/std/math/max(0.0, c - (b * b) / a)}
+  if(d2Min > 80.0) {
+    return(0.0)
+  }
+  [f32] s{math_sqrt(0.5 * a)}
+  [f32] coeff{g.peakDensity * spectral_exp(-0.5 * d2Min) * math_sqrt(medium_pi() / (2.0 * a))}
+  [f32] e1{medium_erf(s * (tMax - tPeak))}
+  [f32] e0{medium_erf(s * (tMin - tPeak))}
+  return(/std/math/max(0.0, coeff * (e1 - e0)))
+}
+
+[public return<f32> effects(none)]
+eval_volumetric_gaussian_transmittance([VolumetricGaussian3D] g, [Vec3] rayOrigin,
+                                       [Vec3] rayDir, [f32] tMin, [f32] tMax) {
+  return(spectral_exp(-eval_volumetric_gaussian_optical_depth(g, rayOrigin, rayDir, tMin, tMax)))
+}
+
+[public return<F32x4> effects(none)]
+eval_volumetric_gaussian_transmittance_f32x4([VolumetricGaussian3D] g, [Vec3] rayOrigin,
+                                             [Vec3] rayDir, [f32] tMin, [f32] tMax) {
+  [f32] tau{eval_volumetric_gaussian_optical_depth(g, rayOrigin, rayDir, tMin, tMax)}
+  return(medium_f32x4_exp(medium_f32x4_scale(g.sigmaScale, -tau)))
+}
+
+// Exact analytical inverse-CDF free-flight distance sampling inside [tMin, tMax].
+// Returns a distance t in [tMin, tMax] on collision, or > tMax if the ray escapes.
+[public return<f32> effects(none)]
+sample_volumetric_gaussian_free_flight([VolumetricGaussian3D] g, [Vec3] rayOrigin,
+                                       [Vec3] rayDir, [f32] tMin, [f32] tMax, [f32] u) {
+  if(tMax <= tMin || g.peakDensity <= 0.0) {
+    return(tMax + 1.0)
+  }
+  [f32] uc{/std/math/clamp(u, 1.0e-7, 0.9999999)}
+  [f32] tauTarget{-medium_ln(1.0 - uc)}
+  [Vec3] o{gaussian_world_to_normalized_local(g, rayOrigin, true)}
+  [Vec3] d{gaussian_world_to_normalized_local(g, rayDir, false)}
+  [f32] a{d.dot(d)}
+  if(a <= 1.0e-12) {
+    [f32] dens{eval_volumetric_gaussian_density(g, rayOrigin)}
+    if(dens <= 1.0e-12) {
+      return(tMax + 1.0)
+    }
+    [f32] t{tMin + tauTarget / dens}
+    if(t > tMax) { return(tMax + 1.0) }
+    return(t)
+  }
+  [f32] b{o.dot(d)}
+  [f32] c{o.dot(o)}
+  [f32] tPeak{-b / a}
+  [f32] d2Min{/std/math/max(0.0, c - (b * b) / a)}
+  if(d2Min > 80.0) {
+    return(tMax + 1.0)
+  }
+  [f32] s{math_sqrt(0.5 * a)}
+  [f32] coeff{g.peakDensity * spectral_exp(-0.5 * d2Min) * math_sqrt(medium_pi() / (2.0 * a))}
+  if(coeff <= 1.0e-12) {
+    return(tMax + 1.0)
+  }
+  [f32] e0{medium_erf(s * (tMin - tPeak))}
+  [f32] e1{medium_erf(s * (tMax - tPeak))}
+  [f32] tauTotal{coeff * (e1 - e0)}
+  if(tauTarget >= tauTotal) {
+    return(tMax + 1.0)
+  }
+  [f32] erfTarget{/std/math/clamp(e0 + tauTarget / coeff, -0.999999, 0.999999)}
+  [f32] t{tPeak + medium_erfinv(erfTarget) / s}
+  return(/std/math/clamp(t, tMin, tMax))
+}
+
+// ---------------------------------------------------------------------------
+// 4. Henyey-Greenstein & Closed-Form Multiple-Scattering Microflake Closure
+// ---------------------------------------------------------------------------
+
+[public return<f32> effects(none)]
+eval_hg_phase([f32] cosTheta, [f32] g) {
+  [f32] gc{/std/math/clamp(g, -0.999, 0.999)}
+  [f32] g2{gc * gc}
+  [f32] denom{/std/math/max(1.0e-6, 1.0 + g2 - 2.0 * gc * cosTheta)}
+  return(medium_inv_4pi() * (1.0 - g2) / (denom * math_sqrt(denom)))
+}
+
+// Exact analytic Henyey-Greenstein importance sampling around direction `wo`.
+[public return<Vec3> effects(none)]
+sample_hg_phase([f32] g, [Vec3] wo, [f32] u1, [f32] u2) {
+  [f32] gc{/std/math/clamp(g, -0.999, 0.999)}
+  [f32 mut] cosTheta{0.0}
+  if(/std/math/abs(gc) < 1.0e-3) {
+    cosTheta = 1.0 - 2.0 * u1
+  } else {
+    [f32] sqrTerm{(1.0 - gc * gc) / (1.0 + gc - 2.0 * gc * u1)}
+    cosTheta = -(1.0 + gc * gc - sqrTerm * sqrTerm) / (2.0 * gc)
+  }
+  cosTheta = /std/math/clamp(cosTheta, -1.0, 1.0)
+  [f32] sinTheta{math_sqrt(/std/math/max(0.0, 1.0 - cosTheta * cosTheta))}
+  [f32] phi{2.0 * medium_pi() * u2}
+
+  [Vec3] w{vec3_normalize(wo)}
+  [Vec3 mut] helper{Vec3{0.0, 0.0, 1.0}}
+  if(/std/math/abs(w.z) > 0.9) {
+    helper = Vec3{1.0, 0.0, 0.0}
+  }
+  [Vec3] tangent{vec3_normalize(helper.cross(w))}
+  [Vec3] bitangent{w.cross(tangent)}
+  return(vec3_normalize(
+    tangent.mulScalar(sinTheta * /std/math/cos(phi))
+      .add(bitangent.mulScalar(sinTheta * /std/math/sin(phi)))
+      .add(w.mulScalar(cosTheta))
+  ))
+}
+
+// Closed-form multiple-scattering effective albedo for a homogeneous anisotropic
+// microflake / participating medium via similarity-relation two-stream closure:
+//   s = sqrt((1 - alpha) / (1 - alpha * g)),   A_ms = (1 - s) / (1 + s).
+[public return<f32> effects(none)]
+eval_microflake_multiscatter_albedo([f32] singleScatterAlbedo, [f32] g) {
+  [f32] a{/std/math/clamp(singleScatterAlbedo, 0.0, 1.0)}
+  if(a <= 0.0) { return(0.0) }
+  if(a >= 1.0) { return(1.0) }
+  [f32] gc{/std/math/clamp(g, -0.999, 0.999)}
+  [f32] denom{/std/math/max(1.0e-6, 1.0 - a * gc)}
+  [f32] s{math_sqrt((1.0 - a) / denom)}
+  return(/std/math/clamp((1.0 - s) / (1.0 + s), 0.0, 1.0))
+}
+
+[public return<F32x4> effects(none)]
+eval_microflake_multiscatter_albedo_f32x4([F32x4] singleScatterAlbedo, [f32] g) {
+  return(F32x4{
+    eval_microflake_multiscatter_albedo(singleScatterAlbedo.x, g),
+    eval_microflake_multiscatter_albedo(singleScatterAlbedo.y, g),
+    eval_microflake_multiscatter_albedo(singleScatterAlbedo.z, g),
+    eval_microflake_multiscatter_albedo(singleScatterAlbedo.w, g)
+  })
+}
+
+// ---------------------------------------------------------------------------
+// 5. Non-Exponential Anisotropic Random-Walk SSS (Wrenninge et al. 2017)
+// ---------------------------------------------------------------------------
+
+// Non-exponential stretched-exponential transmittance T(t) = exp(-(sigmaT * t)^beta).
+// Reduces to exact Beer-Lambert exp(-sigmaT * t) when beta == 1.0.
+[public return<f32> effects(none)]
+eval_non_exp_transmittance([f32] sigmaT, [f32] beta, [f32] t) {
+  if(t <= 0.0 || sigmaT <= 0.0) {
+    return(1.0)
+  }
+  [f32] b{/std/math/max(beta, 0.05)}
+  if(/std/math/abs(b - 1.0) < 1.0e-6) {
+    return(spectral_exp(-sigmaT * t))
+  }
+  return(spectral_exp(-medium_pow(sigmaT * t, b)))
+}
+
+// Exact inverse-CDF free-flight distance for T(t) = exp(-(sigmaT * t)^beta):
+//   t = (-ln(1 - u))^(1 / beta) / sigmaT.
+// Reduces to exact Beer-Lambert -ln(1 - u) / sigmaT when beta == 1.0.
+[public return<f32> effects(none)]
+sample_non_exp_free_flight([f32] sigmaT, [f32] beta, [f32] u) {
+  if(sigmaT <= 1.0e-8) {
+    return(1.0e30)
+  }
+  [f32] uc{/std/math/clamp(u, 0.0, 0.9999999)}
+  [f32] negLn{-medium_ln(1.0 - uc)}
+  [f32] b{/std/math/max(beta, 0.05)}
+  if(/std/math/abs(b - 1.0) < 1.0e-6) {
+    return(negLn / sigmaT)
+  }
+  return(medium_pow(negLn, 1.0 / b) / sigmaT)
+}
+
+[public struct]
+SssParams() {
+  [public Vec3] sigmaA{Vec3{0.0, 0.0, 0.0}}
+  [public Vec3] sigmaS{Vec3{0.0, 0.0, 0.0}}
+  [public Vec3] sigmaT{Vec3{0.0, 0.0, 0.0}}
+  [public Vec3] alpha{Vec3{0.0, 0.0, 0.0}}
+  [public f32] g{0.0}
+}
+
+[private return<f32> effects(none)]
+sss_single_scatter_albedo([f32] albedoChannel, [f32] g) {
+  [f32] a{/std/math/clamp(albedoChannel, 0.0, 1.0)}
+  // Chiang / Kulla (Disney 2016) diffuse-albedo to effective single-scatter albedo inversion.
+  [f32] alphaEff{1.0 - spectral_exp(-5.09406 * a + 2.61188 * a * a - 4.31805 * a * a * a)}
+  [f32] gc{/std/math/clamp(g, -0.99, 0.99)}
+  [f32] denom{/std/math/max(1.0e-6, 1.0 - gc * (1.0 - alphaEff))}
+  return(/std/math/clamp(alphaEff / denom, 0.0, 1.0))
+}
+
+// Chromatic artist-facing albedo + mean-free-path + anisotropy -> volumetric (sigmaA, sigmaS, sigmaT).
+[public return<SssParams> effects(none)]
+sss_params_from_albedo_and_mfp([Vec3] albedo, [Vec3] mfp, [f32] g) {
+  [f32] gc{/std/math/clamp(g, -0.99, 0.99)}
+  [f32] stX{1.0 / /std/math/max(mfp.x, 1.0e-6)}
+  [f32] stY{1.0 / /std/math/max(mfp.y, 1.0e-6)}
+  [f32] stZ{1.0 / /std/math/max(mfp.z, 1.0e-6)}
+
+  [f32] aX{sss_single_scatter_albedo(albedo.x, gc)}
+  [f32] aY{sss_single_scatter_albedo(albedo.y, gc)}
+  [f32] aZ{sss_single_scatter_albedo(albedo.z, gc)}
+
+  [Vec3] sigmaT{Vec3{stX, stY, stZ}}
+  [Vec3] alpha{Vec3{aX, aY, aZ}}
+  [Vec3] sigmaS{Vec3{aX * stX, aY * stY, aZ * stZ}}
+  [Vec3] sigmaA{Vec3{stX - sigmaS.x, stY - sigmaS.y, stZ - sigmaS.z}}
+  return(SssParams{
+    [sigmaA] sigmaA,
+    [sigmaS] sigmaS,
+    [sigmaT] sigmaT,
+    [alpha] alpha,
+    [g] gc
+  })
+}

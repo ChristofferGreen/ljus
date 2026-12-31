@@ -1,0 +1,408 @@
+// PRISM GPU Scene Packing: Flattens RenderScene (8-wide CWBVH TLAS/BLAS, RenderTri,
+// OpenPbrMaterial + RenderMaterialMeta, AreaLight, spectral D65/CIE XYZ tables, and
+// the 9x9 Smith-GGX directional albedo LUT) into flat SOA/packed tables ready for
+// /std/gpu/upload(...) inside batched wavefront dispatches.
+//
+// Pure domain module (zero /std/ui/* or FFI imports) so primec --test runs on the VM.
+import /std/collections/*
+import /std/math/*
+import /std/simd/*
+import<"../math/mat4.prime">
+import<"../math/geometry.prime">
+import<"spectrum.prime">
+import<"bvh_cwbvh.prime">
+import<"bsdf_microfacet.prime">
+import<"bsdf_layered.prime">
+import<"integrator_wavefront.prime">
+import<"gpu_env_dof.prime">
+
+// Layout strides for flattened GPU tables (shared with gpu_wavefront.prime).
+[public return<i32> effects(none)] GPU_NODE_F32_STRIDE() { return(54) }
+[public return<i32> effects(none)] GPU_NODE_I32_STRIDE() { return(16) }
+[public return<i32> effects(none)] GPU_INST_F32_STRIDE() { return(48) }
+[public return<i32> effects(none)] GPU_INST_I32_STRIDE() { return(4) }
+[public return<i32> effects(none)] GPU_TRI_F32_STRIDE() { return(24) }
+[public return<i32> effects(none)] GPU_TRI_I32_STRIDE() { return(2) }
+[public return<i32> effects(none)] GPU_MAT_F32_STRIDE() { return(48) }
+[public return<i32> effects(none)] GPU_MAT_I32_STRIDE() { return(8) }
+[public return<i32> effects(none)] GPU_LIGHT_F32_STRIDE() { return(20) }
+[public return<i32> effects(none)] GPU_LIGHT_I32_STRIDE() { return(2) }
+
+// Fixed offsets inside globalsF32 (501 floats total).
+[public return<i32> effects(none)] GPU_GLOB_D65_OFFSET() { return(30) }
+[public return<i32> effects(none)] GPU_GLOB_CIE_OFFSET() { return(125) }
+[public return<i32> effects(none)] GPU_GLOB_GGXE_OFFSET() { return(410) }
+[public return<i32> effects(none)] GPU_GLOB_SPEC_SAMPLES() { return(95) }
+[public return<i32> effects(none)] GPU_GLOB_DOF_HDRI_OFFSET() { return(491) }
+
+[public struct]
+GpuScene() {
+  [public vector<f32>] nodeF32{vector<f32>()}
+  [public vector<i32>] nodeI32{vector<i32>()}
+  [public vector<i32>] bvhIndexI32{vector<i32>()}
+  [public vector<f32>] instF32{vector<f32>()}
+  [public vector<i32>] instI32{vector<i32>()}
+  [public vector<f32>] triF32{vector<f32>()}
+  [public vector<i32>] triI32{vector<i32>()}
+  [public vector<f32>] matF32{vector<f32>()}
+  [public vector<i32>] matI32{vector<i32>()}
+  [public vector<f32>] lightF32{vector<f32>()}
+  [public vector<i32>] lightI32{vector<i32>()}
+  [public vector<f32>] globalsF32{vector<f32>()}
+  [public vector<f32>] envF32{vector<f32>()}
+  [public bool] hasEnvMap{false}
+  [public i32] envWidth{0}
+  [public i32] envHeight{0}
+  [public vector<f32>] hwTriVertsF32{vector<f32>()}
+  [public vector<i32>] hwTriMapI32{vector<i32>()}
+  [public i32] tlasNodeCount{0}
+  [public i32] tlasInstIdxCount{0}
+  [public i32] primIndicesBase{0}
+  [public i32] instCount{0}
+  [public i32] triCount{0}
+  [public i32] hwTriCount{0}
+  [public i32] matCount{0}
+  [public i32] lightCount{0}
+  [public f32] invD65NormY{1.0}
+  [public bool] hasGlassBounds{false}
+  [public f32] glassCx{0.0}
+  [public f32] glassCy{0.0}
+  [public f32] glassCz{0.0}
+  [public f32] glassRadius{0.0}
+}
+
+[public return<i32> effects(none)]
+gpu_glass_preset_id([GlassPreset] g) {
+  if(g == GlassPreset.bk7) { return(0) }
+  if(g == GlassPreset.sf11) { return(1) }
+  if(g == GlassPreset.fusedSilica) { return(2) }
+  if(g == GlassPreset.diamond) { return(3) }
+  if(g == GlassPreset.water) { return(4) }
+  if(g == GlassPreset.crown) { return(5) }
+  return(6)
+}
+
+[private return<void> effects(heap_alloc)]
+gpu_push_mat4([vector<f32> mut] out, [Mat4] m) {
+  out.push(m.m00); out.push(m.m01); out.push(m.m02); out.push(m.m03)
+  out.push(m.m10); out.push(m.m11); out.push(m.m12); out.push(m.m13)
+  out.push(m.m20); out.push(m.m21); out.push(m.m22); out.push(m.m23)
+  out.push(m.m30); out.push(m.m31); out.push(m.m32); out.push(m.m33)
+}
+
+[private return<void> effects(heap_alloc)]
+gpu_push_f4_pair([vector<f32> mut] out, [F32x4] a, [F32x4] b) {
+  out.push(a.x); out.push(a.y); out.push(a.z); out.push(a.w)
+  out.push(b.x); out.push(b.y); out.push(b.z); out.push(b.w)
+}
+
+[private return<void> effects(heap_alloc)]
+gpu_push_cwbvh_node(
+  [vector<f32> mut] nf, [vector<i32> mut] ni, [CWBVHNode] node,
+  [i32] nodeBaseOffset, [i32] leafBaseOffset
+) {
+  nf.push(node.ox); nf.push(node.oy); nf.push(node.oz)
+  nf.push(node.sx); nf.push(node.sy); nf.push(node.sz)
+  gpu_push_f4_pair(nf, node.qMinX0, node.qMinX1)
+  gpu_push_f4_pair(nf, node.qMaxX0, node.qMaxX1)
+  gpu_push_f4_pair(nf, node.qMinY0, node.qMinY1)
+  gpu_push_f4_pair(nf, node.qMaxY0, node.qMaxY1)
+  gpu_push_f4_pair(nf, node.qMinZ0, node.qMinZ1)
+  gpu_push_f4_pair(nf, node.qMaxZ0, node.qMaxZ1)
+
+  [i32] c0{node.childCount0.x}; [i32] c1{node.childCount0.y}; [i32] c2{node.childCount0.z}; [i32] c3{node.childCount0.w}
+  [i32] c4{node.childCount1.x}; [i32] c5{node.childCount1.y}; [i32] c6{node.childCount1.z}; [i32] c7{node.childCount1.w}
+
+  [i32] i0{if(c0 > 0) { node.childIdx0.x + leafBaseOffset } else { if(c0 == 0) { node.childIdx0.x + nodeBaseOffset } else { -1 } }}
+  [i32] i1{if(c1 > 0) { node.childIdx0.y + leafBaseOffset } else { if(c1 == 0) { node.childIdx0.y + nodeBaseOffset } else { -1 } }}
+  [i32] i2{if(c2 > 0) { node.childIdx0.z + leafBaseOffset } else { if(c2 == 0) { node.childIdx0.z + nodeBaseOffset } else { -1 } }}
+  [i32] i3{if(c3 > 0) { node.childIdx0.w + leafBaseOffset } else { if(c3 == 0) { node.childIdx0.w + nodeBaseOffset } else { -1 } }}
+  [i32] i4{if(c4 > 0) { node.childIdx1.x + leafBaseOffset } else { if(c4 == 0) { node.childIdx1.x + nodeBaseOffset } else { -1 } }}
+  [i32] i5{if(c5 > 0) { node.childIdx1.y + leafBaseOffset } else { if(c5 == 0) { node.childIdx1.y + nodeBaseOffset } else { -1 } }}
+  [i32] i6{if(c6 > 0) { node.childIdx1.z + leafBaseOffset } else { if(c6 == 0) { node.childIdx1.z + nodeBaseOffset } else { -1 } }}
+  [i32] i7{if(c7 > 0) { node.childIdx1.w + leafBaseOffset } else { if(c7 == 0) { node.childIdx1.w + nodeBaseOffset } else { -1 } }}
+
+  ni.push(i0); ni.push(i1); ni.push(i2); ni.push(i3)
+  ni.push(i4); ni.push(i5); ni.push(i6); ni.push(i7)
+  ni.push(c0); ni.push(c1); ni.push(c2); ni.push(c3)
+  ni.push(c4); ni.push(c5); ni.push(c6); ni.push(c7)
+}
+
+[private return<void> effects(heap_alloc)]
+gpu_pad_f32([vector<f32> mut] v) {
+  if(v.count() == 0) { v.push(0.0) }
+}
+
+[private return<void> effects(heap_alloc)]
+gpu_pad_i32([vector<i32> mut] v) {
+  if(v.count() == 0) { v.push(0) }
+}
+
+// Flattens a RenderScene into padded contiguous GPU-ready tables (call once per scene).
+[public return<GpuScene> effects(heap_alloc)]
+upload_gpu_scene([RenderScene] sc) {
+  [GpuScene mut] g{GpuScene{}}
+
+  // 1. TLAS CWBVH nodes (offset 0) & instIndices (offset 0).
+  [i32] tlasNodeCount{sc.tlas.nodes.count()}
+  for([i32 mut] i{0}; i < tlasNodeCount; ++i) {
+    gpu_push_cwbvh_node(g.nodeF32, g.nodeI32, sc.tlas.nodes[i], 0, 0)
+  }
+  [i32] tlasInstIdxCount{sc.tlas.instIndices.count()}
+  for([i32 mut] i{0}; i < tlasInstIdxCount; ++i) {
+    g.bvhIndexI32.push(sc.tlas.instIndices[i])
+  }
+  [i32] primIndicesBase{g.bvhIndexI32.count()}
+
+  // 2. BLAS CWBVH nodes, relocated primIndices, and flattened RenderTri geometry.
+  [i32] blasCount{sc.tlas.blases.count()}
+  [vector<i32> mut] blasNodeOff{vector<i32>()}
+  [vector<i32> mut] blasHasNodes{vector<i32>()}
+  [vector<i32> mut] blasTriOff{vector<i32>()}
+  [i32 mut] nextNodeOff{tlasNodeCount}
+  [i32 mut] nextTriOff{0}
+
+  for([i32 mut] b{0}; b < blasCount; ++b) {
+    [CwbvhBlas] blas{sc.tlas.blases[b]}
+    [i32] bNodeBase{nextNodeOff}
+    [i32] bPrimBase{g.bvhIndexI32.count()}
+    [i32] bTriBase{nextTriOff}
+    blasNodeOff.push(bNodeBase)
+    blasHasNodes.push(if(blas.nodes.count() > 0) { 1 } else { 0 })
+    blasTriOff.push(bTriBase)
+
+    for([i32 mut] ni{0}; ni < blas.nodes.count(); ++ni) {
+      gpu_push_cwbvh_node(g.nodeF32, g.nodeI32, blas.nodes[ni], bNodeBase, bPrimBase)
+    }
+    nextNodeOff = nextNodeOff + blas.nodes.count()
+
+    for([i32 mut] pi{0}; pi < blas.primIndices.count(); ++pi) {
+      g.bvhIndexI32.push(blas.primIndices[pi] + bTriBase)
+    }
+
+    for([i32 mut] ti{0}; ti < blas.tris.count(); ++ti) {
+      [RenderTri] tri{blas.tris[ti]}
+      g.triF32.push(tri.v0.x); g.triF32.push(tri.v0.y); g.triF32.push(tri.v0.z)
+      g.triF32.push(tri.v1.x); g.triF32.push(tri.v1.y); g.triF32.push(tri.v1.z)
+      g.triF32.push(tri.v2.x); g.triF32.push(tri.v2.y); g.triF32.push(tri.v2.z)
+      g.triF32.push(tri.n0.x); g.triF32.push(tri.n0.y); g.triF32.push(tri.n0.z)
+      g.triF32.push(tri.n1.x); g.triF32.push(tri.n1.y); g.triF32.push(tri.n1.z)
+      g.triF32.push(tri.n2.x); g.triF32.push(tri.n2.y); g.triF32.push(tri.n2.z)
+      g.triF32.push(tri.uv0.x); g.triF32.push(tri.uv0.y)
+      g.triF32.push(tri.uv1.x); g.triF32.push(tri.uv1.y)
+      g.triF32.push(tri.uv2.x); g.triF32.push(tri.uv2.y)
+      g.triI32.push(tri.primId)
+      g.triI32.push(tri.materialId)
+    }
+    nextTriOff = nextTriOff + blas.tris.count()
+  }
+
+  // 3. TLAS Instances (objectToWorld, worldToObject, transposed normal matrix)
+  //    plus flattened world-space triangle soup for Metal 3.0 hardware ray tracing.
+  [i32] instCount{sc.tlas.instances.count()}
+  [i32 mut] hwTriCount{0}
+  [bool mut] hasGlass{false}
+  [f32 mut] gMinX{1.0e20f32}; [f32 mut] gMinY{1.0e20f32}; [f32 mut] gMinZ{1.0e20f32}
+  [f32 mut] gMaxX{-1.0e20f32}; [f32 mut] gMaxY{-1.0e20f32}; [f32 mut] gMaxZ{-1.0e20f32}
+  for([i32 mut] i{0}; i < instCount; ++i) {
+    [TlasInstance] inst{sc.tlas.instances[i]}
+    [Mat4] nrmMat{mat4_transpose(inst.worldToObject)}
+    gpu_push_mat4(g.instF32, inst.objectToWorld)
+    gpu_push_mat4(g.instF32, inst.worldToObject)
+    gpu_push_mat4(g.instF32, nrmMat)
+    [i32] bi{if(inst.blasIndex >= 0 && inst.blasIndex < blasCount) { inst.blasIndex } else { 0 }}
+    g.instI32.push(if(blasCount > 0) { blasNodeOff[bi] } else { 0 })
+    g.instI32.push(if(blasCount > 0) { blasHasNodes[bi] } else { 0 })
+    g.instI32.push(inst.instanceId)
+    g.instI32.push(if(blasCount > 0) { blasTriOff[bi] } else { 0 })
+
+    if(blasCount > 0) {
+      [CwbvhBlas] blas{sc.tlas.blases[bi]}
+      [i32] bTriBase{blasTriOff[bi]}
+      [Mat4] o2w{inst.objectToWorld}
+      for([i32 mut] ti{0}; ti < blas.tris.count(); ++ti) {
+        [RenderTri] tri{blas.tris[ti]}
+        [f32] wx0{o2w.m00 * tri.v0.x + o2w.m01 * tri.v0.y + o2w.m02 * tri.v0.z + o2w.m03}
+        [f32] wy0{o2w.m10 * tri.v0.x + o2w.m11 * tri.v0.y + o2w.m12 * tri.v0.z + o2w.m13}
+        [f32] wz0{o2w.m20 * tri.v0.x + o2w.m21 * tri.v0.y + o2w.m22 * tri.v0.z + o2w.m23}
+        [f32] wx1{o2w.m00 * tri.v1.x + o2w.m01 * tri.v1.y + o2w.m02 * tri.v1.z + o2w.m03}
+        [f32] wy1{o2w.m10 * tri.v1.x + o2w.m11 * tri.v1.y + o2w.m12 * tri.v1.z + o2w.m13}
+        [f32] wz1{o2w.m20 * tri.v1.x + o2w.m21 * tri.v1.y + o2w.m22 * tri.v1.z + o2w.m23}
+        [f32] wx2{o2w.m00 * tri.v2.x + o2w.m01 * tri.v2.y + o2w.m02 * tri.v2.z + o2w.m03}
+        [f32] wy2{o2w.m10 * tri.v2.x + o2w.m11 * tri.v2.y + o2w.m12 * tri.v2.z + o2w.m13}
+        [f32] wz2{o2w.m20 * tri.v2.x + o2w.m21 * tri.v2.y + o2w.m22 * tri.v2.z + o2w.m23}
+        g.hwTriVertsF32.push(wx0); g.hwTriVertsF32.push(wy0); g.hwTriVertsF32.push(wz0)
+        g.hwTriVertsF32.push(wx1); g.hwTriVertsF32.push(wy1); g.hwTriVertsF32.push(wz1)
+        g.hwTriVertsF32.push(wx2); g.hwTriVertsF32.push(wy2); g.hwTriVertsF32.push(wz2)
+        g.hwTriMapI32.push(bTriBase + ti)
+        g.hwTriMapI32.push(i)
+        hwTriCount = hwTriCount + 1
+        [i32] mId{tri.materialId}
+        if(mId >= 0 && mId < sc.materials.count()) {
+          [bool] isTrans{sc.materials[mId].transmissionWeight >= 0.5f32}
+          [bool] isMetaGlass{if(mId < sc.matMeta.count()) { sc.matMeta[mId].isGlass } else { false }}
+          [bool] isSpecMetal{sc.materials[mId].baseMetalness >= 0.75f32 && sc.materials[mId].specularRoughness <= 0.09f32}
+          if(isTrans || isMetaGlass || isSpecMetal) {
+            hasGlass = true
+            gMinX = /std/math/min(gMinX, /std/math/min(wx0, /std/math/min(wx1, wx2)))
+            gMinY = /std/math/min(gMinY, /std/math/min(wy0, /std/math/min(wy1, wy2)))
+            gMinZ = /std/math/min(gMinZ, /std/math/min(wz0, /std/math/min(wz1, wz2)))
+            gMaxX = /std/math/max(gMaxX, /std/math/max(wx0, /std/math/max(wx1, wx2)))
+            gMaxY = /std/math/max(gMaxY, /std/math/max(wy0, /std/math/max(wy1, wy2)))
+            gMaxZ = /std/math/max(gMaxZ, /std/math/max(wz0, /std/math/max(wz1, wz2)))
+          }
+        }
+      }
+    }
+  }
+
+  // 4. Materials (OpenPbrMaterial + RenderMaterialMeta + Jakob-Hanika coeffs).
+  [i32] matCount{sc.materials.count()}
+  for([i32 mut] i{0}; i < matCount; ++i) {
+    [OpenPbrMaterial] m{sc.materials[i]}
+    [RenderMaterialMeta] meta{if(i < sc.matMeta.count()) { sc.matMeta[i] } else { RenderMaterialMeta{} }}
+    g.matF32.push(m.baseWeight)
+    g.matF32.push(m.baseColor.x); g.matF32.push(m.baseColor.y); g.matF32.push(m.baseColor.z)
+    g.matF32.push(m.baseMetalness)
+    g.matF32.push(m.baseDiffuseRoughness)
+    g.matF32.push(m.specularWeight)
+    g.matF32.push(m.specularColor.x); g.matF32.push(m.specularColor.y); g.matF32.push(m.specularColor.z)
+    g.matF32.push(m.specularRoughness)
+    g.matF32.push(m.specularRoughnessAnisotropy)
+    g.matF32.push(m.specularIor)
+    g.matF32.push(m.transmissionWeight)
+    g.matF32.push(m.transmissionColor.x); g.matF32.push(m.transmissionColor.y); g.matF32.push(m.transmissionColor.z)
+    g.matF32.push(m.transmissionDispersionAbbe)
+    g.matF32.push(m.coatWeight)
+    g.matF32.push(m.coatColor.x); g.matF32.push(m.coatColor.y); g.matF32.push(m.coatColor.z)
+    g.matF32.push(m.coatRoughness)
+    g.matF32.push(m.coatIor)
+    g.matF32.push(meta.texScale)
+    g.matF32.push(meta.texColorB.x); g.matF32.push(meta.texColorB.y); g.matF32.push(meta.texColorB.z)
+    g.matF32.push(meta.absorptionSigma.x); g.matF32.push(meta.absorptionSigma.y); g.matF32.push(meta.absorptionSigma.z)
+    g.matF32.push(meta.baseSpec.c0); g.matF32.push(meta.baseSpec.c1); g.matF32.push(meta.baseSpec.c2)
+    g.matF32.push(meta.texSpecB.c0); g.matF32.push(meta.texSpecB.c1); g.matF32.push(meta.texSpecB.c2)
+    g.matF32.push(meta.transSpec.c0); g.matF32.push(meta.transSpec.c1); g.matF32.push(meta.transSpec.c2)
+    g.matF32.push(meta.emitSpec.c0); g.matF32.push(meta.emitSpec.c1); g.matF32.push(meta.emitSpec.c2)
+    g.matF32.push(meta.emitScale)
+    g.matF32.push(m.emissionLuminance)
+    g.matF32.push(m.thinFilmWeight)
+    g.matF32.push(m.thinFilmThicknessNm)
+    g.matF32.push(m.thinFilmIor)
+
+    g.matI32.push(meta.texType)
+    g.matI32.push(if(meta.texUseWorldXZ) { 1 } else { 0 })
+    g.matI32.push(if(meta.isGlass) { 1 } else { 0 })
+    g.matI32.push(if(meta.useGlassPreset) { 1 } else { 0 })
+    g.matI32.push(gpu_glass_preset_id(meta.glassPreset))
+    g.matI32.push(meta.mediumPriority)
+    g.matI32.push(i)
+    g.matI32.push(0)
+  }
+
+  // 5. Area Lights.
+  [i32] lightCount{sc.lights.count()}
+  for([i32 mut] i{0}; i < lightCount; ++i) {
+    [AreaLight] lt{sc.lights[i]}
+    g.lightF32.push(lt.p0.x); g.lightF32.push(lt.p0.y); g.lightF32.push(lt.p0.z)
+    g.lightF32.push(lt.edgeU.x); g.lightF32.push(lt.edgeU.y); g.lightF32.push(lt.edgeU.z)
+    g.lightF32.push(lt.edgeV.x); g.lightF32.push(lt.edgeV.y); g.lightF32.push(lt.edgeV.z)
+    g.lightF32.push(lt.normal.x); g.lightF32.push(lt.normal.y); g.lightF32.push(lt.normal.z)
+    g.lightF32.push(lt.area)
+    g.lightF32.push(lt.emitSpec.c0); g.lightF32.push(lt.emitSpec.c1); g.lightF32.push(lt.emitSpec.c2)
+    g.lightF32.push(lt.emissionScale)
+    g.lightF32.push(lt.emissionRgb.x); g.lightF32.push(lt.emissionRgb.y); g.lightF32.push(lt.emissionRgb.z)
+    g.lightI32.push(lt.materialId)
+    g.lightI32.push(0)
+  }
+
+  // 6. Camera, environment globals, D65 SPD (95), CIE 1931 XYZ (95x3), and 9x9 ggx_e LUT.
+  [Vec3] camFwd{vec3_normalize(sc.camera.target.sub(sc.camera.eye))}
+  [Vec3] camRight{vec3_normalize(camFwd.cross(sc.camera.up))}
+  [Vec3] camUp{vec3_normalize(camRight.cross(camFwd))}
+  [f32] halfH{/std/math/tan(sc.camera.fovYDeg * 0.0174532925 * 0.5)}
+  [f32] halfW{halfH * /std/math/max(0.05, sc.camera.aspect)}
+
+  g.globalsF32.push(sc.camera.eye.x); g.globalsF32.push(sc.camera.eye.y); g.globalsF32.push(sc.camera.eye.z)
+  g.globalsF32.push(camFwd.x); g.globalsF32.push(camFwd.y); g.globalsF32.push(camFwd.z)
+  g.globalsF32.push(camRight.x); g.globalsF32.push(camRight.y); g.globalsF32.push(camRight.z)
+  g.globalsF32.push(camUp.x); g.globalsF32.push(camUp.y); g.globalsF32.push(camUp.z)
+  g.globalsF32.push(halfW)
+  g.globalsF32.push(halfH)
+  g.globalsF32.push(sc.invD65NormY)
+  g.globalsF32.push(if(sc.hasSky) { 1.0 } else { 0.0 })
+  g.globalsF32.push(sc.envIntensity)
+  g.globalsF32.push(sc.sunDir.x); g.globalsF32.push(sc.sunDir.y); g.globalsF32.push(sc.sunDir.z)
+  g.globalsF32.push(sc.sunIntensity)
+  g.globalsF32.push(sc.zenithSpec.c0); g.globalsF32.push(sc.zenithSpec.c1); g.globalsF32.push(sc.zenithSpec.c2)
+  g.globalsF32.push(sc.horizonSpec.c0); g.globalsF32.push(sc.horizonSpec.c1); g.globalsF32.push(sc.horizonSpec.c2)
+  g.globalsF32.push(sc.groundSpec.c0); g.globalsF32.push(sc.groundSpec.c1); g.globalsF32.push(sc.groundSpec.c2)
+
+  for([i32 mut] i{0}; i < 95; ++i) {
+    [f32] lam{360.0 + convert<f32>(i) * 5.0}
+    g.globalsF32.push(cie_d65_at_nm(lam))
+  }
+  for([i32 mut] i{0}; i < 95; ++i) {
+    [f32] lam{360.0 + convert<f32>(i) * 5.0}
+    [Vec3] xyz{cie_xyz_at_nm(lam)}
+    g.globalsF32.push(xyz.x); g.globalsF32.push(xyz.y); g.globalsF32.push(xyz.z)
+  }
+  for([i32 mut] ir{0}; ir < 9; ++ir) {
+    [f32] r{convert<f32>(ir) / 8.0}
+    [f32] alpha{r * r}
+    for([i32 mut] im{0}; im < 9; ++im) {
+      [f32] mu{convert<f32>(im) / 8.0}
+      g.globalsF32.push(ggx_e(mu, alpha))
+    }
+  }
+
+  // 7. DoF & HDRI Environment Importance Table (globalsF32[491..500]).
+  [bool] envValid{sc.envMap.enabled && sc.envMap.width > 0 && sc.envMap.height > 0 && sc.envMap.rgbF32.count() >= sc.envMap.width * sc.envMap.height * 3}
+  g.hasEnvMap = envValid
+  if(envValid) { g.envWidth = sc.envMap.width } else { g.envWidth = 0 }
+  if(envValid) { g.envHeight = sc.envMap.height } else { g.envHeight = 0 }
+  g.envF32 = build_gpu_env_table(sc.envMap)
+  g.globalsF32.push(sc.camera.apertureRadius)                            // 491
+  g.globalsF32.push(/std/math/max(0.05f32, sc.camera.focusDistance))    // 492
+  g.globalsF32.push(convert<f32>(sc.camera.apertureBlades))             // 493
+  g.globalsF32.push(sc.camera.apertureRotation)                         // 494
+  g.globalsF32.push(/std/math/max(0.25f32, sc.camera.anamorphicRatio))  // 495
+  g.globalsF32.push(if(envValid) { 1.0f32 } else { 0.0f32 })            // 496
+  g.globalsF32.push(convert<f32>(g.envWidth))                           // 497
+  g.globalsF32.push(convert<f32>(g.envHeight))                          // 498
+  g.globalsF32.push(sc.envMap.intensity * sc.envIntensity)              // 499
+  g.globalsF32.push(sc.envMap.rotationY)                                // 500
+
+  // Pad empty vectors so /std/gpu/upload always receives >= 1 element.
+  gpu_pad_f32(g.nodeF32); gpu_pad_i32(g.nodeI32); gpu_pad_i32(g.bvhIndexI32)
+  gpu_pad_f32(g.instF32); gpu_pad_i32(g.instI32)
+  gpu_pad_f32(g.triF32); gpu_pad_i32(g.triI32)
+  gpu_pad_f32(g.matF32); gpu_pad_i32(g.matI32)
+  gpu_pad_f32(g.lightF32); gpu_pad_i32(g.lightI32)
+  gpu_pad_f32(g.globalsF32)
+  if(g.hwTriVertsF32.count() == 0) {
+    for([i32 mut] pz{0}; pz < 9; ++pz) { g.hwTriVertsF32.push(0.0) }
+  }
+  if(g.hwTriMapI32.count() == 0) {
+    g.hwTriMapI32.push(0); g.hwTriMapI32.push(0)
+  }
+
+  g.tlasNodeCount = tlasNodeCount
+  g.tlasInstIdxCount = tlasInstIdxCount
+  g.primIndicesBase = primIndicesBase
+  g.instCount = instCount
+  g.triCount = nextTriOff
+  g.hwTriCount = hwTriCount
+  g.matCount = matCount
+  g.lightCount = lightCount
+  g.invD65NormY = sc.invD65NormY
+  if(hasGlass) {
+    [f32] dx{gMaxX - gMinX}; [f32] dy{gMaxY - gMinY}; [f32] dz{gMaxZ - gMinZ}
+    g.hasGlassBounds = true
+    g.glassCx = 0.5f32 * (gMinX + gMaxX)
+    g.glassCy = 0.5f32 * (gMinY + gMaxY)
+    g.glassCz = 0.5f32 * (gMinZ + gMaxZ)
+    g.glassRadius = /std/math/max(0.05f32, 0.5f32 * math_sqrt(dx * dx + dy * dy + dz * dz) * 1.05f32)
+  }
+  return(g)
+}

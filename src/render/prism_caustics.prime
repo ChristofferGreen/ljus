@@ -1,0 +1,483 @@
+// PRISM Bidirectional Spectral Caustic Light Tracer (s >= 2, t = 1) & Newton Glass Prism Scene.
+// Traces monochromatic Sellmeier-dispersed light paths from collimated beams through physical
+// glass (exact nested dielectric stack, Fresnel, Snell, TIR, Beer-Lambert absorption) and
+// connects directly to the camera for razor-sharp spectral dispersion rainbows.
+// Pure domain module: zero /std/ui/* or FFI imports (runs directly on the PrimeStruct VM).
+import /std/collections/*
+import /std/math/*
+import /std/simd/*
+import /std/text/*
+import<"../math/mat4.prime">
+import<"./spectrum.prime">
+import<"./sampler.prime">
+import<"./bvh_cwbvh.prime">
+import<"./bsdf_dielectric.prime">
+import<"./bsdf_layered.prime">
+import<"./film_color.prime">
+import<"./integrator_wavefront.prime">
+
+[public struct]
+CameraProj() {
+  [public bool] visible{false}
+  [public f32] px{0.0}
+  [public f32] py{0.0}
+  [public f32] dist{0.0}
+  [public f32] weight{0.0}
+}
+
+[private return<f32> effects(none)]
+pc_pi() { return(3.141592653589793) }
+
+[private return<f32> effects(none)]
+pc_rng01([u64 mut] s) {
+  s = u64_add32(u64_mul32(s, 1664525u64), 1013904223u64)
+  return(u32_to_unit_f32(s))
+}
+
+[private return<u64> effects(none)]
+pc_rng_step([u64] s) {
+  return(u64_add32(u64_mul32(s, 1664525u64), 1013904223u64))
+}
+
+// Projects a 3D world point onto the RenderCamera pixel grid (matching render_camera_ray).
+[public return<CameraProj> effects(none)]
+camera_project_world_point([RenderCamera] cam, [Vec3] worldP, [i32] width, [i32] height) {
+  [Vec3] fwd{vec3_normalize(cam.target.sub(cam.eye))}
+  [Vec3] right{vec3_normalize(fwd.cross(cam.up))}
+  [Vec3] camUp{vec3_normalize(right.cross(fwd))}
+  [Vec3] toP{worldP.sub(cam.eye)}
+  [f32] z{toP.dot(fwd)}
+  if(z <= 1.0e-3) {
+    return(CameraProj{[visible] false})
+  }
+  [f32] halfH{/std/math/tan(cam.fovYDeg * 0.5 * 0.0174532925)}
+  [f32] halfW{halfH * cam.aspect}
+  [f32] xCam{toP.dot(right)}
+  [f32] yCam{toP.dot(camUp)}
+  [f32] ndcX{xCam / (z * halfW)}
+  [f32] ndcY{yCam / (z * halfH)}
+  if(ndcX < -1.0 || ndcX > 1.0 || ndcY < -1.0 || ndcY > 1.0) {
+    return(CameraProj{[visible] false})
+  }
+  [f32] u{0.5 * (ndcX + 1.0)}
+  [f32] v{0.5 * (1.0 - ndcY)}
+  [f32] px{u * convert<f32>(width)}
+  [f32] py{v * convert<f32>(height)}
+  [f32] dist2{vec3_length_sq(toP)}
+  [f32] dist{math_sqrt(/std/math/max(1.0e-8, dist2))}
+  [f32] cosCam{z / dist}
+  [f32] invSolidAngle{convert<f32>(width * height) / (4.0 * halfW * halfH)}
+  [f32] cos3{cosCam * cosCam * cosCam}
+  [f32] w{invSolidAngle / /std/math/max(1.0e-6, dist2 * cos3)}
+  return(CameraProj{[visible] true, [px] px, [py] py, [dist] dist, [weight] w})
+}
+
+// Converts a monochromatic wavelength (nm) with radiometric flux into ACEScg (AP1) RGB.
+[public return<Vec3> effects(none)]
+monochromatic_flux_to_acescg([f32] lambdaNm, [f32] flux, [f32] invD65NormY) {
+  [Vec3] cmf{cie_xyz_at_nm(lambdaNm)}
+  [f32] scale{flux * invD65NormY}
+  [Vec3] xyz{Vec3{cmf.x * scale, cmf.y * scale, cmf.z * scale}}
+  [Vec3] acg{xyz_to_acescg(xyz)}
+  return(Vec3{
+    /std/math/max(0.0, acg.x),
+    /std/math/max(0.0, acg.y),
+    /std/math/max(0.0, acg.z)
+  })
+}
+
+// Thread-local unweighted caustic splat accumulator for lock-free parallel light tracing.
+[public struct]
+CausticAccum() {
+  [public i32] width{0}
+  [public i32] height{0}
+  [public i32] hits{0}
+  [public vector<f32>] r{vector<f32>()}
+  [public vector<f32>] g{vector<f32>()}
+  [public vector<f32>] b{vector<f32>()}
+}
+
+[public return<CausticAccum> effects(heap_alloc)]
+caustic_accum_new([i32] width, [i32] height) {
+  [CausticAccum mut] acc{CausticAccum{[width] width, [height] height}}
+  [i32] n{width * height}
+  for([i32 mut] i{0}; i < n; ++i) {
+    acc.r.push(0.0)
+    acc.g.push(0.0)
+    acc.b.push(0.0)
+  }
+  return(acc)
+}
+
+[private return<void> effects(none)]
+caustic_accum_splat([CausticAccum mut] acc, [f32] px, [f32] py, [Vec3] acg) {
+  [i32] ix{convert<i32>(/std/math/floor(px))}
+  [i32] iy{convert<i32>(/std/math/floor(py))}
+  if(ix < 0 || ix >= acc.width || iy < 0 || iy >= acc.height) {
+    return()
+  }
+  [f32] fx{px - convert<f32>(ix) - 0.5}
+  [f32] fy{py - convert<f32>(iy) - 0.5}
+  // Smooth 3x3 tent splat for clean anti-aliased caustic spectra.
+  for([i32 mut] dy{-1}; dy <= 1; ++dy) {
+    [i32] ny{iy + dy}
+    if(ny >= 0 && ny < acc.height) {
+      [f32] wy{/std/math/max(0.0, 1.0 - /std/math/abs(convert<f32>(dy) - fy))}
+      for([i32 mut] dx{-1}; dx <= 1; ++dx) {
+        [i32] nx{ix + dx}
+        if(nx >= 0 && nx < acc.width && wy > 0.0) {
+          [f32] wx{/std/math/max(0.0, 1.0 - /std/math/abs(convert<f32>(dx) - fx))}
+          [f32] w{wx * wy}
+          if(w > 1.0e-5) {
+            [i32] idx{ny * acc.width + nx}
+            acc.r[idx] = acc.r[idx] + acg.x * w
+            acc.g[idx] = acc.g[idx] + acg.y * w
+            acc.b[idx] = acc.b[idx] + acg.z * w
+          }
+        }
+      }
+    }
+  }
+}
+
+// Merges unweighted caustic splats into RenderFilm, scaling by pixel weightSum so
+// bidirectional light-tracing caustics sum additively onto camera-traced pixels.
+[public return<void> effects(none)]
+caustic_accum_merge_into_film([RenderFilm mut] film, [CausticAccum] acc) {
+  [i32] n{film.width * film.height}
+  if(acc.width != film.width || acc.height != film.height || n <= 0) {
+    return()
+  }
+  for([i32 mut] i{0}; i < n; ++i) {
+    [f32] cr{acc.r[i]}
+    [f32] cg{acc.g[i]}
+    [f32] cb{acc.b[i]}
+    if(cr > 0.0 || cg > 0.0 || cb > 0.0) {
+      [f32] pixW{/std/math/max(1.0, film.weightSum[i])}
+      film.rgbR[i] = film.rgbR[i] + cr * pixW
+      film.rgbG[i] = film.rgbG[i] + cg * pixW
+      film.rgbB[i] = film.rgbB[i] + cb * pixW
+      film.causticR[i] = film.causticR[i] + cr * pixW
+      film.causticG[i] = film.causticG[i] + cg * pixW
+      film.causticB[i] = film.causticB[i] + cb * pixW
+    }
+  }
+}
+
+// Traces monochromatic spectral light paths for photon indices [pStart, pEnd) out of
+// `totalPhotons`, returning a thread-local CausticAccum for lock-free parallel reduction.
+[public return<CausticAccum> effects(heap_alloc)]
+trace_spectral_caustic_beam_range(
+  [RenderScene] sc, [CollimatedBeam] beam, [i32] width, [i32] height,
+  [i32] pStart, [i32] pEnd, [i32] totalPhotons, [u64] baseSeed
+) {
+  [CausticAccum mut] acc{caustic_accum_new(width, height)}
+  [i32] n{/std/math/max(1, totalPhotons)}
+  [f32] lamMin{390.0}
+  [f32] lamMax{700.0}
+  [f32] lamSpan{lamMax - lamMin}
+  [f32] beamArea{4.0 * beam.halfWidthU * beam.halfHeightV}
+  [f32] invN{1.0 / convert<f32>(n)}
+  [i32 mut] causticHits{0}
+
+  for([i32 mut] p{pStart}; p < pEnd; ++p) {
+    [u64 mut] rng{u64_hash_mix(u64_add32(baseSeed, convert<u64>(p + 1) * 2654435761u64))}
+    [f32] uLam{(convert<f32>(p) + u32_to_unit_f32(rng)) * invN}
+    rng = u64_hash_mix(u64_add32(rng, 1013904223u64)) [f32] uPos{(u32_to_unit_f32(rng) * 2.0 - 1.0) * beam.halfWidthU}
+    rng = u64_hash_mix(u64_add32(rng, 2246822519u64)) [f32] vPos{(u32_to_unit_f32(rng) * 2.0 - 1.0) * beam.halfHeightV}
+    rng = u64_hash_mix(u64_add32(rng, 3266489917u64)) [f32] uDust{u32_to_unit_f32(rng)}
+
+    [f32] lam{lamMin + uLam * lamSpan}
+    [f32] d65{cie_d65_at_nm(lam)}
+    [f32 mut] flux{beam.power * d65 * lamSpan * invN}
+
+    [Vec3 mut] ro{beam.origin.add(beam.axisU.mulScalar(uPos)).add(beam.axisV.mulScalar(vPos))}
+    [Vec3 mut] rd{vec3_normalize(beam.dir)}
+    [DielectricStack mut] mStack{stack_init_air()}
+    [bool mut] passedGlass{false}
+    [bool mut] alive{true}
+
+    for([i32 mut] b{0}; b < 8; ++b) {
+      if(alive) {
+        [Ray] ray{Ray{[origin] ro, [dir] rd}}
+        [RayHit] hit{cwbvh_tlas_intersect_closest(sc.tlas, ray, 1.0e-4, 20.0)}
+        [f32] segLen{if(hit.hit) { hit.t } else { 5.0 }}
+
+        // Subtle optical-dust scattering along the air segments so the incoming white beam
+        // and exiting dispersed rainbow rays are physically visible in the studio air.
+        [DielectricMedium] activeMed{stack_active_medium(mStack)}
+        if(activeMed.mediumId == 0 && beam.beamScatterSigma > 0.0 && segLen > 0.05) {
+          [f32] tDust{uDust * /std/math/min(segLen, 4.0)}
+          [Vec3] dustP{ro.add(rd.mulScalar(tDust))}
+          [CameraProj] cpDust{camera_project_world_point(sc.camera, dustP, width, height)}
+          if(cpDust.visible) {
+            [Vec3] toCam{sc.camera.eye.sub(dustP)}
+            [f32] dCam{vec3_length(toCam)}
+            [Ray] visRay{Ray{[origin] dustP, [dir] toCam.mulScalar(1.0 / /std/math/max(1.0e-5, dCam))}}
+            if(!cwbvh_tlas_intersect_any(sc.tlas, visRay, 1.0e-3, dCam - 1.0e-3)) {
+              [f32] dustFlux{flux * beam.beamScatterSigma * /std/math/min(segLen, 4.0) * cpDust.weight * 0.06}
+              [Vec3] dustAcg{monochromatic_flux_to_acescg(lam, dustFlux, sc.invD65NormY)}
+              caustic_accum_splat(acc, cpDust.px, cpDust.py, dustAcg)
+            }
+          }
+        }
+
+        if(!hit.hit) {
+          alive = false
+        } else {
+          if(activeMed.mediumId != 0) {
+            [F32x4] ab{beer_lambert_transmittance(activeMed.sigmaA, hit.t)}
+            flux = flux * ab.x
+          }
+          [i32] mId{if(hit.materialId >= 0 && hit.materialId < sc.materials.count()) { hit.materialId } else { 0 }}
+          [OpenPbrMaterial] mat{sc.materials[mId]}
+          [RenderMaterialMeta] meta{sc.matMeta[mId]}
+          [bool] frontFace{rd.dot(hit.ng) < 0.0}
+          [Vec3] ngF{if(frontFace) { hit.ng } else { hit.ng.mulScalar(-1.0) }}
+          [Vec3] nsF{if(frontFace) { hit.ns } else { hit.ns.mulScalar(-1.0) }}
+
+          if(meta.isGlass || mat.transmissionWeight >= 0.5) {
+            [DielectricMedium] glassMed{DielectricMedium{
+              [mediumId] mId + 1,
+              [priority] meta.mediumPriority,
+              [iorPreset] meta.glassPreset,
+              [constantIor] /std/math/max(1.0, mat.specularIor),
+              [usePreset] meta.useGlassPreset,
+              [sigmaA] F32x4{meta.absorptionSigma.x, meta.absorptionSigma.y, meta.absorptionSigma.z, meta.absorptionSigma.y}
+            }}
+            [StackTransition] st{if(frontFace) {
+              stack_enter_interface(mStack, glassMed, lam)
+            } else {
+              stack_exit_interface(mStack, glassMed.mediumId, lam)
+            }}
+            if(st.skipInterface) {
+              mStack = st.nextStack
+              ro = hit.p.add(rd.mulScalar(2.0e-4))
+            } else {
+              [Vec3] woW{rd.mulScalar(-1.0)}
+              [f32] cosI{woW.dot(nsF)}
+              [f32] etaRatio{st.etaT / /std/math/max(1.0e-5, st.etaI)}
+              [f32] fr{fresnel_dielectric(cosI, etaRatio)}
+              rng = pc_rng_step(rng) [f32] uF{u32_to_unit_f32(rng)}
+              if(uF < fr) {
+                // Specular reflection off prism face
+                rd = vec3_normalize(nsF.mulScalar(2.0 * cosI).sub(woW))
+                ro = hit.p.add(ngF.mulScalar(2.0e-4))
+              } else {
+                // Exact Sellmeier Snell refraction (TransportMode.importance -> no eta^2 scaling)
+                [RefractResult] rr{refract_dir_checked(woW, nsF, st.etaI / /std/math/max(1.0e-6, st.etaT))}
+                if(!rr.valid) {
+                  rd = vec3_normalize(nsF.mulScalar(2.0 * cosI).sub(woW))
+                  ro = hit.p.add(ngF.mulScalar(2.0e-4))
+                } else {
+                  [f32] tint{eval_jakob_hanika(meta.transSpec, lam)}
+                  flux = flux * tint
+                  mStack = st.nextStack
+                  rd = vec3_normalize(rr.dir)
+                  ro = hit.p.add(ngF.mulScalar(-2.0e-4))
+                  passedGlass = true
+                }
+              }
+            }
+          } else {
+            // Diffuse receiver (projection screen or floor): connect directly to camera (t = 1)!
+            if(passedGlass && meta.emitScale <= 0.0) {
+              [CameraProj] cp{camera_project_world_point(sc.camera, hit.p, width, height)}
+              if(cp.visible) {
+                [Vec3] toCam{sc.camera.eye.sub(hit.p)}
+                [f32] dCam{vec3_length(toCam)}
+                [Vec3] camDir{toCam.mulScalar(1.0 / /std/math/max(1.0e-5, dCam))}
+                [f32] cosCamSurf{nsF.dot(camDir)}
+                if(cosCamSurf > 1.0e-4) {
+                  [Ray] visRay{Ray{[origin] hit.p.add(ngF.mulScalar(2.0e-4)), [dir] camDir}}
+                  if(!cwbvh_tlas_intersect_any(sc.tlas, visRay, 1.0e-4, dCam - 2.0e-3)) {
+                    [f32] alb{eval_jakob_hanika(meta.baseSpec, lam)}
+                    [f32] brdf{alb / pc_pi()}
+                    [f32] contribFlux{flux * brdf * cosCamSurf * cp.weight * 0.08}
+                    [Vec3] acg{monochromatic_flux_to_acescg(lam, contribFlux, sc.invD65NormY)}
+                    caustic_accum_splat(acc, cp.px, cp.py, acg)
+                    causticHits = causticHits + 1
+                  }
+                }
+              }
+            }
+            alive = false
+          }
+        }
+      }
+    }
+  }
+  acc.hits = causticHits
+  return(acc)
+}
+
+// Traces N monochromatic spectral light paths from `beam` through refractive Sellmeier glass
+// and splats both diffuse-receiver rainbow caustics AND subtle optical-dust beam visibility
+// directly into `film`.
+[public return<i32> effects(heap_alloc)]
+trace_spectral_caustic_beam(
+  [RenderScene] sc, [CollimatedBeam] beam, [RenderFilm mut] film,
+  [i32] photonCount, [u64] baseSeed
+) {
+  [i32] n{/std/math/max(1, photonCount)}
+  [CausticAccum] acc{trace_spectral_caustic_beam_range(sc, beam, film.width, film.height, 0, n, n, baseSeed)}
+  caustic_accum_merge_into_film(film, acc)
+  return(acc.hits)
+}
+
+// ---------------------------------------------------------------------------
+// Equilateral Triangular Prism Geometry & Newton Spectral Dispersion Scene
+// ---------------------------------------------------------------------------
+
+[private return<void> effects(heap_alloc)]
+pc_push_tri([vector<RenderTri> mut] out, [Vec3] a, [Vec3] b, [Vec3] c, [i32] matId) {
+  [Vec3] n{vec3_normalize(b.sub(a).cross(c.sub(a)))}
+  [i32] idx{out.count()}
+  out.push(RenderTri{
+    [v0] a, [v1] b, [v2] c, [n0] n, [n1] n, [n2] n,
+    [uv0] Vec2{0.0, 0.0}, [uv1] Vec2{1.0, 0.0}, [uv2] Vec2{0.0, 1.0},
+    [primId] idx, [materialId] matId
+  })
+}
+
+[private return<void> effects(heap_alloc)]
+pc_push_quad([vector<RenderTri> mut] out, [Vec3] p0, [Vec3] p1, [Vec3] p2, [Vec3] p3, [i32] matId) {
+  pc_push_tri(out, p0, p1, p2, matId)
+  pc_push_tri(out, p0, p2, p3, matId)
+}
+
+// Builds a watertight CCW-outward upright equilateral triangular prism from y0 to y1.
+// Vertices in XZ: A=(0, -rApex), B=(-halfS, zBase), C=(+halfS, zBase).
+[public return<void> effects(heap_alloc)]
+push_equilateral_prism_tris(
+  [vector<RenderTri> mut] out, [f32] sideLen, [f32] y0, [f32] y1, [i32] matId
+) {
+  [f32] halfS{sideLen * 0.5}
+  [f32] h{sideLen * 0.8660254}
+  [f32] zApex{-h * 0.6}
+  [f32] zBase{h * 0.4}
+  [Vec3] a0{Vec3{0.0, y0, zApex}}   [Vec3] a1{Vec3{0.0, y1, zApex}}
+  [Vec3] b0{Vec3{-halfS, y0, zBase}} [Vec3] b1{Vec3{-halfS, y1, zBase}}
+  [Vec3] c0{Vec3{halfS, y0, zBase}}  [Vec3] c1{Vec3{halfS, y1, zBase}}
+  // Left face (A-B): outward normal (-0.866, 0, -0.5)
+  pc_push_quad(out, b0, b1, a1, a0, matId)
+  // Right face (C-A): outward normal (+0.866, 0, -0.5)
+  pc_push_quad(out, a0, a1, c1, c0, matId)
+  // Front/base face (B-C): outward normal (0, 0, +1)
+  pc_push_quad(out, c0, c1, b1, b0, matId)
+  // Top cap (+Y) and bottom cap (-Y)
+  pc_push_tri(out, a1, b1, c1, matId)
+  pc_push_tri(out, a0, c0, b0, matId)
+}
+
+[public return<CollimatedBeam> effects(none)]
+newton_prism_default_beam() {
+  // Aimed dead-center at the left face of the 1.4-unit SF11 equilateral prism at theta_i = 62 deg
+  // (minimum deviation: zero TIR for all 390..700 nm, ~11 deg rainbow angular spread!).
+  [Vec3] faceMid{Vec3{-0.35, 0.72, -0.121}}
+  [Vec3] d{vec3_normalize(Vec3{0.8480, 0.0, -0.5299})}
+  [Vec3] u{vec3_normalize(Vec3{0.5299, 0.0, 0.8480})}
+  return(CollimatedBeam{
+    [origin] faceMid.sub(d.mulScalar(2.1)),
+    [dir] d,
+    [axisU] u,
+    [axisV] Vec3{0.0, 1.0, 0.0},
+    [halfWidthU] 0.014,
+    [halfHeightV] 0.16,
+    [power] 48.0,
+    [beamScatterSigma] 0.024
+  })
+}
+
+[public return<RenderScene> effects(heap_alloc)]
+build_newton_prism_scene() {
+  [RenderScene mut] sc{RenderScene{}}
+  sc.invD65NormY = 1.0 / /std/math/max(1.0e-6, cie_d65_y_norm())
+  sc.hasSky = false
+  sc.envZenith = Vec3{0.015, 0.018, 0.025}
+  sc.envHorizon = Vec3{0.02, 0.024, 0.032}
+  sc.envGround = Vec3{0.01, 0.01, 0.012}
+
+  // 0: Dark matte optical-bench table
+  [OpenPbrMaterial mut] mFloor{openpbr_default()}
+  mFloor.baseColor = Vec3{0.055, 0.06, 0.07}
+  mFloor.specularWeight = 0.0
+  sc.materials.push(mFloor)
+  sc.matMeta.push(RenderMaterialMeta{[baseSpec] rgb_to_spec_coeffs(mFloor.baseColor)})
+
+  // 1: Matte white optical projection screen (catches the vivid dispersed rainbow!)
+  [OpenPbrMaterial mut] mScreen{openpbr_default()}
+  mScreen.baseColor = Vec3{0.88, 0.88, 0.88}
+  mScreen.specularWeight = 0.0
+  sc.materials.push(mScreen)
+  sc.matMeta.push(RenderMaterialMeta{[baseSpec] rgb_to_spec_coeffs(mScreen.baseColor)})
+
+  // 2: SF11 high-dispersion flint glass prism (Abbe Vd = 25.8, strong visible spectrum!)
+  [OpenPbrMaterial mut] mPrism{openpbr_clear_glass()}
+  mPrism.specularIor = 1.785
+  mPrism.specularRoughness = 0.002
+  mPrism.transmissionWeight = 1.0
+  mPrism.transmissionColor = Vec3{0.995, 0.995, 0.995}
+  mPrism.transmissionDispersionAbbe = 25.8
+  sc.materials.push(mPrism)
+  sc.matMeta.push(RenderMaterialMeta{
+    [isGlass] true,
+    [glassPreset] GlassPreset.sf11,
+    [useGlassPreset] true,
+    [mediumPriority] 2,
+    [absorptionSigma] Vec3{0.01, 0.005, 0.008},
+    [baseSpec] rgb_to_spec_coeffs(Vec3{1.0, 1.0, 1.0}),
+    [transSpec] rgb_to_spec_coeffs(mPrism.transmissionColor)
+  })
+
+  // 3: Crisp studio rim softbox light (makes the SF11 crystal prism edges gleam!)
+  [OpenPbrMaterial mut] mRim{openpbr_default()}
+  mRim.emissionLuminance = 12.0
+  mRim.emissionColor = Vec3{0.90, 0.95, 1.0}
+  sc.materials.push(mRim)
+  sc.matMeta.push(RenderMaterialMeta{
+    [emitScale] 12.0,
+    [emitSpec] rgb_to_spec_coeffs(mRim.emissionColor)
+  })
+
+  // 4: Dark matte backdrop wall behind the setup
+  [OpenPbrMaterial mut] mBack{openpbr_default()}
+  mBack.baseColor = Vec3{0.035, 0.038, 0.045}
+  mBack.specularWeight = 0.0
+  sc.materials.push(mBack)
+  sc.matMeta.push(RenderMaterialMeta{[baseSpec] rgb_to_spec_coeffs(mBack.baseColor)})
+
+  [vector<RenderTri> mut] tris{vector<RenderTri>()}
+  // Studio floor y = 0
+  pc_push_quad(tris, Vec3{-6.0, 0.0, 6.0}, Vec3{6.0, 0.0, 6.0}, Vec3{6.0, 0.0, -5.0}, Vec3{-6.0, 0.0, -5.0}, 0)
+  // Dark back wall z = -3.2
+  pc_push_quad(tris, Vec3{-6.0, 0.0, -3.2}, Vec3{6.0, 0.0, -3.2}, Vec3{6.0, 4.5, -3.2}, Vec3{-6.0, 4.5, -3.2}, 4)
+  // Angled matte white optical projection screen on the right catching the exiting spectrum.
+  // Outward normal faces (-0.96, 0, +0.28): faces both the dispersed rays (+X,+Z) and camera!
+  pc_push_quad(tris, Vec3{2.55, 0.0, 2.15}, Vec3{2.55, 1.75, 2.15}, Vec3{1.95, 1.75, 0.10}, Vec3{1.95, 0.0, 0.10}, 1)
+  // Equilateral SF11 glass prism sitting cleanly on floor y = 0.002 .. 1.45
+  push_equilateral_prism_tris(tris, 1.40, 0.002, 1.45, 2)
+  // Subtle overhead/back rim softbox light
+  [Vec3] lp0{Vec3{-1.6, 3.2, -1.6}}
+  [Vec3] lp1{Vec3{0.6, 3.2, -1.6}}
+  [Vec3] lp2{Vec3{0.6, 3.2, -0.4}}
+  [Vec3] lp3{Vec3{-1.6, 3.2, -0.4}}
+  pc_push_quad(tris, lp0, lp3, lp2, lp1, 3)
+  sc.lights.push(make_area_light_quad(Vec3{-0.5, 3.2, -1.0}, Vec3{1.1, 0.0, 0.0}, Vec3{0.0, 0.0, -0.6}, mRim.emissionColor, 12.0, 3))
+  [CwbvhBlas] blas{cwbvh_blas_build(tris)}
+  [vector<TlasInstance> mut] insts{vector<TlasInstance>()}
+  insts.push(tlas_instance_new(0, 0, mat4_identity(), blas.bounds))
+  [vector<CwbvhBlas> mut] blases{vector<CwbvhBlas>()}
+  blases.push(blas)
+  sc.tlas = cwbvh_tlas_build(blases, insts)
+  scene_prepare_env(sc)
+
+  sc.camera = RenderCamera{
+    [eye] Vec3{0.35, 2.15, 4.35},
+    [target] Vec3{0.55, 0.72, 0.25},
+    [up] Vec3{0.0, 1.0, 0.0},
+    [fovYDeg] 42.0,
+    [aspect] 1.5
+  }
+  return(sc)
+}

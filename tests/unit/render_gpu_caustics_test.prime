@@ -1,0 +1,80 @@
+// PRISM GPU Sellmeier Caustic Photon Tracer parity & dispersion tests.
+// Runs directly on the PrimeStruct VM via: primec --test tests/unit/render_gpu_caustics_test.prime
+import /std/test/*
+import /std/math/*
+import /std/collections/*
+import<"../../src/math/mat4.prime">
+import<"../../src/render/film_color.prime">
+import<"../../src/render/integrator_wavefront.prime">
+import<"../../src/render/prism_caustics.prime">
+import<"../../src/render/gpu_scene.prime">
+import<"../../src/render/gpu_wavefront.prime">
+import<"../../src/render/gpu_caustics.prime">
+
+[private return<bool> effects(none)]
+is_finite_f32([f32] x) {
+  return(x == x && x > -1.0e20 && x < 1.0e20)
+}
+
+[test effects(heap_alloc, gpu_dispatch) return<void>]
+test_gpu_newton_prism_caustic_dispersion_and_parity() {
+  [i32] w{64}
+  [i32] h{42}
+  [i32] photons{400}
+  [RenderScene mut] sc{build_newton_prism_scene()}
+  sc.camera.aspect = convert<f32>(w) / convert<f32>(h)
+  [GpuScene] gpuSc{upload_gpu_scene(sc)}
+  [CollimatedBeam] beam{newton_prism_default_beam()}
+
+  [RenderFilm mut] gpuFilm{film_new(w, h)}
+  [i32] gpuHits{trace_spectral_caustic_beam_gpu(sc, gpuSc, beam, gpuFilm, photons, 9001u64)}
+
+  [RenderFilm mut] cpuFilm{film_new(w, h)}
+  [i32] cpuHits{trace_spectral_caustic_beam(sc, beam, cpuFilm, photons, 9001u64)}
+
+  assert(gpuHits > 0)
+  assert(cpuHits > 0)
+  // Expect close hit-count parity between GPU and CPU monochromatic light tracers.
+  [f32] hitRatio{convert<f32>(gpuHits) / convert<f32>(cpuHits)}
+  assert(hitRatio > 0.7 && hitRatio < 1.35)
+
+  [f32 mut] redSumW{0.0}
+  [f32 mut] redSumX{0.0}
+  [f32 mut] blueSumW{0.0}
+  [f32 mut] blueSumX{0.0}
+  [f32 mut] gpuTotalCaust{0.0}
+  [f32 mut] cpuTotalCaust{0.0}
+
+  for([i32 mut] y{0}; y < h; ++y) {
+    for([i32 mut] x{0}; x < w; ++x) {
+      [i32] idx{y * w + x}
+      [f32] gr{gpuFilm.causticR[idx]}
+      [f32] gg{gpuFilm.causticG[idx]}
+      [f32] gb{gpuFilm.causticB[idx]}
+      assert(is_finite_f32(gr) && is_finite_f32(gg) && is_finite_f32(gb))
+      assert(gr >= 0.0 && gg >= 0.0 && gb >= 0.0)
+      gpuTotalCaust = gpuTotalCaust + gr + gg + gb
+      cpuTotalCaust = cpuTotalCaust + cpuFilm.causticR[idx] + cpuFilm.causticG[idx] + cpuFilm.causticB[idx]
+      // Right-half projection screen region where SF11 disperses the rainbow.
+      if(x >= w / 2) {
+        [f32] rDom{/std/math/max(0.0, gr - gb)}
+        [f32] bDom{/std/math/max(0.0, gb - gr)}
+        redSumW = redSumW + rDom
+        redSumX = redSumX + rDom * convert<f32>(x)
+        blueSumW = blueSumW + bDom
+        blueSumX = blueSumX + bDom * convert<f32>(x)
+      }
+    }
+  }
+
+  assert(gpuTotalCaust > 0.01)
+  assert(cpuTotalCaust > 0.01)
+  [f32] energyRatio{gpuTotalCaust / cpuTotalCaust}
+  assert(energyRatio > 0.5 && energyRatio < 2.0)
+
+  // Red and blue wavelengths must separate spatially across the SF11 projection screen.
+  assert(redSumW > 0.0 && blueSumW > 0.0)
+  [f32] redCentroidX{redSumX / redSumW}
+  [f32] blueCentroidX{blueSumX / blueSumW}
+  assert(/std/math/abs(redCentroidX - blueCentroidX) > 0.25)
+}

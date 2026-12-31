@@ -1,0 +1,943 @@
+// PRISM Watertight Primitives & H-PLOC Compressed Wide BVH8 (pure domain module).
+// - Woop-Benthin-Wald (JCGT 2013) watertight ray-triangle intersection
+// - Pure-arithmetic 3D Morton code (no bitwise operators) + iterative merge sort
+// - H-PLOC (Benthin et al. HPG 2024) agglomerative BVH2 builder (radius R = 8)
+// - 8-wide CWBVH collapse with F32x4-packed quantized child AABBs and front-to-back traversal
+// - CwbvhBlas (mesh BVH8) & CwbvhTlas (instanced scene BVH8 with Mat4 transforms)
+import /std/collections/*
+import /std/math/*
+import /std/simd/*
+import<"../math/mat4.prime">
+import<"../math/geometry.prime">
+
+// --- Core rendering primitives & hit payload ---
+
+[public struct]
+RenderTri() {
+  [public Vec3] v0{Vec3{0.0, 0.0, 0.0}}; [public Vec3] v1{Vec3{0.0, 0.0, 0.0}}; [public Vec3] v2{Vec3{0.0, 0.0, 0.0}}
+  [public Vec3] n0{Vec3{0.0, 1.0, 0.0}}; [public Vec3] n1{Vec3{0.0, 1.0, 0.0}}; [public Vec3] n2{Vec3{0.0, 1.0, 0.0}}
+  [public Vec2] uv0{Vec2{0.0, 0.0}}; [public Vec2] uv1{Vec2{0.0, 0.0}}; [public Vec2] uv2{Vec2{0.0, 0.0}}
+  [public i32] primId{0}; [public i32] materialId{0}
+}
+
+// baryU/baryV are weights for v1/v2; w = 1 - baryU - baryV is the weight for v0.
+[public struct]
+RayHit() {
+  [public bool] hit{false}; [public f32] t{1.0e30}; [public f32] baryU{0.0}; [public f32] baryV{0.0}
+  [public i32] primId{-1}; [public i32] instanceId{-1}; [public i32] materialId{0}
+  [public Vec3] p{Vec3{0.0, 0.0, 0.0}}; [public Vec3] ng{Vec3{0.0, 1.0, 0.0}}; [public Vec3] ns{Vec3{0.0, 1.0, 0.0}}
+  [public Vec2] uv{Vec2{0.0, 0.0}}
+}
+
+// --- Small scalar helpers ---
+
+[private return<f32> effects(none)]
+vec3_axis([Vec3] v, [i32] axis) {
+  if(axis == 0) { return(v.x) }
+  if(axis == 1) { return(v.y) }
+  return(v.z)
+}
+
+[private return<f32> effects(none)]
+safe_inv_dir([f32] d) {
+  if(/std/math/abs(d) < 1.0e-20) {
+    if(d < 0.0) { return(-1.0e20) }
+    return(1.0e20)
+  }
+  return(1.0 / d)
+}
+
+[private return<f32> effects(none)]
+aabb_surface_area([AABB] b) {
+  if(!aabb_is_valid(b)) { return(0.0) }
+  [f32] ex{/std/math/max(0.0, b.maxPt.x - b.minPt.x)}
+  [f32] ey{/std/math/max(0.0, b.maxPt.y - b.minPt.y)}
+  [f32] ez{/std/math/max(0.0, b.maxPt.z - b.minPt.z)}
+  return(2.0 * (ex * ey + ey * ez + ez * ex))
+}
+
+[private return<AABB> effects(none)]
+tri_bounds([RenderTri] tri) {
+  [AABB mut] b{aabb_empty()}
+  b = aabb_expand_point(b, tri.v0)
+  b = aabb_expand_point(b, tri.v1)
+  b = aabb_expand_point(b, tri.v2)
+  return(b)
+}
+
+[private return<AABB> effects(none)]
+transform_aabb([Mat4] m, [AABB] b) {
+  if(!aabb_is_valid(b)) { return(b) }
+  [AABB mut] out{aabb_empty()}
+  for([i32 mut] ix{0}; ix < 2; ++ix) {
+    [f32] x{if(ix == 0) { b.minPt.x } else { b.maxPt.x }}
+    for([i32 mut] iy{0}; iy < 2; ++iy) {
+      [f32] y{if(iy == 0) { b.minPt.y } else { b.maxPt.y }}
+      for([i32 mut] iz{0}; iz < 2; ++iz) {
+        [f32] z{if(iz == 0) { b.minPt.z } else { b.maxPt.z }}
+        out = aabb_expand_point(out, mat4_transform_point(m, Vec3{x, y, z}))
+      }
+    }
+  }
+  return(out)
+}
+
+[private return<f32> effects(none)]
+pow2_ceil_f32([f32] x) {
+  [f32 mut] s{5.96046448e-8} // 2^-24
+  if(x <= s) { return(s) }
+  for([i32 mut] i{0}; i < 56; ++i) {
+    if(s >= x) { return(s) }
+    s = s * 2.0
+  }
+  return(s)
+}
+
+[private return<f32> effects(none)]
+clamp_f32([f32] v, [f32] lo, [f32] hi) {
+  if(v < lo) { return(lo) }
+  if(v > hi) { return(hi) }
+  return(v)
+}
+
+// --- Woop-Benthin-Wald (JCGT 2013) watertight ray-triangle intersection ---
+
+[public return<TriHit> effects(none)]
+intersect_tri_watertight([Ray] ray, [f32] tMin, [f32] tMax, [Vec3] v0, [Vec3] v1, [Vec3] v2) {
+  [f32] axD{/std/math/abs(ray.dir.x)}
+  [f32] ayD{/std/math/abs(ray.dir.y)}
+  [f32] azD{/std/math/abs(ray.dir.z)}
+  [i32 mut] kz{2}
+  if(axD >= ayD && axD >= azD) {
+    kz = 0
+  } else {
+    if(ayD >= axD && ayD >= azD) { kz = 1 }
+  }
+  if(vec3_axis(ray.dir, kz) == 0.0) { return(TriHit{}) }
+
+  [i32 mut] kx{kz + 1}
+  if(kx == 3) { kx = 0 }
+  [i32 mut] ky{kx + 1}
+  if(ky == 3) { ky = 0 }
+  if(vec3_axis(ray.dir, kz) < 0.0) {
+    [i32] tmp{kx}
+    kx = ky
+    ky = tmp
+  }
+
+  // Shear constants
+  [f32] dz{vec3_axis(ray.dir, kz)}
+  [f32] sz{1.0 / dz}
+  [f32] sx{vec3_axis(ray.dir, kx) * sz}
+  [f32] sy{vec3_axis(ray.dir, ky) * sz}
+
+  // Translate vertices relative to ray origin
+  [Vec3] a{v0.sub(ray.origin)}
+  [Vec3] b{v1.sub(ray.origin)}
+  [Vec3] c{v2.sub(ray.origin)}
+
+  // Shear and scale x/y coordinates
+  [f32] akz{vec3_axis(a, kz)}
+  [f32] bkz{vec3_axis(b, kz)}
+  [f32] ckz{vec3_axis(c, kz)}
+  [f32] ax{vec3_axis(a, kx) - sx * akz}
+  [f32] ay{vec3_axis(a, ky) - sy * akz}
+  [f32] bx{vec3_axis(b, kx) - sx * bkz}
+  [f32] by{vec3_axis(b, ky) - sy * bkz}
+  [f32] cx{vec3_axis(c, kx) - sx * ckz}
+  [f32] cy{vec3_axis(c, ky) - sy * ckz}
+
+  // Scaled barycentric edge functions
+  [f32 mut] u{cx * by - cy * bx}
+  [f32 mut] v{ax * cy - ay * cx}
+  [f32 mut] w{bx * ay - by * ax}
+
+  // Double-precision fallback on shared edges / vertices
+  if(u == 0.0 || v == 0.0 || w == 0.0) {
+    [f64] cxBy{convert<f64>(cx) * convert<f64>(by)}
+    [f64] cyBx{convert<f64>(cy) * convert<f64>(bx)}
+    [f64] axCy{convert<f64>(ax) * convert<f64>(cy)}
+    [f64] ayCx{convert<f64>(ay) * convert<f64>(cx)}
+    [f64] bxAy{convert<f64>(bx) * convert<f64>(ay)}
+    [f64] byAx{convert<f64>(by) * convert<f64>(ax)}
+    u = convert<f32>(cxBy - cyBx)
+    v = convert<f32>(axCy - ayCx)
+    w = convert<f32>(bxAy - byAx)
+  }
+
+  // Consistent sign check (double-sided for watertightness across shared edges)
+  if((u < 0.0 || v < 0.0 || w < 0.0) && (u > 0.0 || v > 0.0 || w > 0.0)) {
+    return(TriHit{})
+  }
+
+  [f32] det{u + v + w}
+  if(det == 0.0) { return(TriHit{}) }
+
+  // Scaled depth test against [tMin, tMax]
+  [f32] az{sz * akz}
+  [f32] bz{sz * bkz}
+  [f32] cz{sz * ckz}
+  [f32] tScaled{u * az + v * bz + w * cz}
+
+  if(det < 0.0) {
+    if(tScaled > tMin * det || tScaled < tMax * det) { return(TriHit{}) }
+  } else {
+    if(tScaled < tMin * det || tScaled > tMax * det) { return(TriHit{}) }
+  }
+
+  [f32] rcpDet{1.0 / det}
+  [f32] baryU{v * rcpDet}
+  [f32] baryV{w * rcpDet}
+  [f32] t{tScaled * rcpDet}
+  return(TriHit{[hit] true, [t] t, [u] baryU, [v] baryV})
+}
+
+[private return<RayHit> effects(none)]
+make_tri_ray_hit([Ray] ray, [RenderTri] tri, [TriHit] th, [i32] instanceId) {
+  [f32] bU{th.u}
+  [f32] bV{th.v}
+  [f32] bW{1.0 - bU - bV}
+  [Vec3] e1{tri.v1.sub(tri.v0)}
+  [Vec3] e2{tri.v2.sub(tri.v0)}
+  [Vec3] ng{vec3_normalize(e1.cross(e2))}
+  [Vec3] ns{vec3_normalize(tri.n0.mulScalar(bW).add(tri.n1.mulScalar(bU)).add(tri.n2.mulScalar(bV)))}
+  [Vec2] uv{Vec2{
+    tri.uv0.x * bW + tri.uv1.x * bU + tri.uv2.x * bV,
+    tri.uv0.y * bW + tri.uv1.y * bU + tri.uv2.y * bV
+  }}
+  [Vec3] p{tri.v0.mulScalar(bW).add(tri.v1.mulScalar(bU)).add(tri.v2.mulScalar(bV))}
+  return(RayHit{
+    [hit] true, [t] th.t, [baryU] bU, [baryV] bV,
+    [primId] tri.primId, [instanceId] instanceId, [materialId] tri.materialId,
+    [p] p, [ng] ng, [ns] ns, [uv] uv
+  })
+}
+
+// --- Pure-arithmetic 3D Morton code (20 bits/axis -> 60-bit u64, no bitwise ops) ---
+
+[public return<u64> effects(none)]
+morton3d_u64([i32] ixIn, [i32] iyIn, [i32] izIn) {
+  [i32] maxCoord{1048575} // 2^20 - 1
+  [i32 mut] rx{if(ixIn < 0) { 0 } else { if(ixIn > maxCoord) { maxCoord } else { ixIn } }}
+  [i32 mut] ry{if(iyIn < 0) { 0 } else { if(iyIn > maxCoord) { maxCoord } else { iyIn } }}
+  [i32 mut] rz{if(izIn < 0) { 0 } else { if(izIn > maxCoord) { maxCoord } else { izIn } }}
+
+  [u64 mut] code{0u64}
+  [u64 mut] place{1u64}
+  for([i32 mut] b{0}; b < 20; ++b) {
+    [i32] bx{rx - (rx / 2) * 2}
+    [i32] by{ry - (ry / 2) * 2}
+    [i32] bz{rz - (rz / 2) * 2}
+    if(bx == 1) { code = code + place }
+    if(by == 1) { code = code + place * 2u64 }
+    if(bz == 1) { code = code + place * 4u64 }
+    rx = rx / 2
+    ry = ry / 2
+    rz = rz / 2
+    if(b < 19) { place = place * 8u64 }
+  }
+  return(code)
+}
+
+[private return<u64> effects(none)]
+morton_from_point([Vec3] pt, [AABB] centroidBounds) {
+  [f32] scale{1048575.0}
+  [f32] dx{centroidBounds.maxPt.x - centroidBounds.minPt.x}
+  [f32] dy{centroidBounds.maxPt.y - centroidBounds.minPt.y}
+  [f32] dz{centroidBounds.maxPt.z - centroidBounds.minPt.z}
+  [f32] nx{if(dx > 1.0e-12) { clamp_f32((pt.x - centroidBounds.minPt.x) / dx, 0.0, 1.0) } else { 0.0 }}
+  [f32] ny{if(dy > 1.0e-12) { clamp_f32((pt.y - centroidBounds.minPt.y) / dy, 0.0, 1.0) } else { 0.0 }}
+  [f32] nz{if(dz > 1.0e-12) { clamp_f32((pt.z - centroidBounds.minPt.z) / dz, 0.0, 1.0) } else { 0.0 }}
+  return(morton3d_u64(convert<i32>(nx * scale), convert<i32>(ny * scale), convert<i32>(nz * scale)))
+}
+
+[private struct]
+MortonEntry() {
+  [public u64] code{0u64}
+  [public i32] index{0}
+}
+
+// Iterative bottom-up stable merge sort: O(N log N) worst-case, zero recursion.
+[private return<void> effects(heap_alloc)]
+sort_morton_entries([vector<MortonEntry> mut] entries) {
+  [i32] n{entries.count()}
+  if(n <= 1) { return() }
+  [vector<MortonEntry> mut] tmp{vector<MortonEntry>()}
+  for([i32 mut] i{0}; i < n; ++i) {
+    tmp.push(MortonEntry{})
+  }
+  [i32 mut] width{1}
+  while(width < n) {
+    [i32 mut] left{0}
+    while(left < n) {
+      [i32] mid{if(left + width < n) { left + width } else { n }}
+      [i32] right{if(left + 2 * width < n) { left + 2 * width } else { n }}
+      [i32 mut] i{left}
+      [i32 mut] j{mid}
+      [i32 mut] k{left}
+      while(i < mid && j < right) {
+        if(entries[i].code <= entries[j].code) {
+          tmp[k] = entries[i]
+          i = i + 1
+        } else {
+          tmp[k] = entries[j]
+          j = j + 1
+        }
+        k = k + 1
+      }
+      while(i < mid) {
+        tmp[k] = entries[i]
+        i = i + 1
+        k = k + 1
+      }
+      while(j < right) {
+        tmp[k] = entries[j]
+        j = j + 1
+        k = k + 1
+      }
+      left = left + 2 * width
+    }
+    for([i32 mut] c{0}; c < n; ++c) {
+      entries[c] = tmp[c]
+    }
+    width = width * 2
+  }
+}
+
+// --- Temporary BVH2 node & H-PLOC (Benthin et al. HPG 2024) builder ---
+
+[private struct]
+Bvh2Node() {
+  [public AABB] bounds{AABB{}}
+  [public i32] left{-1}
+  [public i32] right{-1}
+  [public i32] primIndex{-1}
+  [public bool] isLeaf{false}
+}
+
+[private struct]
+Bvh2BuildResult() {
+  [public vector<Bvh2Node>] nodes{vector<Bvh2Node>()}
+  [public i32] root{-1}
+}
+
+// H-PLOC agglomerative builder with local search radius R = 8.
+[private return<Bvh2BuildResult> effects(heap_alloc)]
+build_hploc_bvh2([vector<AABB>] boxes) {
+  [Bvh2BuildResult mut] res{Bvh2BuildResult{}}
+  [i32] n{boxes.count()}
+  if(n == 0) { return(res) }
+
+  [AABB mut] centroidBounds{aabb_empty()}
+  for([i32 mut] i{0}; i < n; ++i) {
+    centroidBounds = aabb_expand_point(centroidBounds, aabb_center(boxes[i]))
+  }
+
+  [vector<MortonEntry> mut] entries{vector<MortonEntry>()}
+  for([i32 mut] i{0}; i < n; ++i) {
+    [u64] mc{morton_from_point(aabb_center(boxes[i]), centroidBounds)}
+    entries.push(MortonEntry{[code] mc, [index] i})
+  }
+  sort_morton_entries(entries)
+
+  [vector<i32> mut] clusters{vector<i32>()}
+  for([i32 mut] i{0}; i < n; ++i) {
+    [i32] pid{entries[i].index}
+    [i32] nid{res.nodes.count()}
+    res.nodes.push(Bvh2Node{[bounds] boxes[pid], [left] -1, [right] -1, [primIndex] pid, [isLeaf] true})
+    clusters.push(nid)
+  }
+
+  [i32] radius{8}
+  while(clusters.count() > 1) {
+    [i32] m{clusters.count()}
+    [vector<i32> mut] nn{vector<i32>()}
+    for([i32 mut] i{0}; i < m; ++i) {
+      [i32] lo{if(i - radius > 0) { i - radius } else { 0 }}
+      [i32] hi{if(i + radius < m - 1) { i + radius } else { m - 1 }}
+      [AABB] bi{res.nodes[clusters[i]].bounds}
+      [f32 mut] bestCost{1.0e37}
+      [i32 mut] bestJ{-1}
+      for([i32 mut] j{lo}; j <= hi; ++j) {
+        if(j != i) {
+          [f32] cost{aabb_surface_area(aabb_expand_box(bi, res.nodes[clusters[j]].bounds))}
+          if(cost < bestCost || (cost == bestCost && j < bestJ)) {
+            bestCost = cost
+            bestJ = j
+          }
+        }
+      }
+      nn.push(bestJ)
+    }
+
+    [vector<bool> mut] consumed{vector<bool>()}
+    for([i32 mut] i{0}; i < m; ++i) { consumed.push(false) }
+
+    [vector<i32> mut] nextClusters{vector<i32>()}
+    [bool mut] mergedAny{false}
+    for([i32 mut] i{0}; i < m; ++i) {
+      if(!consumed[i]) {
+        [i32] j{nn[i]}
+        if(j >= 0 && j < m && !consumed[j] && nn[j] == i) {
+          [i32] ci{clusters[i]}
+          [i32] cj{clusters[j]}
+          [AABB] ub{aabb_expand_box(res.nodes[ci].bounds, res.nodes[cj].bounds)}
+          [i32] parentId{res.nodes.count()}
+          res.nodes.push(Bvh2Node{[bounds] ub, [left] ci, [right] cj, [primIndex] -1, [isLeaf] false})
+          nextClusters.push(parentId)
+          consumed[i] = true
+          consumed[j] = true
+          mergedAny = true
+        } else {
+          nextClusters.push(clusters[i])
+          consumed[i] = true
+        }
+      }
+    }
+
+    // Fallback progress guarantee if a degenerate cost tie prevented mutual pairing.
+    if(!mergedAny && m >= 2) {
+      [i32 mut] bestI{0}
+      [f32 mut] bestPair{1.0e37}
+      for([i32 mut] i{0}; i + 1 < m; ++i) {
+        [f32] cost{aabb_surface_area(aabb_expand_box(res.nodes[clusters[i]].bounds, res.nodes[clusters[i + 1]].bounds))}
+        if(cost < bestPair) {
+          bestPair = cost
+          bestI = i
+        }
+      }
+      nextClusters = vector<i32>()
+      for([i32 mut] i{0}; i < m; ++i) {
+        if(i == bestI) {
+          [i32] ci{clusters[i]}
+          [i32] cj{clusters[i + 1]}
+          [AABB] ub{aabb_expand_box(res.nodes[ci].bounds, res.nodes[cj].bounds)}
+          [i32] parentId{res.nodes.count()}
+          res.nodes.push(Bvh2Node{[bounds] ub, [left] ci, [right] cj, [primIndex] -1, [isLeaf] false})
+          nextClusters.push(parentId)
+          i = i + 1
+        } else {
+          nextClusters.push(clusters[i])
+        }
+      }
+    }
+
+    clusters = nextClusters
+  }
+
+  res.root = clusters[0]
+  return(res)
+}
+
+// --- 8-wide Compressed Wide BVH8 (CWBVH) ---
+
+// childCount == -1: empty slot; 0: internal CWBVHNode; >0: leaf primitive count.
+[public struct]
+CWBVHNode() {
+  [public f32] ox{0.0}; [public f32] oy{0.0}; [public f32] oz{0.0}
+  [public f32] sx{1.0}; [public f32] sy{1.0}; [public f32] sz{1.0}
+  [public F32x4] qMinX0{F32x4{255.0, 255.0, 255.0, 255.0}}; [public F32x4] qMinX1{F32x4{255.0, 255.0, 255.0, 255.0}}
+  [public F32x4] qMaxX0{F32x4{-1.0, -1.0, -1.0, -1.0}}; [public F32x4] qMaxX1{F32x4{-1.0, -1.0, -1.0, -1.0}}
+  [public F32x4] qMinY0{F32x4{255.0, 255.0, 255.0, 255.0}}; [public F32x4] qMinY1{F32x4{255.0, 255.0, 255.0, 255.0}}
+  [public F32x4] qMaxY0{F32x4{-1.0, -1.0, -1.0, -1.0}}; [public F32x4] qMaxY1{F32x4{-1.0, -1.0, -1.0, -1.0}}
+  [public F32x4] qMinZ0{F32x4{255.0, 255.0, 255.0, 255.0}}; [public F32x4] qMinZ1{F32x4{255.0, 255.0, 255.0, 255.0}}
+  [public F32x4] qMaxZ0{F32x4{-1.0, -1.0, -1.0, -1.0}}; [public F32x4] qMaxZ1{F32x4{-1.0, -1.0, -1.0, -1.0}}
+  [public I32x4] childIdx0{I32x4{-1, -1, -1, -1}}; [public I32x4] childIdx1{I32x4{-1, -1, -1, -1}}
+  [public I32x4] childCount0{I32x4{-1, -1, -1, -1}}; [public I32x4] childCount1{I32x4{-1, -1, -1, -1}}
+}
+
+[private return<f32> effects(none)]
+quant_scale_axis([f32] minVal, [f32] maxVal) {
+  [f32] extent{/std/math/max(0.0, maxVal - minVal)}
+  [f32 mut] s{pow2_ceil_f32(extent / 254.0)}
+  for([i32 mut] i{0}; i < 8; ++i) {
+    if(minVal + 255.0 * s >= maxVal) { return(s) }
+    s = s * 2.0
+  }
+  return(s)
+}
+
+[private return<f32> effects(none)]
+quant_min([f32] val, [f32] origin, [f32] scale) {
+  return(clamp_f32(/std/math/floor((val - origin) / scale), 0.0, 255.0))
+}
+
+[private return<f32> effects(none)]
+quant_max([f32] val, [f32] origin, [f32] scale) {
+  return(clamp_f32(/std/math/ceil((val - origin) / scale), 0.0, 255.0))
+}
+
+// --- Pure F32x4/I32x4 lane helpers (run on both -O0 VM and native backends) ---
+
+[private return<F32x4> effects(none)]
+f4_splat([f32] v) { return(F32x4{v, v, v, v}) }
+
+[private return<F32x4> effects(none)]
+f4_add([F32x4] a, [F32x4] b) { return(F32x4{a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w}) }
+
+[private return<F32x4> effects(none)]
+f4_mul([F32x4] a, [F32x4] b) { return(F32x4{a.x * b.x, a.y * b.y, a.z * b.z, a.w * b.w}) }
+
+[private return<F32x4> effects(none)]
+f4_min([F32x4] a, [F32x4] b) {
+  return(F32x4{/std/math/min(a.x, b.x), /std/math/min(a.y, b.y), /std/math/min(a.z, b.z), /std/math/min(a.w, b.w)})
+}
+
+[private return<F32x4> effects(none)]
+f4_max([F32x4] a, [F32x4] b) {
+  return(F32x4{/std/math/max(a.x, b.x), /std/math/max(a.y, b.y), /std/math/max(a.z, b.z), /std/math/max(a.w, b.w)})
+}
+
+[private return<f32> effects(none)]
+f4_get([F32x4] v, [i32] lane) {
+  if(lane == 0) { return(v.x) }
+  if(lane == 1) { return(v.y) }
+  if(lane == 2) { return(v.z) }
+  return(v.w)
+}
+
+[private return<F32x4> effects(none)]
+f4_set([F32x4] v, [i32] lane, [f32] val) {
+  if(lane == 0) { return(F32x4{val, v.y, v.z, v.w}) }
+  if(lane == 1) { return(F32x4{v.x, val, v.z, v.w}) }
+  if(lane == 2) { return(F32x4{v.x, v.y, val, v.w}) }
+  return(F32x4{v.x, v.y, v.z, val})
+}
+
+[private return<I32x4> effects(none)]
+i32x4_set([I32x4] v, [i32] lane, [i32] val) {
+  if(lane == 0) { return(I32x4{val, v.y, v.z, v.w}) }
+  if(lane == 1) { return(I32x4{v.x, val, v.z, v.w}) }
+  if(lane == 2) { return(I32x4{v.x, v.y, val, v.w}) }
+  return(I32x4{v.x, v.y, v.z, val})
+}
+
+[private return<i32> effects(none)]
+i32x4_get([I32x4] v, [i32] lane) {
+  if(lane == 0) { return(v.x) }
+  if(lane == 1) { return(v.y) }
+  if(lane == 2) { return(v.z) }
+  return(v.w)
+}
+
+[private return<i32> effects(heap_alloc)]
+collapse_bvh2_to_cwbvh([Bvh2BuildResult] bvh2, [i32] bvh2NodeId, [vector<CWBVHNode> mut] outNodes, [vector<i32> mut] outPrims) {
+  [i32] outIdx{outNodes.count()}
+  outNodes.push(CWBVHNode{})
+
+  [vector<i32> mut] work{vector<i32>()}
+  if(bvh2.nodes[bvh2NodeId].isLeaf) {
+    work.push(bvh2NodeId)
+  } else {
+    work.push(bvh2.nodes[bvh2NodeId].left)
+    work.push(bvh2.nodes[bvh2NodeId].right)
+    // Greedily expand the largest-surface-area internal child until up to 8 children.
+    [bool mut] canExpand{true}
+    while(work.count() < 8 && canExpand) {
+      [i32 mut] bestSlot{-1}
+      [f32 mut] bestArea{-1.0}
+      for([i32 mut] i{0}; i < work.count(); ++i) {
+        [Bvh2Node] wn{bvh2.nodes[work[i]]}
+        if(!wn.isLeaf) {
+          [f32] area{aabb_surface_area(wn.bounds)}
+          if(area > bestArea) {
+            bestArea = area
+            bestSlot = i
+          }
+        }
+      }
+      if(bestSlot < 0) {
+        canExpand = false
+      } else {
+        [Bvh2Node] splitNode{bvh2.nodes[work[bestSlot]]}
+        work[bestSlot] = splitNode.left
+        work.push(splitNode.right)
+      }
+    }
+  }
+
+  [AABB] parentBounds{bvh2.nodes[bvh2NodeId].bounds}
+  [f32] ox{parentBounds.minPt.x}
+  [f32] oy{parentBounds.minPt.y}
+  [f32] oz{parentBounds.minPt.z}
+  [f32] sx{quant_scale_axis(ox, parentBounds.maxPt.x)}
+  [f32] sy{quant_scale_axis(oy, parentBounds.maxPt.y)}
+  [f32] sz{quant_scale_axis(oz, parentBounds.maxPt.z)}
+
+  [CWBVHNode mut] node{CWBVHNode{[ox] ox, [oy] oy, [oz] oz, [sx] sx, [sy] sy, [sz] sz}}
+  for([i32 mut] c{0}; c < work.count(); ++c) {
+    [Bvh2Node] cn{bvh2.nodes[work[c]]}
+    [f32] qx0{quant_min(cn.bounds.minPt.x, ox, sx)}
+    [f32] qx1{quant_max(cn.bounds.maxPt.x, ox, sx)}
+    [f32] qy0{quant_min(cn.bounds.minPt.y, oy, sy)}
+    [f32] qy1{quant_max(cn.bounds.maxPt.y, oy, sy)}
+    [f32] qz0{quant_min(cn.bounds.minPt.z, oz, sz)}
+    [f32] qz1{quant_max(cn.bounds.maxPt.z, oz, sz)}
+
+    [i32 mut] cIdx{0}
+    [i32 mut] cCnt{0}
+    if(cn.isLeaf) {
+      cIdx = outPrims.count()
+      outPrims.push(cn.primIndex)
+      cCnt = 1
+    } else {
+      cIdx = collapse_bvh2_to_cwbvh(bvh2, work[c], outNodes, outPrims)
+      cCnt = 0
+    }
+
+    if(c < 4) {
+      node.qMinX0 = f4_set(node.qMinX0, c, qx0); node.qMaxX0 = f4_set(node.qMaxX0, c, qx1)
+      node.qMinY0 = f4_set(node.qMinY0, c, qy0); node.qMaxY0 = f4_set(node.qMaxY0, c, qy1)
+      node.qMinZ0 = f4_set(node.qMinZ0, c, qz0); node.qMaxZ0 = f4_set(node.qMaxZ0, c, qz1)
+      node.childIdx0 = i32x4_set(node.childIdx0, c, cIdx); node.childCount0 = i32x4_set(node.childCount0, c, cCnt)
+    } else {
+      [i32] lane{c - 4}
+      node.qMinX1 = f4_set(node.qMinX1, lane, qx0); node.qMaxX1 = f4_set(node.qMaxX1, lane, qx1)
+      node.qMinY1 = f4_set(node.qMinY1, lane, qy0); node.qMaxY1 = f4_set(node.qMaxY1, lane, qy1)
+      node.qMinZ1 = f4_set(node.qMinZ1, lane, qz0); node.qMaxZ1 = f4_set(node.qMaxZ1, lane, qz1)
+      node.childIdx1 = i32x4_set(node.childIdx1, lane, cIdx); node.childCount1 = i32x4_set(node.childCount1, lane, cCnt)
+    }
+  }
+  outNodes[outIdx] = node
+  return(outIdx)
+}
+
+// --- Vectorized F32x4 8-child slab intersection ---
+
+[private struct]
+ChildHitList() {
+  [public i32] count{0}
+  [public I32x4] idx0{I32x4{0, 0, 0, 0}}; [public I32x4] idx1{I32x4{0, 0, 0, 0}}
+  [public I32x4] cnt0{I32x4{-1, -1, -1, -1}}; [public I32x4] cnt1{I32x4{-1, -1, -1, -1}}
+  [public F32x4] t0{F32x4{1.0e30, 1.0e30, 1.0e30, 1.0e30}}; [public F32x4] t1{F32x4{1.0e30, 1.0e30, 1.0e30, 1.0e30}}
+}
+
+[private return<i32> effects(none)]
+chl_idx([ChildHitList] l, [i32] i) {
+  if(i < 4) { return(i32x4_get(l.idx0, i)) }
+  return(i32x4_get(l.idx1, i - 4))
+}
+
+[private return<i32> effects(none)]
+chl_cnt([ChildHitList] l, [i32] i) {
+  if(i < 4) { return(i32x4_get(l.cnt0, i)) }
+  return(i32x4_get(l.cnt1, i - 4))
+}
+
+[private return<f32> effects(none)]
+chl_t([ChildHitList] l, [i32] i) {
+  if(i < 4) { return(f4_get(l.t0, i)) }
+  return(f4_get(l.t1, i - 4))
+}
+
+[private return<void> effects(none)]
+chl_set([ChildHitList mut] l, [i32] i, [i32] idx, [i32] cnt, [f32] t) {
+  if(i < 4) {
+    l.idx0 = i32x4_set(l.idx0, i, idx); l.cnt0 = i32x4_set(l.cnt0, i, cnt); l.t0 = f4_set(l.t0, i, t)
+  } else {
+    [i32] lane{i - 4}
+    l.idx1 = i32x4_set(l.idx1, lane, idx); l.cnt1 = i32x4_set(l.cnt1, lane, cnt); l.t1 = f4_set(l.t1, lane, t)
+  }
+}
+
+[private return<void> effects(none)]
+chl_push_sorted([ChildHitList mut] l, [i32] idx, [i32] cnt, [f32] t) {
+  [i32 mut] pos{l.count}
+  while(pos > 0 && chl_t(l, pos - 1) > t) {
+    chl_set(l, pos, chl_idx(l, pos - 1), chl_cnt(l, pos - 1), chl_t(l, pos - 1))
+    pos = pos - 1
+  }
+  chl_set(l, pos, idx, cnt, t)
+  l.count = l.count + 1
+}
+
+[private return<ChildHitList> effects(none)]
+intersect_cwbvh_node_simd([CWBVHNode] node, [Vec3] origin, [Vec3] invDir, [f32] tMin, [f32] tMax) {
+  [F32x4] sInvX{f4_splat(node.sx * invDir.x)}
+  [F32x4] sInvY{f4_splat(node.sy * invDir.y)}
+  [F32x4] sInvZ{f4_splat(node.sz * invDir.z)}
+  [F32x4] sOx{f4_splat((node.ox - origin.x) * invDir.x)}
+  [F32x4] sOy{f4_splat((node.oy - origin.y) * invDir.y)}
+  [F32x4] sOz{f4_splat((node.oz - origin.z) * invDir.z)}
+  [F32x4] vMin{f4_splat(tMin)}
+  [F32x4] vMax{f4_splat(tMax)}
+  [F32x4] vEps{f4_splat(1.0e-5)}
+
+  // Lanes 0..3 (Ize 2013 robust BVH slab margin avoids 1-ULP corner misses)
+  [F32x4] tx0a{f4_add(f4_mul(node.qMinX0, sInvX), sOx)}
+  [F32x4] tx1a{f4_add(f4_mul(node.qMaxX0, sInvX), sOx)}
+  [F32x4] ty0a{f4_add(f4_mul(node.qMinY0, sInvY), sOy)}
+  [F32x4] ty1a{f4_add(f4_mul(node.qMaxY0, sInvY), sOy)}
+  [F32x4] tz0a{f4_add(f4_mul(node.qMinZ0, sInvZ), sOz)}
+  [F32x4] tz1a{f4_add(f4_mul(node.qMaxZ0, sInvZ), sOz)}
+  [F32x4] nearA{f4_max(f4_max(f4_min(tx0a, tx1a), f4_min(ty0a, ty1a)), f4_max(f4_min(tz0a, tz1a), vMin))}
+  [F32x4] farRawA{f4_min(f4_min(f4_max(tx0a, tx1a), f4_max(ty0a, ty1a)), f4_min(f4_max(tz0a, tz1a), vMax))}
+  [F32x4] farA{f4_add(farRawA, f4_max(f4_mul(farRawA, vEps), vEps))}
+
+  // Lanes 4..7
+  [F32x4] tx0b{f4_add(f4_mul(node.qMinX1, sInvX), sOx)}
+  [F32x4] tx1b{f4_add(f4_mul(node.qMaxX1, sInvX), sOx)}
+  [F32x4] ty0b{f4_add(f4_mul(node.qMinY1, sInvY), sOy)}
+  [F32x4] ty1b{f4_add(f4_mul(node.qMaxY1, sInvY), sOy)}
+  [F32x4] tz0b{f4_add(f4_mul(node.qMinZ1, sInvZ), sOz)}
+  [F32x4] tz1b{f4_add(f4_mul(node.qMaxZ1, sInvZ), sOz)}
+  [F32x4] nearB{f4_max(f4_max(f4_min(tx0b, tx1b), f4_min(ty0b, ty1b)), f4_max(f4_min(tz0b, tz1b), vMin))}
+  [F32x4] farRawB{f4_min(f4_min(f4_max(tx0b, tx1b), f4_max(ty0b, ty1b)), f4_min(f4_max(tz0b, tz1b), vMax))}
+  [F32x4] farB{f4_add(farRawB, f4_max(f4_mul(farRawB, vEps), vEps))}
+
+  [ChildHitList mut] list{ChildHitList{}}
+  for([i32 mut] lane{0}; lane < 4; ++lane) {
+    [i32] cntA{i32x4_get(node.childCount0, lane)}
+    if(cntA >= 0 && f4_get(nearA, lane) <= f4_get(farA, lane)) {
+      chl_push_sorted(list, i32x4_get(node.childIdx0, lane), cntA, f4_get(nearA, lane))
+    }
+    [i32] cntB{i32x4_get(node.childCount1, lane)}
+    if(cntB >= 0 && f4_get(nearB, lane) <= f4_get(farB, lane)) {
+      chl_push_sorted(list, i32x4_get(node.childIdx1, lane), cntB, f4_get(nearB, lane))
+    }
+  }
+  return(list)
+}
+
+// --- Bottom-Level Acceleration Structure (CwbvhBlas) ---
+
+[public struct]
+CwbvhBlas() {
+  [public vector<RenderTri>] tris{vector<RenderTri>()}
+  [public vector<i32>] primIndices{vector<i32>()}
+  [public vector<CWBVHNode>] nodes{vector<CWBVHNode>()}
+  [public AABB] bounds{aabb_empty()}
+}
+
+[public return<CwbvhBlas> effects(heap_alloc)]
+cwbvh_blas_build([vector<RenderTri>] tris) {
+  [CwbvhBlas mut] blas{CwbvhBlas{[tris] tris}}
+  [i32] n{tris.count()}
+  if(n == 0) { return(blas) }
+
+  [vector<AABB> mut] boxes{vector<AABB>()}
+  [AABB mut] rootBounds{aabb_empty()}
+  for([i32 mut] i{0}; i < n; ++i) {
+    [AABB] tb{tri_bounds(tris[i])}
+    boxes.push(tb)
+    rootBounds = aabb_expand_box(rootBounds, tb)
+  }
+  blas.bounds = rootBounds
+
+  [Bvh2BuildResult] bvh2{build_hploc_bvh2(boxes)}
+  if(bvh2.root >= 0) {
+    collapse_bvh2_to_cwbvh(bvh2, bvh2.root, blas.nodes, blas.primIndices)
+  }
+  return(blas)
+}
+
+[public return<RayHit> effects(heap_alloc)]
+cwbvh_blas_intersect_closest([CwbvhBlas] blas, [Ray] ray, [f32] tMin, [f32] tMax, [i32] instanceId) {
+  [RayHit mut] best{RayHit{[t] tMax}}
+  if(blas.nodes.count() == 0) { return(best) }
+
+  [Vec3] invDir{Vec3{safe_inv_dir(ray.dir.x), safe_inv_dir(ray.dir.y), safe_inv_dir(ray.dir.z)}}
+  [vector<i32> mut] stack{vector<i32>()}
+  [vector<f32> mut] stackT{vector<f32>()}
+  stack.push(0)
+  stackT.push(tMin)
+
+  while(stack.count() > 0) {
+    [i32] topIdx{stack.count() - 1}
+    [i32] nodeIdx{stack[topIdx]}
+    [f32] nodeT{stackT[topIdx]}
+    stack.pop()
+    stackT.pop()
+    if(nodeT <= best.t) {
+      [ChildHitList] hits{intersect_cwbvh_node_simd(blas.nodes[nodeIdx], ray.origin, invDir, tMin, best.t)}
+      // Process leaves immediately and push internal children back-to-front so nearest is popped first.
+      for([i32 mut] i{hits.count - 1}; i >= 0; --i) {
+        [i32] cnt{chl_cnt(hits, i)}
+        [i32] idx{chl_idx(hits, i)}
+        [f32] ct{chl_t(hits, i)}
+        if(ct <= best.t) {
+          if(cnt > 0) {
+            for([i32 mut] k{0}; k < cnt; ++k) {
+              [RenderTri] tri{blas.tris[blas.primIndices[idx + k]]}
+              [TriHit] th{intersect_tri_watertight(ray, tMin, best.t, tri.v0, tri.v1, tri.v2)}
+              if(th.hit && th.t <= best.t) {
+                best = make_tri_ray_hit(ray, tri, th, instanceId)
+              }
+            }
+          } else {
+            stack.push(idx)
+            stackT.push(ct)
+          }
+        }
+      }
+    }
+  }
+  return(best)
+}
+
+[public return<bool> effects(heap_alloc)]
+cwbvh_blas_intersect_any([CwbvhBlas] blas, [Ray] ray, [f32] tMin, [f32] tMax) {
+  if(blas.nodes.count() == 0) { return(false) }
+
+  [Vec3] invDir{Vec3{safe_inv_dir(ray.dir.x), safe_inv_dir(ray.dir.y), safe_inv_dir(ray.dir.z)}}
+  [vector<i32> mut] stack{vector<i32>()}
+  stack.push(0)
+
+  while(stack.count() > 0) {
+    [i32] nodeIdx{stack[stack.count() - 1]}
+    stack.pop()
+
+    [ChildHitList] hits{intersect_cwbvh_node_simd(blas.nodes[nodeIdx], ray.origin, invDir, tMin, tMax)}
+    for([i32 mut] i{hits.count - 1}; i >= 0; --i) {
+      [i32] cnt{chl_cnt(hits, i)}
+      [i32] idx{chl_idx(hits, i)}
+      if(cnt > 0) {
+        for([i32 mut] k{0}; k < cnt; ++k) {
+          [RenderTri] tri{blas.tris[blas.primIndices[idx + k]]}
+          [TriHit] th{intersect_tri_watertight(ray, tMin, tMax, tri.v0, tri.v1, tri.v2)}
+          if(th.hit) { return(true) }
+        }
+      } else {
+        stack.push(idx)
+      }
+    }
+  }
+  return(false)
+}
+
+// --- Top-Level Acceleration Structure (CwbvhTlas) ---
+
+[public struct]
+TlasInstance() {
+  [public i32] blasIndex{0}
+  [public i32] instanceId{0}
+  [public Mat4] objectToWorld{mat4_identity()}
+  [public Mat4] worldToObject{mat4_identity()}
+  [public AABB] worldBounds{aabb_empty()}
+}
+
+[public return<TlasInstance> effects(none)]
+tlas_instance_new([i32] blasIndex, [i32] instanceId, [Mat4] objectToWorld, [AABB] localBounds) {
+  [Mat4] w2o{mat4_inverse(objectToWorld)}
+  return(TlasInstance{[blasIndex] blasIndex, [instanceId] instanceId, [objectToWorld] objectToWorld, [worldToObject] w2o, [worldBounds] transform_aabb(objectToWorld, localBounds)})
+}
+
+[public struct]
+CwbvhTlas() {
+  [public vector<CwbvhBlas>] blases{vector<CwbvhBlas>()}
+  [public vector<TlasInstance>] instances{vector<TlasInstance>()}
+  [public vector<i32>] instIndices{vector<i32>()}
+  [public vector<CWBVHNode>] nodes{vector<CWBVHNode>()}
+  [public AABB] bounds{aabb_empty()}
+}
+
+[public return<CwbvhTlas> effects(heap_alloc)]
+cwbvh_tlas_build([vector<CwbvhBlas>] blases, [vector<TlasInstance>] instances) {
+  [CwbvhTlas mut] tlas{CwbvhTlas{[blases] blases, [instances] instances}}
+  [i32] n{instances.count()}
+  if(n == 0) { return(tlas) }
+
+  [vector<AABB> mut] boxes{vector<AABB>()}
+  [AABB mut] rootBounds{aabb_empty()}
+  for([i32 mut] i{0}; i < n; ++i) {
+    [AABB] ib{instances[i].worldBounds}
+    boxes.push(ib)
+    rootBounds = aabb_expand_box(rootBounds, ib)
+  }
+  tlas.bounds = rootBounds
+
+  [Bvh2BuildResult] bvh2{build_hploc_bvh2(boxes)}
+  if(bvh2.root >= 0) {
+    collapse_bvh2_to_cwbvh(bvh2, bvh2.root, tlas.nodes, tlas.instIndices)
+  }
+  return(tlas)
+}
+
+[public return<RayHit> effects(heap_alloc)]
+cwbvh_tlas_intersect_closest([CwbvhTlas] tlas, [Ray] ray, [f32] tMin, [f32] tMax) {
+  [RayHit mut] best{RayHit{[t] tMax}}
+  if(tlas.nodes.count() == 0) { return(best) }
+
+  [Vec3] invDir{Vec3{safe_inv_dir(ray.dir.x), safe_inv_dir(ray.dir.y), safe_inv_dir(ray.dir.z)}}
+  [vector<i32> mut] stack{vector<i32>()}
+  [vector<f32> mut] stackT{vector<f32>()}
+  stack.push(0)
+  stackT.push(tMin)
+
+  while(stack.count() > 0) {
+    [i32] topIdx{stack.count() - 1}
+    [i32] nodeIdx{stack[topIdx]}
+    [f32] nodeT{stackT[topIdx]}
+    stack.pop()
+    stackT.pop()
+    if(nodeT <= best.t) {
+      [ChildHitList] hits{intersect_cwbvh_node_simd(tlas.nodes[nodeIdx], ray.origin, invDir, tMin, best.t)}
+      for([i32 mut] i{hits.count - 1}; i >= 0; --i) {
+        [i32] cnt{chl_cnt(hits, i)}
+        [i32] idx{chl_idx(hits, i)}
+        [f32] ct{chl_t(hits, i)}
+        if(ct <= best.t) {
+          if(cnt > 0) {
+            for([i32 mut] k{0}; k < cnt; ++k) {
+              [TlasInstance] inst{tlas.instances[tlas.instIndices[idx + k]]}
+              // Do NOT normalize localDir so t in local space equals t in world space.
+              [Vec3] localOrigin{mat4_transform_point(inst.worldToObject, ray.origin)}
+              [Vec3] localDir{mat4_transform_dir(inst.worldToObject, ray.dir)}
+              [Ray] localRay{Ray{[origin] localOrigin, [dir] localDir}}
+              [RayHit] lh{cwbvh_blas_intersect_closest(tlas.blases[inst.blasIndex], localRay, tMin, best.t, inst.instanceId)}
+              if(lh.hit && lh.t <= best.t) {
+                [Mat4] nrmMat{mat4_transpose(inst.worldToObject)}
+                best = RayHit{
+                  [hit] true, [t] lh.t, [baryU] lh.baryU, [baryV] lh.baryV,
+                  [primId] lh.primId, [instanceId] inst.instanceId, [materialId] lh.materialId,
+                  [p] mat4_transform_point(inst.objectToWorld, lh.p),
+                  [ng] vec3_normalize(mat4_transform_dir(nrmMat, lh.ng)),
+                  [ns] vec3_normalize(mat4_transform_dir(nrmMat, lh.ns)),
+                  [uv] lh.uv
+                }
+              }
+            }
+          } else {
+            stack.push(idx)
+            stackT.push(ct)
+          }
+        }
+      }
+    }
+  }
+  return(best)
+}
+
+[public return<bool> effects(heap_alloc)]
+cwbvh_tlas_intersect_any([CwbvhTlas] tlas, [Ray] ray, [f32] tMin, [f32] tMax) {
+  if(tlas.nodes.count() == 0) { return(false) }
+
+  [Vec3] invDir{Vec3{safe_inv_dir(ray.dir.x), safe_inv_dir(ray.dir.y), safe_inv_dir(ray.dir.z)}}
+  [vector<i32> mut] stack{vector<i32>()}
+  stack.push(0)
+
+  while(stack.count() > 0) {
+    [i32] nodeIdx{stack[stack.count() - 1]}
+    stack.pop()
+
+    [ChildHitList] hits{intersect_cwbvh_node_simd(tlas.nodes[nodeIdx], ray.origin, invDir, tMin, tMax)}
+    for([i32 mut] i{hits.count - 1}; i >= 0; --i) {
+      [i32] cnt{chl_cnt(hits, i)}
+      [i32] idx{chl_idx(hits, i)}
+      if(cnt > 0) {
+        for([i32 mut] k{0}; k < cnt; ++k) {
+          [TlasInstance] inst{tlas.instances[tlas.instIndices[idx + k]]}
+          [Vec3] localOrigin{mat4_transform_point(inst.worldToObject, ray.origin)}
+          [Vec3] localDir{mat4_transform_dir(inst.worldToObject, ray.dir)}
+          [Ray] localRay{Ray{[origin] localOrigin, [dir] localDir}}
+          if(cwbvh_blas_intersect_any(tlas.blases[inst.blasIndex], localRay, tMin, tMax)) {
+            return(true)
+          }
+        }
+      } else {
+        stack.push(idx)
+      }
+    }
+  }
+  return(false)
+}

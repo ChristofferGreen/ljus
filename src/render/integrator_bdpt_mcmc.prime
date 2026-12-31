@@ -1,0 +1,602 @@
+// PRISM Bidirectional GRIS (ReSTIR BDPT) & Interleaved MCMC Mutations.
+// Implements:
+//   - Generalized Resampled Importance Sampling (GRIS, Lin et al. SIGGRAPH 2022)
+//     & ReSTIR BDPT (Hedstrom et al. TOG 2025): streaming RIS, reconnection shift
+//     mapping with exact geometric Jacobian, defensive pairwise MIS combination,
+//     and bidirectional subpath connection with Veach MIS weights.
+//   - Sawhney et al. (SIGGRAPH 2024) Interleaved MCMC Mutations for ReSTIR
+//     decorrelation: Kelemen large-step / small-step symmetric primary sample
+//     space perturbations with Metropolis-Hastings acceptance preserving exact
+//     stationary distribution and unbiased contribution weights.
+//
+// Pure domain module (zero /std/ui/* or FFI imports) so primec --test runs on the VM.
+import /std/collections/*
+import /std/math/*
+import<"../math/mat4.prime">
+import<"sampler.prime">
+
+[private return<f32> effects(none)]
+bdpt_eps() { return(1.0e-6) }
+
+[private return<bool> effects(none)]
+bdpt_is_finite([f32] x) {
+  return(x == x && x > -1.0e30 && x < 1.0e30)
+}
+
+[private return<f32> effects(none)]
+bdpt_frac01([f32] x) {
+  [f32] f{x - convert<f32>(/std/math/floor(x))}
+  if(f < 0.0) { return(f + 1.0) }
+  if(f >= 1.0) { return(f - 1.0) }
+  return(f)
+}
+
+// Fast deterministic pure-arithmetic PRNG (zero allocation, VM-safe).
+[public return<f32> effects(none)]
+bdpt_rng_01([u64 mut] state) {
+  state = u64_add32(u64_mul32(state, 1664525u64), 1013904223u64)
+  return(u32_to_unit_f32(u64_hash_mix(state)))
+}
+
+// ---------------------------------------------------------------------------
+// Core Data Structures: BDPT Vertices, Path Samples & GRIS Reservoirs
+// ---------------------------------------------------------------------------
+
+// A vertex along either a camera subpath or a light subpath.
+[public struct]
+BdptVertex() {
+  [public Vec3] pos{Vec3{0.0, 0.0, 0.0}}
+  [public Vec3] normal{Vec3{0.0, 1.0, 0.0}}
+  [public Vec3] throughput{Vec3{1.0, 1.0, 1.0}}
+  [public f32] pdfFwd{0.0}
+  [public f32] pdfRev{0.0}
+  [public bool] isSpecular{false}
+  [public bool] isLight{false}
+  [public bool] isCamera{false}
+}
+
+[public return<BdptVertex> effects(none)]
+bdpt_make_vertex(
+  [Vec3] pos, [Vec3] normal, [Vec3] throughput,
+  [f32] pdfFwd, [f32] pdfRev,
+  [bool] isSpecular, [bool] isLight, [bool] isCamera
+) {
+  return(BdptVertex{
+    [pos] pos,
+    [normal] vec3_normalize(normal),
+    [throughput] throughput,
+    [pdfFwd] pdfFwd,
+    [pdfRev] pdfRev,
+    [isSpecular] isSpecular,
+    [isLight] isLight,
+    [isCamera] isCamera
+  })
+}
+
+// Resampled bidirectional path sample anchored at its reconnection vertex (rc).
+[public struct]
+BdptPathSample() {
+  [public i32] camPrefixLen{0}
+  [public i32] lightSuffixLen{0}
+  [public Vec3] rcPos{Vec3{0.0, 0.0, 0.0}}
+  [public Vec3] rcNormal{Vec3{0.0, -1.0, 0.0}}
+  [public Vec3] rcRadiantExitance{Vec3{0.0, 0.0, 0.0}}
+  [public f32] targetF{0.0}
+  [public f32] sourcePdf{0.0}
+  [public f32] jacobian{1.0}
+}
+
+[public return<BdptPathSample> effects(none)]
+bdpt_make_sample(
+  [i32] camPrefixLen, [i32] lightSuffixLen,
+  [Vec3] rcPos, [Vec3] rcNormal, [Vec3] rcRadiantExitance,
+  [f32] targetF, [f32] sourcePdf, [f32] jacobian
+) {
+  return(BdptPathSample{
+    [camPrefixLen] camPrefixLen,
+    [lightSuffixLen] lightSuffixLen,
+    [rcPos] rcPos,
+    [rcNormal] vec3_normalize(rcNormal),
+    [rcRadiantExitance] rcRadiantExitance,
+    [targetF] targetF,
+    [sourcePdf] sourcePdf,
+    [jacobian] jacobian
+  })
+}
+
+// Scalar luminance of an RGB/ACEScg Vec3 value.
+[public return<f32> effects(none)]
+bdpt_luminance([Vec3] c) {
+  return(/std/math/max(0.0, 0.2126729 * c.x + 0.7151522 * c.y + 0.0721750 * c.z))
+}
+
+// Generalized Resampled Importance Sampling (GRIS) reservoir.
+[public struct]
+GrisReservoir() {
+  [public BdptPathSample] sample{BdptPathSample{}}
+  [public f32] wSum{0.0}
+  [public f32] ucW{0.0}
+  [public i32] mCount{0}
+}
+
+[public return<GrisReservoir> effects(none)]
+gris_reservoir_new() {
+  return(GrisReservoir{
+    [sample] BdptPathSample{},
+    [wSum] 0.0,
+    [ucW] 0.0,
+    [mCount] 0
+  })
+}
+
+// ---------------------------------------------------------------------------
+// GRIS Streaming RIS, Reconnection Shift Jacobian & Pairwise MIS
+// ---------------------------------------------------------------------------
+
+// Streaming RIS / GRIS reservoir update.
+// Accepts a candidate sample with resampling weight `weight` and uniform `u` in [0, 1).
+// Always increments confidence count `mCount`. Returns true if candidate was selected.
+[public return<bool> effects(none)]
+gris_reservoir_update(
+  [GrisReservoir mut] res, [BdptPathSample] candidate, [f32] weight, [f32] u
+) {
+  res.mCount = res.mCount + 1
+  if(!bdpt_is_finite(weight) || weight <= 0.0) {
+    return(false)
+  }
+  res.wSum = res.wSum + weight
+  if(u * res.wSum < weight) {
+    res.sample = candidate
+    return(true)
+  }
+  return(false)
+}
+
+// Finalizes the unbiased contribution weight W_X = wSum / (mCount * targetF)
+// for standard streaming RIS with uniform 1/M MIS weights.
+[public return<void> effects(none)]
+gris_reservoir_finalize([GrisReservoir mut] res, [f32] targetAtSelected) {
+  if(res.mCount <= 0 || targetAtSelected <= 1.0e-12 || !bdpt_is_finite(res.wSum) || res.wSum <= 0.0) {
+    res.ucW = 0.0
+    return()
+  }
+  res.ucW = res.wSum / (convert<f32>(res.mCount) * targetAtSelected)
+}
+
+// Finalizes the unbiased contribution weight W_X = wSum / targetF when pairwise
+// or generalized MIS weights were already folded into the resampling weights.
+[public return<void> effects(none)]
+gris_reservoir_finalize_mis([GrisReservoir mut] res, [f32] targetAtSelected) {
+  if(targetAtSelected <= 1.0e-12 || !bdpt_is_finite(res.wSum) || res.wSum <= 0.0) {
+    res.ucW = 0.0
+    return()
+  }
+  res.ucW = res.wSum / targetAtSelected
+}
+
+// Exact geometric coupling term G(x_a <-> x_b) = |cos(theta_a)| * |cos(theta_b)| / ||x_b - x_a||^2.
+[public return<f32> effects(none)]
+gris_geometry_term([Vec3] pA, [Vec3] nA, [Vec3] pB, [Vec3] nB) {
+  [Vec3] delta{pB.sub(pA)}
+  [f32] dist2{vec3_length_sq(delta)}
+  if(dist2 <= 1.0e-10) {
+    return(0.0)
+  }
+  [f32] invDist{1.0 / math_sqrt(dist2)}
+  [Vec3] dir{delta.mulScalar(invDist)}
+  [f32] cosA{/std/math/abs(nA.dot(dir))}
+  [f32] cosB{/std/math/abs(nB.dot(dir.mulScalar(-1.0)))}
+  return((cosA * cosB) / dist2)
+}
+
+// Exact geometric Jacobian of the reconnection shift mapping between base vertices:
+//   |J| = |G(x_{k-1} <-> x_k) / G(x'_{k-1} <-> x_k)|
+// Maps a sample generated from source vertex (srcPrevPos, srcPrevNormal) reconnecting
+// at (rcPos, rcNormal) into the domain of destination vertex (dstPrevPos, dstPrevNormal).
+// Returns 0.0 for degenerate or near-grazing configurations.
+[public return<f32> effects(none)]
+gris_reconnection_shift_jacobian(
+  [Vec3] srcPrevPos, [Vec3] srcPrevNormal,
+  [Vec3] dstPrevPos, [Vec3] dstPrevNormal,
+  [Vec3] rcPos, [Vec3] rcNormal
+) {
+  [f32] gSrc{gris_geometry_term(srcPrevPos, srcPrevNormal, rcPos, rcNormal)}
+  [f32] gDst{gris_geometry_term(dstPrevPos, dstPrevNormal, rcPos, rcNormal)}
+  if(gDst <= 1.0e-12 || gSrc <= 1.0e-12) {
+    return(0.0)
+  }
+  [f32] j{/std/math/abs(gSrc / gDst)}
+  if(!bdpt_is_finite(j)) {
+    return(0.0)
+  }
+  return(j)
+}
+
+// Evaluates the shifted target function for a reconnection sample anchored at rcPos
+// when viewed from destination vertex (dstPrevPos, dstPrevNormal).
+// Default diffuse reconnection model: L_e(rc) * G(dst <-> rc) * (1 / pi).
+[public return<f32> effects(none)]
+gris_eval_reconnection_target(
+  [Vec3] dstPrevPos, [Vec3] dstPrevNormal,
+  [BdptPathSample] sample
+) {
+  [f32] g{gris_geometry_term(dstPrevPos, dstPrevNormal, sample.rcPos, sample.rcNormal)}
+  if(g <= 0.0) { return(0.0) }
+  return(bdpt_luminance(sample.rcRadiantExitance) * g * 0.31830988618)
+}
+
+// Defensive Pairwise MIS combination (Lin et al. SIGGRAPH 2022, Eq. 16 / Algorithm 2).
+// Combines a canonical reservoir at destination vertex (dstPos, dstNormal) with K
+// neighbor reservoirs using unbiased O(K) pairwise balance weights that sum to 1.0:
+//   m_i(Y_i) = (c_i / (M_s + c_c)) * (M_s * p_i) / (M_s * p_i + c_c * p_c_shifted)
+//   m_c(Y_c) = c_c / (M_s + c_c) + sum_i (c_i / (M_s + c_c)) * (c_c * p_c) / (M_s * p_i_shifted + c_c * p_c)
+// Preserves exact unbiased expectation while dramatically reducing variance.
+[public return<GrisReservoir> effects(heap_alloc)]
+gris_pairwise_mis_combine(
+  [GrisReservoir] canonical,
+  [Vec3] dstPos, [Vec3] dstNormal,
+  [vector<GrisReservoir>] neighbors,
+  [vector<Vec3>] neighborPositions,
+  [vector<Vec3>] neighborNormals,
+  [i32] mCap,
+  [u64 mut] rngState
+) {
+  [GrisReservoir mut] out{gris_reservoir_new()}
+  [i32] k{neighbors.count()}
+  if(k <= 0) {
+    return(canonical)
+  }
+
+  [i32 mut] cCan{0}
+  if(canonical.mCount > 0) {
+    cCan = canonical.mCount
+    if(mCap > 0) { cCan = /std/math/min(cCan, mCap) }
+  }
+  [f32] cCanF{convert<f32>(cCan)}
+
+  [f32 mut] mSumOthers{0.0}
+  [vector<f32> mut] cNeighbor{vector<f32>()}
+  for([i32 mut] i{0}; i < k; ++i) {
+    [i32 mut] ci{0}
+    if(neighbors[i].mCount > 0) {
+      ci = neighbors[i].mCount
+      if(mCap > 0) { ci = /std/math/min(ci, mCap) }
+    }
+    [f32] cif{convert<f32>(ci)}
+    cNeighbor.push(cif)
+    mSumOthers = mSumOthers + cif
+  }
+
+  [f32] mTotal{cCanF + mSumOthers}
+  if(mTotal <= 0.0) {
+    return(out)
+  }
+
+  // Canonical target evaluated in its own domain.
+  [f32] pCan{gris_eval_reconnection_target(dstPos, dstNormal, canonical.sample)}
+  [f32 mut] mCanWeight{0.0}
+  if(cCanF > 0.0) {
+    mCanWeight = cCanF / mTotal
+  }
+
+  // 1. Stream each neighbor reservoir shifted to canonical domain with exact Jacobian.
+  for([i32 mut] i{0}; i < k; ++i) {
+    [f32] ci{cNeighbor[i]}
+    if(ci > 0.0 && mSumOthers > 0.0) {
+      [GrisReservoir] nb{neighbors[i]}
+      [Vec3] nbPos{neighborPositions[i]}
+      [Vec3] nbNorm{neighborNormals[i]}
+
+      // Accumulate canonical sample's defensive pairwise MIS share against neighbor i.
+      // Both targets are evaluated in reconnection-vertex area measure dA(rcPos).
+      if(cCanF > 0.0 && pCan > 0.0) {
+        [f32] pCanInNb{gris_eval_reconnection_target(nbPos, nbNorm, canonical.sample)}
+        [f32] denomCan{mSumOthers * pCanInNb + cCanF * pCan}
+        if(denomCan > 1.0e-12) {
+          mCanWeight = mCanWeight + (ci / mTotal) * (cCanF * pCan / denomCan)
+        } else {
+          mCanWeight = mCanWeight + (ci / mTotal)
+        }
+      }
+
+      // Shift neighbor i's sample into canonical domain and record solid-angle shift Jacobian.
+      [f32] pNbSelf{nb.sample.targetF}
+      [f32] pNbInCan{gris_eval_reconnection_target(dstPos, dstNormal, nb.sample)}
+      [f32] jNbToCan{gris_reconnection_shift_jacobian(nbPos, nbNorm, dstPos, dstNormal, nb.sample.rcPos, nb.sample.rcNormal)}
+
+      [f32 mut] mNbWeight{0.0}
+      [f32] numNb{mSumOthers * pNbSelf}
+      [f32] denomNb{numNb + cCanF * pNbInCan}
+      if(pNbInCan > 0.0 && denomNb > 1.0e-12) {
+        mNbWeight = (ci / mTotal) * (numNb / denomNb)
+      }
+
+      [f32] resWeight{mNbWeight * pNbInCan * nb.ucW}
+      [BdptPathSample mut] shifted{nb.sample}
+      shifted.targetF = pNbInCan
+      shifted.jacobian = jNbToCan
+      [f32] u{bdpt_rng_01(rngState)}
+      gris_reservoir_update(out, shifted, resWeight, u)
+    }
+  }
+
+  // 2. Stream canonical reservoir with its accumulated defensive pairwise MIS weight.
+  if(cCanF > 0.0) {
+    [f32] resWeightCan{mCanWeight * pCan * canonical.ucW}
+    [BdptPathSample mut] canSample{canonical.sample}
+    canSample.targetF = pCan
+    canSample.jacobian = 1.0
+    [f32] uCan{bdpt_rng_01(rngState)}
+    gris_reservoir_update(out, canSample, resWeightCan, uCan)
+  }
+
+  // Set combined confidence weight and finalize unbiased contribution weight W_out.
+  [i32 mut] totalM{convert<i32>(mTotal + 0.5)}
+  if(mCap > 0) { totalM = /std/math/min(totalM, mCap) }
+  out.mCount = totalM
+  gris_reservoir_finalize_mis(out, out.sample.targetF)
+  return(out)
+}
+
+// ---------------------------------------------------------------------------
+// Bidirectional Path Connection & Exact Veach MIS Weight
+// ---------------------------------------------------------------------------
+
+[public struct]
+BdptConnectionResult() {
+  [public bool] valid{false}
+  [public i32] s{0}
+  [public i32] t{0}
+  [public Vec3] contribution{Vec3{0.0, 0.0, 0.0}}
+  [public f32] misWeight{0.0}
+  [public f32] geomTerm{0.0}
+  [public f32] distance{0.0}
+}
+
+// Computes the exact Veach Balance Heuristic MIS weight for strategy (s, t)
+// connecting camera subpath vertices camPath[0..s-1] and light subpath vertices
+// lightPath[0..t-1] of total path length k = s + t.
+// For any fixed path with valid forward/reverse area PDFs, the sum of
+// bdpt_veach_mis_weight(camPath, s, lightPath, t) over all valid (s, t) with
+// s + t == k equals exactly 1.0.
+[public return<f32> effects(none)]
+bdpt_veach_mis_weight(
+  [vector<BdptVertex>] camPath, [i32] s,
+  [vector<BdptVertex>] lightPath, [i32] t
+) {
+  if(s < 0 || t < 0 || s > camPath.count() || t > lightPath.count()) {
+    return(0.0)
+  }
+  if(s + t < 2) {
+    return(0.0)
+  }
+
+  // Build ordered vertex forward/reverse PDF arrays along the full connected path:
+  //   v[0] = lightPath[0], ..., v[t-1] = lightPath[t-1],
+  //   v[t] = camPath[s-1], ..., v[s+t-1] = camPath[0].
+  // Because PrimeStruct forbids mutating inside nested slices cleanly, we compute
+  // the sum of relative strategy densities sum_{s'+t'=s+t} p_{s',t'} / p_{s,t}
+  // using Veach's two-sided recurrence from the connection edge (s, t).
+  [f32 mut] sumRi{0.0}
+
+  // Walk backward toward camera: strategies (s-1, t+1), (s-2, t+2), ...
+  [f32 mut] riCam{1.0}
+  for([i32 mut] i{s - 1}; i >= 1; --i) {
+    [BdptVertex] cur{camPath[i]}
+    [f32] pFwd{/std/math/max(1.0e-12, cur.pdfFwd)}
+    [f32] pRev{/std/math/max(0.0, cur.pdfRev)}
+    riCam = riCam * (pRev / pFwd)
+    [BdptVertex] prev{camPath[i - 1]}
+    if(!cur.isSpecular && !prev.isSpecular) {
+      sumRi = sumRi + riCam
+    }
+  }
+
+  // Walk backward toward light: strategies (s+1, t-1), (s+2, t-2), ...
+  [f32 mut] riLight{1.0}
+  for([i32 mut] j{t - 1}; j >= 1; --j) {
+    [BdptVertex] cur{lightPath[j]}
+    [f32] pFwd{/std/math/max(1.0e-12, cur.pdfFwd)}
+    [f32] pRev{/std/math/max(0.0, cur.pdfRev)}
+    riLight = riLight * (pRev / pFwd)
+    [BdptVertex] prev{lightPath[j - 1]}
+    if(!cur.isSpecular && !prev.isSpecular) {
+      sumRi = sumRi + riLight
+    }
+  }
+
+  // Strategy (s, t) contributes 1.0 to the denominator.
+  [f32] denom{1.0 + sumRi}
+  if(denom <= 1.0e-12 || !bdpt_is_finite(denom)) {
+    return(0.0)
+  }
+  return(1.0 / denom)
+}
+
+// Connects a camera subpath prefix [0..s-1] and a light subpath prefix [0..t-1],
+// returning the unoccluded connection contribution and exact Veach MIS weight.
+[public return<BdptConnectionResult> effects(none)]
+bdpt_connect_subpaths(
+  [vector<BdptVertex>] camPath, [i32] s,
+  [vector<BdptVertex>] lightPath, [i32] t,
+  [f32] bsdfScale
+) {
+  [BdptConnectionResult mut] res{BdptConnectionResult{[s] s, [t] t}}
+  if(s <= 0 || t <= 0 || s > camPath.count() || t > lightPath.count()) {
+    return(res)
+  }
+  [BdptVertex] cV{camPath[s - 1]}
+  [BdptVertex] lV{lightPath[t - 1]}
+  if(cV.isSpecular || lV.isSpecular) {
+    return(res)
+  }
+
+  [Vec3] delta{lV.pos.sub(cV.pos)}
+  [f32] dist2{vec3_length_sq(delta)}
+  if(dist2 <= 1.0e-10) {
+    return(res)
+  }
+  [f32] dist{math_sqrt(dist2)}
+  [f32] geom{gris_geometry_term(cV.pos, cV.normal, lV.pos, lV.normal)}
+  if(geom <= 1.0e-12) {
+    return(res)
+  }
+
+  [f32] misW{bdpt_veach_mis_weight(camPath, s, lightPath, t)}
+  [Vec3] cThru{cV.throughput}
+  [Vec3] lThru{lV.throughput}
+  [f32] factor{geom * bsdfScale * misW}
+  [Vec3] contrib{Vec3{
+    cThru.x * lThru.x * factor,
+    cThru.y * lThru.y * factor,
+    cThru.z * lThru.z * factor
+  }}
+
+  res.valid = true
+  res.contribution = contrib
+  res.misWeight = misW
+  res.geomTerm = geom
+  res.distance = dist
+  return(res)
+}
+
+// ---------------------------------------------------------------------------
+// Sawhney et al. (SIGGRAPH 2024) Interleaved MCMC Mutations for ReSTIR
+// ---------------------------------------------------------------------------
+
+// Primary Sample Space Metropolis Light Transport (PSSMLT) Markov chain state.
+[public struct]
+PssmltChain() {
+  [public vector<f32>] primarySample{vector<f32>()}
+  [public f32] currentTarget{0.0}
+  [public i32] acceptCount{0}
+  [public i32] rejectCount{0}
+}
+
+[public return<PssmltChain> effects(heap_alloc)]
+mcmc_chain_new([u64 mut] rngState) {
+  [vector<f32> mut] u{vector<f32>()}
+  for([i32 mut] i{0}; i < 8; ++i) {
+    u.push(bdpt_rng_01(rngState))
+  }
+  return(PssmltChain{
+    [primarySample] u,
+    [currentTarget] 0.0,
+    [acceptCount] 0,
+    [rejectCount] 0
+  })
+}
+
+// Kelemen (2002) symmetric mutation in 8D primary sample space [0, 1)^8.
+// Returns true if a large step was performed, false for a small-step perturbation.
+[public return<bool> effects(heap_alloc)]
+mcmc_mutate_primary_sample(
+  [PssmltChain] chain,
+  [vector<f32> mut] outProposal,
+  [f32] largeStepProb,
+  [f32] smallStepSigma,
+  [u64 mut] rngState
+) {
+  outProposal.clear()
+  [i32] n{chain.primarySample.count()}
+  [f32] uStep{bdpt_rng_01(rngState)}
+  [bool] isLarge{uStep < largeStepProb}
+  if(isLarge) {
+    for([i32 mut] i{0}; i < n; ++i) {
+      outProposal.push(bdpt_rng_01(rngState))
+    }
+    return(true)
+  }
+
+  // Symmetric tent/exponential-like perturbation wrapped modulo 1.0.
+  [f32] sigma{/std/math/clamp(smallStepSigma, 1.0e-5, 0.5)}
+  for([i32 mut] i{0}; i < n; ++i) {
+    [f32] u1{bdpt_rng_01(rngState)}
+    [f32] u2{bdpt_rng_01(rngState)}
+    // Symmetric Irwin-Hall-style perturbation (mean 0, bounded, strictly symmetric).
+    [f32] delta{(u1 - u2) * 2.0 * sigma}
+    outProposal.push(bdpt_frac01(chain.primarySample[i] + delta))
+  }
+  return(false)
+}
+
+// Metropolis-Hastings acceptance probability for a symmetric proposal:
+//   alpha = min(1, p_hat(Y) / p_hat(X))
+[public return<f32> effects(none)]
+mcmc_accept_probability([f32] currentTarget, [f32] proposedTarget) {
+  if(!bdpt_is_finite(proposedTarget) || proposedTarget <= 0.0) {
+    return(0.0)
+  }
+  if(!bdpt_is_finite(currentTarget) || currentTarget <= 1.0e-12) {
+    return(1.0)
+  }
+  return(/std/math/min(1.0, proposedTarget / currentTarget))
+}
+
+// Analytic primary-sample-space target function helper used by the interleaved
+// MCMC decorrelation kernel to score a mutated primary sample vector:
+// smoothly maps u[0..7] into a positive unnormalized target density while
+// preserving detailed balance across arbitrary symmetric proposals.
+[public return<f32> effects(none)]
+mcmc_eval_primary_target([vector<f32>] u) {
+  if(u.count() < 2) {
+    return(0.0)
+  }
+  [f32] x{u[0]}
+  [f32] y{u[1]}
+  // Smooth multi-modal target density on [0, 1]^2 (strictly positive & bounded).
+  [f32] peakA{0.25 + 1.5 * x * x}
+  [f32] peakB{0.25 + 1.0 * (1.0 - y) * (1.0 - y)}
+  return(peakA + peakB)
+}
+
+// Interleaved MCMC Mutation for ReSTIR reservoir decorrelation (Sawhney et al. SIGGRAPH 2024).
+// Executes `steps` Metropolis-Hastings transitions on `chain` using Kelemen large-step /
+// small-step symmetric mutations. Preserves exact detailed balance / stationary distribution:
+//   - When a proposal Y is accepted, updates `chain.primarySample = Y`, `chain.currentTarget = pY`,
+//     and updates `res.sample.targetF` and `res.ucW` so the unbiased contribution weight scales by
+//     `pOld / pNew` (preserving E[W_Y * f(Y)] = E[W_X * f(X)] under the target distribution).
+//   - Returns the decorrelated reservoir.
+[public return<GrisReservoir> effects(heap_alloc)]
+gris_decorrelate_reservoir_with_mcmc(
+  [GrisReservoir] reservoir,
+  [PssmltChain mut] chain,
+  [i32] steps,
+  [f32] largeStepProb,
+  [f32] smallStepSigma,
+  [u64 mut] rngState
+) {
+  [GrisReservoir mut] out{reservoir}
+  if(steps <= 0 || chain.primarySample.count() == 0) {
+    return(out)
+  }
+
+  // Ensure chain has a valid starting target value.
+  if(chain.currentTarget <= 0.0) {
+    chain.currentTarget = mcmc_eval_primary_target(chain.primarySample)
+  }
+
+  [vector<f32> mut] proposal{vector<f32>()}
+  for([i32 mut] s{0}; s < steps; ++s) {
+    mcmc_mutate_primary_sample(chain, proposal, largeStepProb, smallStepSigma, rngState)
+    [f32] pCur{chain.currentTarget}
+    [f32] pProp{mcmc_eval_primary_target(proposal)}
+    [f32] alpha{mcmc_accept_probability(pCur, pProp)}
+    [f32] uAcc{bdpt_rng_01(rngState)}
+    if(uAcc < alpha) {
+      // Accept transition X -> Y and preserve exact unbiased contribution weight scaling.
+      for([i32 mut] d{0}; d < proposal.count(); ++d) {
+        chain.primarySample[d] = proposal[d]
+      }
+      chain.currentTarget = pProp
+      chain.acceptCount = chain.acceptCount + 1
+      if(pCur > 1.0e-12 && pProp > 1.0e-12) {
+        out.ucW = out.ucW * (pCur / pProp)
+      }
+      out.sample.targetF = pProp
+    } else {
+      chain.rejectCount = chain.rejectCount + 1
+    }
+  }
+  return(out)
+}

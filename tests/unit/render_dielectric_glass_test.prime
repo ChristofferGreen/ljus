@@ -1,0 +1,321 @@
+// Unit tests for src/render/bsdf_dielectric.prime
+// (PRISM Physical Glass, Rough Walter BTDF, Turquin Compensation, Nested Dielectrics,
+//  Beer-Lambert Absorption, and Sellmeier Dispersion).
+import /std/test/*
+import /std/math/*
+import /std/simd/*
+import<"../../src/math/mat4.prime">
+import<"../../src/render/spectrum.prime">
+import<"../../src/render/bsdf_dielectric.prime">
+
+[private return<bool> effects(none)]
+near([f32] a, [f32] b, [f32] eps) {
+  return(/std/math/abs(a - b) <= eps)
+}
+
+// Deterministic PCG-style LCG float in [0, 1) for repeatable Monte Carlo furnace tests.
+[private return<f32> effects(none)]
+hash01([i32] idx, [i32] seed) {
+  [i32] x0{idx * 73856093 + seed * 19349663 + 1234567}
+  [i32] x1{x0 - (x0 / 1000003) * 1000003}
+  [i32] pos{if(x1 < 0) { -x1 } else { x1 }}
+  return(convert<f32>(pos) / 1000003.0)
+}
+
+[private return<f32> effects(none)]
+frac01([f32] x) {
+  [f32] f{x - convert<f32>(convert<i32>(x))}
+  if(f < 0.0) { return(f + 1.0) }
+  return(f)
+}
+
+// Van der Corput radical inverse in base 2 for well-distributed furnace sampling.
+[private return<f32> effects(none)]
+vdc_base2([i32] index) {
+  [i32 mut] n{index}
+  [f32 mut] inv{0.5}
+  [f32 mut] r{0.0}
+  for([i32 mut] b{0}; b < 16; ++b) {
+    if(n <= 0) {
+      b = 16
+    } else {
+      [i32] half{n / 2}
+      [i32] bit{n - half * 2}
+      if(bit == 1) {
+        r = r + inv
+      }
+      n = half
+      inv = inv * 0.5
+    }
+  }
+  return(r)
+}
+
+// Runs the spherical dielectric white furnace integral for view direction `wo` and roughness `alpha`.
+[private return<f32> effects(none)]
+run_white_furnace([Vec3] wo, [f32] alpha, [f32] etaI, [f32] etaT, [i32] nSamples, [bool] useComp) {
+  [f32] etaRel{if(wo.z >= 0.0) { etaT / etaI } else { etaI / etaT }}
+  [f32] comp{if(useComp) { dielectric_multi_scatter_compensate(/std/math/abs(wo.z), alpha, etaRel) } else { 1.0 }}
+  [f32 mut] sum{0.0}
+  [f32] invN{1.0 / convert<f32>(nSamples)}
+  for([i32 mut] i{0}; i < nSamples; ++i) {
+    [f32] uLobe{frac01((convert<f32>(i) + 0.5) * invN)}
+    [f32] u1{vdc_base2(i + 1)}
+    [f32] u2{frac01(convert<f32>(i) * 0.6180339887 + hash01(i, 7) * 0.001)}
+    [DielectricSample] s{sample_rough_dielectric(wo, alpha, etaI, etaT, false, TransportMode.importance, comp, uLobe, u1, u2)}
+    if(s.valid && s.pdf > 1.0e-8) {
+      sum = sum + (s.f * /std/math/abs(s.wi.z)) / s.pdf
+    }
+  }
+  return(sum * invN)
+}
+
+[test effects(none)]
+fresnel_normal_grazing_brewster_and_tir() {
+  // Normal incidence: F0 = ((n - 1) / (n + 1))^2
+  [f32] f0Glass{fresnel_dielectric(1.0, 1.5)}
+  [f32] expectedGlass{((1.5 - 1.0) / (1.5 + 1.0)) * ((1.5 - 1.0) / (1.5 + 1.0))}
+  check(near(f0Glass, expectedGlass, 1.0e-5)) // 0.04
+
+  [f32] f0Diamond{fresnel_dielectric(1.0, 2.417)}
+  [f32] expectedDiamond{((2.417 - 1.0) / (2.417 + 1.0)) * ((2.417 - 1.0) / (2.417 + 1.0))}
+  check(near(f0Diamond, expectedDiamond, 1.0e-5))
+
+  // Grazing incidence approaches 1.0
+  check(fresnel_dielectric(0.001, 1.5) > 0.99)
+  check(near(fresnel_dielectric(0.0, 1.5), 1.0, 1.0e-5))
+
+  // Brewster's angle for n = 1.5: tan(thetaB) = 1.5 => cos(thetaB) = 1 / sqrt(1 + 2.25)
+  // At Brewster's angle r_parl = 0, so F = 0.5 * r_perp^2 = 0.5 * ((1 - 2.25) / (1 + 2.25))^2 ≈ 0.07396.
+  [f32] cosBrewster{1.0 / math_sqrt(3.25)}
+  [f32] fBrewster{fresnel_dielectric(cosBrewster, 1.5)}
+  check(fBrewster > f0Glass)
+  check(near(fBrewster, 0.07396, 0.001))
+
+  // Total Internal Reflection exiting glass (n = 1.5) into air (n = 1.0)
+  // Critical angle: sin(thetaC) = 1 / 1.5 = 2/3 => cos(thetaC) = sqrt(5) / 3 ≈ 0.74536
+  [f32] etaExit{1.0 / 1.5}
+  check(near(fresnel_dielectric(0.5, etaExit), 1.0, 1.0e-6))
+  check(near(fresnel_dielectric(0.74, etaExit), 1.0, 1.0e-6))
+  check(fresnel_dielectric(0.80, etaExit) < 1.0)
+  check(fresnel_dielectric(1.0, etaExit) == f0Glass || near(fresnel_dielectric(1.0, etaExit), expectedGlass, 1.0e-5))
+
+  // Negative cosThetaI flips automatically to match exiting glass.
+  check(near(fresnel_dielectric(-0.5, 1.5), 1.0, 1.0e-6))
+  check(near(fresnel_dielectric(-1.0, 1.5), expectedGlass, 1.0e-5))
+
+  // Thin-walled multi-bounce reflectance: R_thin = R + T^2 * R / (1 - R^2)
+  [f32] rThin{fresnel_thin_walled(1.0, 1.5)}
+  [f32] t0{1.0 - f0Glass}
+  [f32] expectedThin{f0Glass + (t0 * t0 * f0Glass) / (1.0 - f0Glass * f0Glass)}
+  check(near(rThin, expectedThin, 1.0e-5))
+  check(rThin > f0Glass)
+}
+
+[test effects(none)]
+white_furnace_smooth_and_rough_glass() {
+  [Vec3] woNormal{Vec3{0.0, 0.0, 1.0}}
+  [Vec3] woOblique{vec3_normalize(Vec3{0.55, 0.25, 0.79})}
+
+  // Smooth glass (alpha = 0.001)
+  [f32] eSmoothN{run_white_furnace(woNormal, 0.001, 1.0, 1.5, 512, true)}
+  [f32] eSmoothO{run_white_furnace(woOblique, 0.001, 1.0, 1.5, 512, true)}
+  check(near(eSmoothN, 1.0, 0.03))
+  check(near(eSmoothO, 1.0, 0.03))
+
+  // Rough frosted glass (alpha = 0.25) with Turquin multi-scatter compensation
+  [f32] eRough25N{run_white_furnace(woNormal, 0.25, 1.0, 1.5, 512, true)}
+  [f32] eRough25O{run_white_furnace(woOblique, 0.25, 1.0, 1.5, 512, true)}
+  check(near(eRough25N, 1.0, 0.03))
+  check(near(eRough25O, 1.0, 0.03))
+
+  // Very rough frosted glass (alpha = 0.60) with Turquin multi-scatter compensation
+  [f32] eRough60N{run_white_furnace(woNormal, 0.60, 1.0, 1.5, 512, true)}
+  [f32] eRough60O{run_white_furnace(woOblique, 0.60, 1.0, 1.5, 512, true)}
+  check(near(eRough60N, 1.0, 0.03))
+  check(near(eRough60O, 1.0, 0.03))
+
+  // Confirm compensation factor is >= 1.0 and strictly increases with roughness.
+  [f32] cSmooth{dielectric_multi_scatter_compensate(0.8, 0.001, 1.5)}
+  [f32] cRough25{dielectric_multi_scatter_compensate(0.8, 0.25, 1.5)}
+  [f32] cRough60{dielectric_multi_scatter_compensate(0.8, 0.60, 1.5)}
+  check(near(cSmooth, 1.0, 1.0e-4))
+  check(cRough25 >= 1.0)
+  check(cRough60 >= cRough25)
+}
+
+[test effects(none)]
+eval_sample_pdf_and_adjoint_scaling() {
+  [Vec3] wo{vec3_normalize(Vec3{0.35, -0.15, 0.92})}
+  [f32] alpha{0.30}
+  [f32] etaI{1.0}
+  [f32] etaT{1.5}
+
+  // Reflection sample matches eval_rough_dielectric
+  [DielectricSample] sR{sample_rough_dielectric(wo, alpha, etaI, etaT, false, TransportMode.importance, 1.0, 0.001, 0.4, 0.2)}
+  check(sR.valid && !sR.isTransmission)
+  [DielectricEval] eR{eval_rough_dielectric(wo, sR.wi, alpha, etaI, etaT, false, TransportMode.importance, 1.0)}
+  check(near(sR.f, eR.f, 1.0e-4))
+  check(near(sR.pdf, eR.pdf, 1.0e-4))
+
+  // Transmission sample matches eval_rough_dielectric and radiance scaling equals (etaI / etaT)^2
+  [DielectricSample] sTImp{sample_rough_dielectric(wo, alpha, etaI, etaT, false, TransportMode.importance, 1.0, 0.95, 0.4, 0.2)}
+  [DielectricSample] sTRad{sample_rough_dielectric(wo, alpha, etaI, etaT, false, TransportMode.radiance, 1.0, 0.95, 0.4, 0.2)}
+  check(sTImp.valid && sTImp.isTransmission)
+  check(sTRad.valid && sTRad.isTransmission)
+  [f32] expectedScale{(etaI / etaT) * (etaI / etaT)}
+  check(near(sTRad.f, sTImp.f * expectedScale, 1.0e-4))
+  [DielectricEval] eT{eval_rough_dielectric(wo, sTImp.wi, alpha, etaI, etaT, false, TransportMode.importance, 1.0)}
+  check(near(sTImp.f, eT.f, 1.0e-4))
+  check(near(sTImp.pdf, eT.pdf, 1.0e-4))
+
+  // Thin-walled smooth transmission goes straight through (-wo) with no bend.
+  [DielectricSample] sThin{sample_rough_dielectric(wo, 0.001, 1.0, 1.5, true, TransportMode.radiance, 1.0, 0.95, 0.5, 0.5)}
+  check(sThin.valid && sThin.isTransmission && sThin.isDelta)
+  check(near(sThin.wi.x, -wo.x, 1.0e-5))
+  check(near(sThin.wi.y, -wo.y, 1.0e-5))
+  check(near(sThin.wi.z, -wo.z, 1.0e-5))
+}
+
+[test effects(none)]
+nested_dielectric_priority_stack() {
+  [f32] lam{587.6}
+  [DielectricMedium] glass{DielectricMedium{
+    [mediumId] 1, [priority] 2, [iorPreset] GlassPreset.bk7, [constantIor] 1.5, [usePreset] false, [sigmaA] F32x4{0.05, 0.02, 0.01, 0.01}
+  }}
+  [DielectricMedium] water{DielectricMedium{
+    [mediumId] 2, [priority] 1, [iorPreset] GlassPreset.water, [constantIor] 1.333, [usePreset] false, [sigmaA] F32x4{0.01, 0.01, 0.04, 0.04}
+  }}
+  [DielectricMedium] bubble{DielectricMedium{
+    [mediumId] 3, [priority] 3, [iorPreset] GlassPreset.bk7, [constantIor] 1.0, [usePreset] false, [sigmaA] F32x4{0.0, 0.0, 0.0, 0.0}
+  }}
+
+  [DielectricStack mut] s{stack_init_air()}
+  check(stack_active_medium(s).mediumId == 0)
+
+  // 1. Air (0) -> Glass cup (2): TRUE interface, etaI = 1.0, etaT = 1.5
+  [StackTransition] t1{stack_enter_interface(s, glass, lam)}
+  check(!t1.skipInterface)
+  check(near(t1.etaI, 1.0, 1.0e-5))
+  check(near(t1.etaT, 1.5, 1.0e-5))
+  s = t1.nextStack
+  check(stack_active_medium(s).mediumId == 1)
+
+  // 2. Enter overlapping Water (1) while inside Glass (2): FALSE interface (skipped!)
+  [StackTransition] t2{stack_enter_interface(s, water, lam)}
+  check(t2.skipInterface)
+  check(near(t2.etaI, 1.5, 1.0e-5))
+  check(near(t2.etaT, 1.5, 1.0e-5))
+  s = t2.nextStack
+  check(stack_active_medium(s).mediumId == 1)
+
+  // 3. Exit Glass inner wall (1): TRUE interface Glass (1.5) -> Water (1.333)
+  [StackTransition] t3{stack_exit_interface(s, 1, lam)}
+  check(!t3.skipInterface)
+  check(near(t3.etaI, 1.5, 1.0e-5))
+  check(near(t3.etaT, 1.333, 1.0e-5))
+  s = t3.nextStack
+  check(stack_active_medium(s).mediumId == 2)
+
+  // 4. Enter Air bubble (3) inside Water (1): TRUE interface Water (1.333) -> Air (1.0)
+  [StackTransition] t4{stack_enter_interface(s, bubble, lam)}
+  check(!t4.skipInterface)
+  check(near(t4.etaI, 1.333, 1.0e-5))
+  check(near(t4.etaT, 1.0, 1.0e-5))
+  s = t4.nextStack
+  check(stack_active_medium(s).mediumId == 3)
+
+  // 5. Exit Air bubble (3): TRUE interface Air (1.0) -> Water (1.333)
+  [StackTransition] t5{stack_exit_interface(s, 3, lam)}
+  check(!t5.skipInterface)
+  check(near(t5.etaI, 1.0, 1.0e-5))
+  check(near(t5.etaT, 1.333, 1.0e-5))
+  s = t5.nextStack
+  check(stack_active_medium(s).mediumId == 2)
+
+  // 6. Re-enter Glass inner wall (2): TRUE interface Water (1.333) -> Glass (1.5)
+  [StackTransition] t6{stack_enter_interface(s, glass, lam)}
+  check(!t6.skipInterface)
+  check(near(t6.etaI, 1.333, 1.0e-5))
+  check(near(t6.etaT, 1.5, 1.0e-5))
+  s = t6.nextStack
+
+  // 7. Exit Water (1) while inside Glass (2): FALSE interface (skipped!)
+  [StackTransition] t7{stack_exit_interface(s, 2, lam)}
+  check(t7.skipInterface)
+  s = t7.nextStack
+  check(stack_active_medium(s).mediumId == 1)
+
+  // 8. Exit Glass outer wall (1): TRUE interface Glass (1.5) -> Air (1.0)
+  [StackTransition] t8{stack_exit_interface(s, 1, lam)}
+  check(!t8.skipInterface)
+  check(near(t8.etaI, 1.5, 1.0e-5))
+  check(near(t8.etaT, 1.0, 1.0e-5))
+  s = t8.nextStack
+  check(stack_active_medium(s).mediumId == 0)
+  check(s.count == 1)
+}
+
+[test effects(none)]
+beer_lambert_and_sellmeier_dispersion() {
+  // Beer-Lambert: T(0) = 1, T(d1 + d2) = T(d1) * T(d2)
+  [F32x4] sigmaA{F32x4{0.2, 0.5, 1.2, 2.0}}
+  [F32x4] t0{beer_lambert_transmittance(sigmaA, 0.0)}
+  check(near(t0.x, 1.0, 1.0e-6))
+  check(near(t0.y, 1.0, 1.0e-6))
+  check(near(t0.z, 1.0, 1.0e-6))
+  check(near(t0.w, 1.0, 1.0e-6))
+
+  [F32x4] t1{beer_lambert_transmittance(sigmaA, 0.7)}
+  [F32x4] t2{beer_lambert_transmittance(sigmaA, 1.3)}
+  [F32x4] t12{beer_lambert_transmittance(sigmaA, 2.0)}
+  check(near(t12.x, t1.x * t2.x, 1.0e-5))
+  check(near(t12.y, t1.y * t2.y, 1.0e-5))
+  check(near(t12.z, t1.z * t2.z, 1.0e-5))
+  check(near(t12.w, t1.w * t2.w, 1.0e-5))
+
+  // Higher absorption attenuates more strongly
+  check(t12.x > t12.y && t12.y > t12.z && t12.z > t12.w)
+
+  // Sellmeier dispersion angle ordering: theta_t(420nm) < theta_t(550nm) < theta_t(680nm)
+  // Higher IOR bends more sharply toward the surface normal => smaller refracted angle => larger |wt.z|
+  [Vec3] wi{vec3_normalize(Vec3{0.6, 0.0, 0.8})}
+  [Vec3] n{Vec3{0.0, 0.0, 1.0}}
+
+  // SF11 dense flint
+  [f32] nSf420{glass_ior_at_nm(GlassPreset.sf11, 420.0)}
+  [f32] nSf550{glass_ior_at_nm(GlassPreset.sf11, 550.0)}
+  [f32] nSf680{glass_ior_at_nm(GlassPreset.sf11, 680.0)}
+  [Vec3] wtSf420{refract_dir(wi, n, 1.0 / nSf420)}
+  [Vec3] wtSf550{refract_dir(wi, n, 1.0 / nSf550)}
+  [Vec3] wtSf680{refract_dir(wi, n, 1.0 / nSf680)}
+  check(/std/math/abs(wtSf420.z) > /std/math/abs(wtSf550.z))
+  check(/std/math/abs(wtSf550.z) > /std/math/abs(wtSf680.z))
+
+  // Diamond
+  [f32] nD420{glass_ior_at_nm(GlassPreset.diamond, 420.0)}
+  [f32] nD550{glass_ior_at_nm(GlassPreset.diamond, 550.0)}
+  [f32] nD680{glass_ior_at_nm(GlassPreset.diamond, 680.0)}
+  [Vec3] wtD420{refract_dir(wi, n, 1.0 / nD420)}
+  [Vec3] wtD550{refract_dir(wi, n, 1.0 / nD550)}
+  [Vec3] wtD680{refract_dir(wi, n, 1.0 / nD680)}
+  check(/std/math/abs(wtD420.z) > /std/math/abs(wtD550.z))
+  check(/std/math/abs(wtD550.z) > /std/math/abs(wtD680.z))
+
+  // Hero-wavelength collapse occurs on dispersive transmission, not on reflection.
+  [DielectricMedium] air{dielectric_air_medium()}
+  [DielectricMedium] sf11Med{DielectricMedium{
+    [mediumId] 1, [priority] 1, [iorPreset] GlassPreset.sf11, [constantIor] 1.78, [usePreset] true, [sigmaA] F32x4{0.0, 0.0, 0.0, 0.0}
+  }}
+  [HeroWavelengths] hw{sample_hero_wavelengths(0.15)}
+
+  [DielectricDispersiveSample] dTrans{sample_dispersive_glass(wi, 0.001, false, true, air, sf11Med, hw, TransportMode.radiance, 1.0, 0.99, 0.5, 0.5)}
+  check(dTrans.sample.valid && dTrans.sample.isTransmission)
+  check(dTrans.collapsed && dTrans.hw.singleHeroDispersed)
+  check(near(dTrans.hw.invPdf.x, hw.invPdf.x * 4.0, 1.0e-2))
+  check(near(dTrans.hw.invPdf.y, 0.0, 1.0e-6))
+
+  [DielectricDispersiveSample] dRefl{sample_dispersive_glass(wi, 0.001, false, true, air, sf11Med, hw, TransportMode.radiance, 1.0, 0.001, 0.5, 0.5)}
+  check(dRefl.sample.valid && !dRefl.sample.isTransmission)
+  check(!dRefl.collapsed && !dRefl.hw.singleHeroDispersed)
+}

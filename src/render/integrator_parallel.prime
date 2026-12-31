@@ -1,0 +1,128 @@
+// PRISM Multi-Core Parallel CPU Renderer ([spawn] / Task<T> work-stealing strips).
+// Uses interleaved row-strided strips for near-perfect load balancing across CPU cores
+// and lock-free thread-local film/caustic accumulators merged in deterministic order,
+// producing bit-identical results to single-threaded rendering.
+// Pure domain module: zero /std/ui/* or FFI imports (runs on both VM and native optexe).
+import /std/collections/*
+import /std/math/*
+import<"film_color.prime">
+import<"integrator_wavefront.prime">
+import<"prism_caustics.prime">
+
+[public return<i32> effects(none)]
+prism_default_worker_count() {
+  return(10)
+}
+
+// ---------------------------------------------------------------------------
+// Parallel Wavefront Camera Path Tracing (Interleaved Row-Strided Strips)
+// ---------------------------------------------------------------------------
+
+[private return<RenderFilm> effects(heap_alloc)]
+render_strip_batch_worker(
+  [RenderScene] sc, [RenderConfig] cfg,
+  [i32] x0, [i32] yStart, [i32] x1, [i32] y1, [i32] yStep,
+  [i32] sppStart, [i32] sppCount
+) {
+  [RenderFilm mut] localFilm{film_new(cfg.width, cfg.height)}
+  for([i32 mut] s{0}; s < sppCount; ++s) {
+    render_tile_wavefront_strided(sc, cfg, localFilm, x0, yStart, x1, y1, yStep, sppStart + s)
+  }
+  return(localFilm)
+}
+
+[private return<void> effects(heap_alloc, task)]
+spawn_strip_workers_rec(
+  [RenderScene] sc, [RenderConfig] cfg, [RenderFilm mut] film,
+  [i32] x0, [i32] y0, [i32] x1, [i32] y1,
+  [i32] sppStart, [i32] sppCount,
+  [i32] workerIdx, [i32] numWorkers
+) {
+  if(workerIdx >= numWorkers) {
+    return()
+  }
+  [i32] yStart{y0 + workerIdx}
+  if(yStart > y1) {
+    return()
+  }
+  [Task<RenderFilm>] t{[spawn] render_strip_batch_worker(sc, cfg, x0, yStart, x1, y1, numWorkers, sppStart, sppCount)}
+  spawn_strip_workers_rec(sc, cfg, film, x0, y0, x1, y1, sppStart, sppCount, workerIdx + 1, numWorkers)
+  [RenderFilm] partial{wait(t)}
+  film_merge(film, partial)
+}
+
+// Renders `sppCount` samples starting at `sppStart` across `numWorkers` parallel OS threads
+// (on optexe) using interleaved row-strided strips. Spawns workers once for the whole batch
+// to eliminate per-SPP barrier/spawn overhead.
+[public return<void> effects(heap_alloc, task)]
+render_scene_spp_batch_parallel(
+  [RenderScene] sc, [RenderConfig] cfg, [RenderFilm mut] film,
+  [i32] sppStart, [i32] sppCount, [i32] numWorkers
+) {
+  if(sppCount <= 0) { return() }
+  [i32 mut] x0{0}
+  [i32 mut] y0{0}
+  [i32 mut] x1{cfg.width - 1}
+  [i32 mut] y1{cfg.height - 1}
+  if(cfg.useRegion) {
+    x0 = /std/math/clamp(cfg.regX0, 0, cfg.width - 1)
+    y0 = /std/math/clamp(cfg.regY0, 0, cfg.height - 1)
+    x1 = /std/math/clamp(cfg.regX1, x0, cfg.width - 1)
+    y1 = /std/math/clamp(cfg.regY1, y0, cfg.height - 1)
+  }
+  [i32] rows{y1 - y0 + 1}
+  [i32] workers{/std/math/clamp(numWorkers, 1, /std/math/min(16, /std/math/max(1, rows)))}
+  if(workers <= 1 || rows < 8) {
+    for([i32 mut] s{0}; s < sppCount; ++s) {
+      render_tile_wavefront_strided(sc, cfg, film, x0, y0, x1, y1, 1, sppStart + s)
+    }
+    return()
+  }
+  spawn_strip_workers_rec(sc, cfg, film, x0, y0, x1, y1, sppStart, sppCount, 0, workers)
+}
+
+// Single-SPP progressive parallel render entry point (for interactive GUI & region previews).
+[public return<void> effects(heap_alloc, task)]
+render_scene_step_spp_parallel(
+  [RenderScene] sc, [RenderConfig] cfg, [RenderFilm mut] film,
+  [i32] sampleIdx, [i32] numWorkers
+) {
+  render_scene_spp_batch_parallel(sc, cfg, film, sampleIdx, 1, numWorkers)
+}
+
+// ---------------------------------------------------------------------------
+// Parallel Bidirectional Spectral Caustic Light Tracing
+// ---------------------------------------------------------------------------
+
+[private return<i32> effects(heap_alloc, task)]
+spawn_caustic_workers_rec(
+  [RenderScene] sc, [CollimatedBeam] beam, [RenderFilm mut] film,
+  [i32] totalPhotons, [u64] baseSeed,
+  [i32] workerIdx, [i32] numWorkers
+) {
+  if(workerIdx >= numWorkers) {
+    return(0)
+  }
+  [i32] pStart{(totalPhotons * workerIdx) / numWorkers}
+  [i32] pEnd{(totalPhotons * (workerIdx + 1)) / numWorkers}
+  [Task<CausticAccum>] t{[spawn] trace_spectral_caustic_beam_range(
+    sc, beam, film.width, film.height, pStart, pEnd, totalPhotons, baseSeed
+  )}
+  [i32] restHits{spawn_caustic_workers_rec(sc, beam, film, totalPhotons, baseSeed, workerIdx + 1, numWorkers)}
+  [CausticAccum] acc{wait(t)}
+  caustic_accum_merge_into_film(film, acc)
+  return(acc.hits + restHits)
+}
+
+[public return<i32> effects(heap_alloc, task)]
+trace_spectral_caustic_beam_parallel(
+  [RenderScene] sc, [CollimatedBeam] beam, [RenderFilm mut] film,
+  [i32] photonCount, [u64] baseSeed, [i32] numWorkers
+) {
+  [i32] n{/std/math/max(1, photonCount)}
+  [i32] workers{/std/math/clamp(numWorkers, 1, 16)}
+  if(workers <= 1 || n < 256) {
+    return(trace_spectral_caustic_beam(sc, beam, film, n, baseSeed))
+  }
+  return(spawn_caustic_workers_rec(sc, beam, film, n, baseSeed, 0, workers))
+}

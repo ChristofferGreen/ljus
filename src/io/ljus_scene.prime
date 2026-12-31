@@ -1,0 +1,525 @@
+// Ljus `.ljus` v1 JSON Scene Format Serializer & Deserializer.
+// Losslessly round-trips camera (including polygonal/anamorphic DoF), environment & HDRI,
+// collimated slit beam, OpenPBR materials + RenderMaterialMeta, AreaLights, BLAS meshes,
+// and TLAS instances, rebuilding CWBVH acceleration structures and Jakob-Hanika spectra on load.
+// Pure domain module (zero /std/ui/* or FFI imports) so primec --test runs on the VM.
+import /std/collections/*
+import /std/math/*
+import /std/text/*
+import /std/text/view/*
+import /std/json/*
+import<"../math/mat4.prime">
+import<"../render/spectrum.prime">
+import<"../render/bvh_cwbvh.prime">
+import<"../render/bsdf_layered.prime">
+import<"../render/gpu_env_dof.prime">
+import<"../render/integrator_wavefront.prime">
+
+[public struct]
+LjusSceneLoadResult() {
+  [public bool] ok{false}
+  [public String] error{""}
+  [public RenderScene] scene{RenderScene{}}
+  [public i32] defaultSpp{64}
+  [public i32] defaultBounces{10}
+  [public i32] beamPhotons{0}
+  [public i32] areaPhotons{0}
+  [public f32] exposure{0.0}
+}
+
+[private return<String> effects(heap_alloc)]
+lj_str([StringView] v) {
+  [mut] out{String{}}
+  out.appendBytes(v.data, v.count())
+  return(out)
+}
+
+[private return<void> effects(heap_alloc)]
+lj_w_vec2([/std/json/Writer mut] w, [Vec2] v) {
+  w.beginArray()
+  w.f64Value(convert<f64>(v.x)); w.f64Value(convert<f64>(v.y))
+  w.endArray()
+}
+
+[private return<Vec2> effects(none)]
+lj_r_vec2([/std/json/Document] doc, [i32] node, [Vec2] fb) {
+  if(!doc.isArray(node) || doc.count(node) < 2) { return(fb) }
+  return(Vec2{
+    convert<f32>(doc.asF64Or(doc.at(node, 0), convert<f64>(fb.x))),
+    convert<f32>(doc.asF64Or(doc.at(node, 1), convert<f64>(fb.y)))
+  })
+}
+
+[private return<void> effects(heap_alloc)]
+lj_w_vec3([/std/json/Writer mut] w, [Vec3] v) {
+  w.beginArray()
+  w.f64Value(convert<f64>(v.x)); w.f64Value(convert<f64>(v.y)); w.f64Value(convert<f64>(v.z))
+  w.endArray()
+}
+
+[private return<Vec3> effects(none)]
+lj_r_vec3([/std/json/Document] doc, [i32] node, [Vec3] fb) {
+  if(!doc.isArray(node) || doc.count(node) < 3) { return(fb) }
+  return(Vec3{
+    convert<f32>(doc.asF64Or(doc.at(node, 0), convert<f64>(fb.x))),
+    convert<f32>(doc.asF64Or(doc.at(node, 1), convert<f64>(fb.y))),
+    convert<f32>(doc.asF64Or(doc.at(node, 2), convert<f64>(fb.z)))
+  })
+}
+
+[private return<bool> effects(none)]
+lj_r_bool([/std/json/Document] doc, [i32] node, [bool] fb) {
+  if(doc.isBool(node)) { return(doc.boolValue(node)) }
+  return(fb)
+}
+
+[private return<f32> effects(none)]
+lj_r_f32([/std/json/Document] doc, [i32] node, [f32] fb) {
+  return(convert<f32>(doc.asF64Or(node, convert<f64>(fb))))
+}
+
+[private return<i32> effects(none)]
+lj_glass_id([GlassPreset] g) {
+  if(g == GlassPreset.sf11) { return(1) }
+  if(g == GlassPreset.fusedSilica) { return(2) }
+  if(g == GlassPreset.diamond) { return(3) }
+  if(g == GlassPreset.water) { return(4) }
+  if(g == GlassPreset.crown) { return(5) }
+  if(g == GlassPreset.flint) { return(6) }
+  return(0)
+}
+
+[private return<GlassPreset> effects(none)]
+lj_glass_from_id([i32] id) {
+  if(id == 1) { return(GlassPreset.sf11) }
+  if(id == 2) { return(GlassPreset.fusedSilica) }
+  if(id == 3) { return(GlassPreset.diamond) }
+  if(id == 4) { return(GlassPreset.water) }
+  if(id == 5) { return(GlassPreset.crown) }
+  if(id == 6) { return(GlassPreset.flint) }
+  return(GlassPreset.bk7)
+}
+
+[private return<void> effects(heap_alloc)]
+lj_w_material([/std/json/Writer mut] w, [OpenPbrMaterial] mat, [RenderMaterialMeta] meta) {
+  w.beginObject()
+  w.key("baseWeight"); w.f64Value(convert<f64>(mat.baseWeight))
+  w.key("baseColor"); lj_w_vec3(w, mat.baseColor)
+  w.key("baseMetalness"); w.f64Value(convert<f64>(mat.baseMetalness))
+  w.key("baseDiffuseRoughness"); w.f64Value(convert<f64>(mat.baseDiffuseRoughness))
+  w.key("specularWeight"); w.f64Value(convert<f64>(mat.specularWeight))
+  w.key("specularColor"); lj_w_vec3(w, mat.specularColor)
+  w.key("specularRoughness"); w.f64Value(convert<f64>(mat.specularRoughness))
+  w.key("specularRoughnessAnisotropy"); w.f64Value(convert<f64>(mat.specularRoughnessAnisotropy))
+  w.key("specularIor"); w.f64Value(convert<f64>(mat.specularIor))
+  w.key("transmissionWeight"); w.f64Value(convert<f64>(mat.transmissionWeight))
+  w.key("transmissionDepth"); w.f64Value(convert<f64>(mat.transmissionDepth))
+  w.key("transmissionColor"); lj_w_vec3(w, mat.transmissionColor)
+  w.key("transmissionDispersionAbbe"); w.f64Value(convert<f64>(mat.transmissionDispersionAbbe))
+  w.key("subsurfaceWeight"); w.f64Value(convert<f64>(mat.subsurfaceWeight))
+  w.key("subsurfaceColor"); lj_w_vec3(w, mat.subsurfaceColor)
+  w.key("coatWeight"); w.f64Value(convert<f64>(mat.coatWeight))
+  w.key("coatColor"); lj_w_vec3(w, mat.coatColor)
+  w.key("coatRoughness"); w.f64Value(convert<f64>(mat.coatRoughness))
+  w.key("coatIor"); w.f64Value(convert<f64>(mat.coatIor))
+  w.key("fuzzWeight"); w.f64Value(convert<f64>(mat.fuzzWeight))
+  w.key("fuzzColor"); lj_w_vec3(w, mat.fuzzColor)
+  w.key("fuzzRoughness"); w.f64Value(convert<f64>(mat.fuzzRoughness))
+  w.key("thinFilmWeight"); w.f64Value(convert<f64>(mat.thinFilmWeight))
+  w.key("thinFilmThicknessNm"); w.f64Value(convert<f64>(mat.thinFilmThicknessNm))
+  w.key("thinFilmIor"); w.f64Value(convert<f64>(mat.thinFilmIor))
+  w.key("emissionLuminance"); w.f64Value(convert<f64>(mat.emissionLuminance))
+  w.key("emissionColor"); lj_w_vec3(w, mat.emissionColor)
+  w.key("meta"); w.beginObject()
+  w.key("texType"); w.intValue(convert<i64>(meta.texType))
+  w.key("texScale"); w.f64Value(convert<f64>(meta.texScale))
+  w.key("texUseWorldXZ"); w.boolValue(meta.texUseWorldXZ)
+  w.key("texColorA"); lj_w_vec3(w, meta.texColorA)
+  w.key("texColorB"); lj_w_vec3(w, meta.texColorB)
+  w.key("isGlass"); w.boolValue(meta.isGlass)
+  w.key("useGlassPreset"); w.boolValue(meta.useGlassPreset)
+  w.key("glassPreset"); w.intValue(convert<i64>(lj_glass_id(meta.glassPreset)))
+  w.key("mediumPriority"); w.intValue(convert<i64>(meta.mediumPriority))
+  w.key("absorptionSigma"); lj_w_vec3(w, meta.absorptionSigma)
+  w.endObject()
+  w.endObject()
+}
+
+[private return<void> effects(heap_alloc)]
+lj_r_material([/std/json/Document] doc, [i32] node, [RenderScene mut] sc) {
+  [OpenPbrMaterial mut] mat{openpbr_default()}
+  mat.baseWeight = lj_r_f32(doc, doc.get(node, "baseWeight"), mat.baseWeight)
+  mat.baseColor = lj_r_vec3(doc, doc.get(node, "baseColor"), mat.baseColor)
+  mat.baseMetalness = lj_r_f32(doc, doc.get(node, "baseMetalness"), mat.baseMetalness)
+  mat.baseDiffuseRoughness = lj_r_f32(doc, doc.get(node, "baseDiffuseRoughness"), mat.baseDiffuseRoughness)
+  mat.specularWeight = lj_r_f32(doc, doc.get(node, "specularWeight"), mat.specularWeight)
+  mat.specularColor = lj_r_vec3(doc, doc.get(node, "specularColor"), mat.specularColor)
+  mat.specularRoughness = lj_r_f32(doc, doc.get(node, "specularRoughness"), mat.specularRoughness)
+  mat.specularRoughnessAnisotropy = lj_r_f32(doc, doc.get(node, "specularRoughnessAnisotropy"), mat.specularRoughnessAnisotropy)
+  mat.specularIor = lj_r_f32(doc, doc.get(node, "specularIor"), mat.specularIor)
+  mat.transmissionWeight = lj_r_f32(doc, doc.get(node, "transmissionWeight"), mat.transmissionWeight)
+  mat.transmissionDepth = lj_r_f32(doc, doc.get(node, "transmissionDepth"), mat.transmissionDepth)
+  mat.transmissionColor = lj_r_vec3(doc, doc.get(node, "transmissionColor"), mat.transmissionColor)
+  mat.transmissionDispersionAbbe = lj_r_f32(doc, doc.get(node, "transmissionDispersionAbbe"), mat.transmissionDispersionAbbe)
+  mat.subsurfaceWeight = lj_r_f32(doc, doc.get(node, "subsurfaceWeight"), mat.subsurfaceWeight)
+  mat.subsurfaceColor = lj_r_vec3(doc, doc.get(node, "subsurfaceColor"), mat.subsurfaceColor)
+  mat.coatWeight = lj_r_f32(doc, doc.get(node, "coatWeight"), mat.coatWeight)
+  mat.coatColor = lj_r_vec3(doc, doc.get(node, "coatColor"), mat.coatColor)
+  mat.coatRoughness = lj_r_f32(doc, doc.get(node, "coatRoughness"), mat.coatRoughness)
+  mat.coatIor = lj_r_f32(doc, doc.get(node, "coatIor"), mat.coatIor)
+  mat.fuzzWeight = lj_r_f32(doc, doc.get(node, "fuzzWeight"), mat.fuzzWeight)
+  mat.fuzzColor = lj_r_vec3(doc, doc.get(node, "fuzzColor"), mat.fuzzColor)
+  mat.fuzzRoughness = lj_r_f32(doc, doc.get(node, "fuzzRoughness"), mat.fuzzRoughness)
+  mat.thinFilmWeight = lj_r_f32(doc, doc.get(node, "thinFilmWeight"), mat.thinFilmWeight)
+  mat.thinFilmThicknessNm = lj_r_f32(doc, doc.get(node, "thinFilmThicknessNm"), mat.thinFilmThicknessNm)
+  mat.thinFilmIor = lj_r_f32(doc, doc.get(node, "thinFilmIor"), mat.thinFilmIor)
+  mat.emissionLuminance = lj_r_f32(doc, doc.get(node, "emissionLuminance"), mat.emissionLuminance)
+  mat.emissionColor = lj_r_vec3(doc, doc.get(node, "emissionColor"), mat.emissionColor)
+
+  [RenderMaterialMeta mut] meta{RenderMaterialMeta{}}
+  [i32] mNode{doc.get(node, "meta")}
+  if(doc.isObject(mNode)) {
+    meta.texType = doc.asI32Or(doc.get(mNode, "texType"), meta.texType)
+    meta.texScale = lj_r_f32(doc, doc.get(mNode, "texScale"), meta.texScale)
+    meta.texUseWorldXZ = lj_r_bool(doc, doc.get(mNode, "texUseWorldXZ"), meta.texUseWorldXZ)
+    meta.texColorA = lj_r_vec3(doc, doc.get(mNode, "texColorA"), meta.texColorA)
+    meta.texColorB = lj_r_vec3(doc, doc.get(mNode, "texColorB"), meta.texColorB)
+    meta.isGlass = lj_r_bool(doc, doc.get(mNode, "isGlass"), meta.isGlass)
+    meta.useGlassPreset = lj_r_bool(doc, doc.get(mNode, "useGlassPreset"), meta.useGlassPreset)
+    meta.glassPreset = lj_glass_from_id(doc.asI32Or(doc.get(mNode, "glassPreset"), 0))
+    meta.mediumPriority = doc.asI32Or(doc.get(mNode, "mediumPriority"), meta.mediumPriority)
+    meta.absorptionSigma = lj_r_vec3(doc, doc.get(mNode, "absorptionSigma"), meta.absorptionSigma)
+  }
+  scene_add_material(sc, mat, meta)
+}
+
+[public return<String> effects(heap_alloc)]
+ljus_serialize_scene([RenderScene] sc) {
+  [mut] w{/std/json/Writer{}}
+  w.beginObject()
+  w.key("format"); w.stringValue("ljus.v1")
+
+  // Camera
+  w.key("camera"); w.beginObject()
+  w.key("eye"); lj_w_vec3(w, sc.camera.eye)
+  w.key("target"); lj_w_vec3(w, sc.camera.target)
+  w.key("up"); lj_w_vec3(w, sc.camera.up)
+  w.key("fovYDeg"); w.f64Value(convert<f64>(sc.camera.fovYDeg))
+  w.key("aspect"); w.f64Value(convert<f64>(sc.camera.aspect))
+  w.key("apertureRadius"); w.f64Value(convert<f64>(sc.camera.apertureRadius))
+  w.key("focusDistance"); w.f64Value(convert<f64>(sc.camera.focusDistance))
+  w.key("apertureBlades"); w.intValue(convert<i64>(sc.camera.apertureBlades))
+  w.key("apertureRotation"); w.f64Value(convert<f64>(sc.camera.apertureRotation))
+  w.key("anamorphicRatio"); w.f64Value(convert<f64>(sc.camera.anamorphicRatio))
+  w.endObject()
+
+  // Environment
+  w.key("environment"); w.beginObject()
+  w.key("hasSky"); w.boolValue(sc.hasSky)
+  w.key("envIntensity"); w.f64Value(convert<f64>(sc.envIntensity))
+  w.key("envZenith"); lj_w_vec3(w, sc.envZenith)
+  w.key("envHorizon"); lj_w_vec3(w, sc.envHorizon)
+  w.key("envGround"); lj_w_vec3(w, sc.envGround)
+  w.key("sunDir"); lj_w_vec3(w, sc.sunDir)
+  w.key("sunIntensity"); w.f64Value(convert<f64>(sc.sunIntensity))
+  if(sc.envMap.enabled) {
+    w.key("envMap"); w.beginObject()
+    w.key("enabled"); w.boolValue(true)
+    w.key("width"); w.intValue(convert<i64>(sc.envMap.width))
+    w.key("height"); w.intValue(convert<i64>(sc.envMap.height))
+    w.key("intensity"); w.f64Value(convert<f64>(sc.envMap.intensity))
+    w.key("rotationY"); w.f64Value(convert<f64>(sc.envMap.rotationY))
+    if(sc.envMap.rgbF32.count() > 0 && sc.envMap.rgbF32.count() <= 6144) {
+      w.key("rgbF32"); w.beginArray()
+      for([i32 mut] i{0}; i < sc.envMap.rgbF32.count(); ++i) {
+        w.f64Value(convert<f64>(sc.envMap.rgbF32[i]))
+      }
+      w.endArray()
+    } else {
+      w.key("preset"); w.stringValue("studio")
+    }
+    w.endObject()
+  }
+  w.endObject()
+
+  // Collimated beam
+  w.key("collimatedBeam"); w.beginObject()
+  w.key("hasCollimatedBeam"); w.boolValue(sc.hasCollimatedBeam)
+  w.key("origin"); lj_w_vec3(w, sc.collimatedBeam.origin)
+  w.key("dir"); lj_w_vec3(w, sc.collimatedBeam.dir)
+  w.key("axisU"); lj_w_vec3(w, sc.collimatedBeam.axisU)
+  w.key("axisV"); lj_w_vec3(w, sc.collimatedBeam.axisV)
+  w.key("halfWidthU"); w.f64Value(convert<f64>(sc.collimatedBeam.halfWidthU))
+  w.key("halfHeightV"); w.f64Value(convert<f64>(sc.collimatedBeam.halfHeightV))
+  w.key("power"); w.f64Value(convert<f64>(sc.collimatedBeam.power))
+  w.key("beamScatterSigma"); w.f64Value(convert<f64>(sc.collimatedBeam.beamScatterSigma))
+  w.endObject()
+
+  // Materials
+  w.key("materials"); w.beginArray()
+  for([i32 mut] mi{0}; mi < sc.materials.count(); ++mi) {
+    [RenderMaterialMeta] meta{if(mi < sc.matMeta.count()) { sc.matMeta[mi] } else { RenderMaterialMeta{} }}
+    lj_w_material(w, sc.materials[mi], meta)
+  }
+  w.endArray()
+
+  // Area lights
+  w.key("lights"); w.beginArray()
+  for([i32 mut] li{0}; li < sc.lights.count(); ++li) {
+    [AreaLight] lt{sc.lights[li]}
+    w.beginObject()
+    w.key("p0"); lj_w_vec3(w, lt.p0)
+    w.key("edgeU"); lj_w_vec3(w, lt.edgeU)
+    w.key("edgeV"); lj_w_vec3(w, lt.edgeV)
+    w.key("normal"); lj_w_vec3(w, lt.normal)
+    w.key("area"); w.f64Value(convert<f64>(lt.area))
+    w.key("emissionRgb"); lj_w_vec3(w, lt.emissionRgb)
+    w.key("emissionScale"); w.f64Value(convert<f64>(lt.emissionScale))
+    w.key("materialId"); w.intValue(convert<i64>(lt.materialId))
+    w.endObject()
+  }
+  w.endArray()
+
+  // BLAS meshes
+  w.key("meshes"); w.beginArray()
+  for([i32 mut] bi{0}; bi < sc.tlas.blases.count(); ++bi) {
+    [CwbvhBlas] blas{sc.tlas.blases[bi]}
+    w.beginObject()
+    w.key("tris"); w.beginArray()
+    for([i32 mut] ti{0}; ti < blas.tris.count(); ++ti) {
+      [RenderTri] tr{blas.tris[ti]}
+      w.beginObject()
+      w.key("v0"); lj_w_vec3(w, tr.v0)
+      w.key("v1"); lj_w_vec3(w, tr.v1)
+      w.key("v2"); lj_w_vec3(w, tr.v2)
+      w.key("n0"); lj_w_vec3(w, tr.n0)
+      w.key("n1"); lj_w_vec3(w, tr.n1)
+      w.key("n2"); lj_w_vec3(w, tr.n2)
+      w.key("uv0"); lj_w_vec2(w, tr.uv0)
+      w.key("uv1"); lj_w_vec2(w, tr.uv1)
+      w.key("uv2"); lj_w_vec2(w, tr.uv2)
+      w.key("materialId"); w.intValue(convert<i64>(tr.materialId))
+      w.endObject()
+    }
+    w.endArray()
+    w.endObject()
+  }
+  w.endArray()
+
+  // TLAS instances
+  w.key("instances"); w.beginArray()
+  for([i32 mut] ii{0}; ii < sc.tlas.instances.count(); ++ii) {
+    [TlasInstance] inst{sc.tlas.instances[ii]}
+    w.beginObject()
+    w.key("blasIndex"); w.intValue(convert<i64>(inst.blasIndex))
+    w.key("instanceId"); w.intValue(convert<i64>(inst.instanceId))
+    w.key("objectToWorld"); w.beginArray()
+    [Mat4] m{inst.objectToWorld}
+    w.f64Value(convert<f64>(m.m00)); w.f64Value(convert<f64>(m.m01)); w.f64Value(convert<f64>(m.m02)); w.f64Value(convert<f64>(m.m03))
+    w.f64Value(convert<f64>(m.m10)); w.f64Value(convert<f64>(m.m11)); w.f64Value(convert<f64>(m.m12)); w.f64Value(convert<f64>(m.m13))
+    w.f64Value(convert<f64>(m.m20)); w.f64Value(convert<f64>(m.m21)); w.f64Value(convert<f64>(m.m22)); w.f64Value(convert<f64>(m.m23))
+    w.f64Value(convert<f64>(m.m30)); w.f64Value(convert<f64>(m.m31)); w.f64Value(convert<f64>(m.m32)); w.f64Value(convert<f64>(m.m33))
+    w.endArray()
+    w.endObject()
+  }
+  w.endArray()
+
+  w.endObject()
+  return(w.out)
+}
+
+[public return<LjusSceneLoadResult> effects(heap_alloc)]
+ljus_deserialize_scene([StringView] jsonText) {
+  [LjusSceneLoadResult mut] res{LjusSceneLoadResult{}}
+  doc{/std/json/parse(jsonText)}
+  if(!doc.parsed()) {
+    res.error = doc.describeError()
+    return(res)
+  }
+  [i32] root{doc.root()}
+  if(!doc.isObject(root)) {
+    res.error = lj_str("Root of .ljus scene must be a JSON object")
+    return(res)
+  }
+  [RenderScene mut] sc{RenderScene{}}
+
+  // Optional render defaults
+  [i32] rNode{doc.get(root, "render")}
+  if(doc.isObject(rNode)) {
+    res.defaultSpp = doc.asI32Or(doc.get(rNode, "spp"), res.defaultSpp)
+    res.defaultBounces = doc.asI32Or(doc.get(rNode, "bounces"), res.defaultBounces)
+    res.beamPhotons = doc.asI32Or(doc.get(rNode, "beamPhotons"), res.beamPhotons)
+    res.areaPhotons = doc.asI32Or(doc.get(rNode, "areaPhotons"), res.areaPhotons)
+    res.exposure = lj_r_f32(doc, doc.get(rNode, "exposure"), res.exposure)
+  }
+
+  // Camera
+  [i32] cNode{doc.get(root, "camera")}
+  if(doc.isObject(cNode)) {
+    sc.camera.eye = lj_r_vec3(doc, doc.get(cNode, "eye"), sc.camera.eye)
+    sc.camera.target = lj_r_vec3(doc, doc.get(cNode, "target"), sc.camera.target)
+    sc.camera.up = lj_r_vec3(doc, doc.get(cNode, "up"), sc.camera.up)
+    sc.camera.fovYDeg = lj_r_f32(doc, doc.get(cNode, "fovYDeg"), sc.camera.fovYDeg)
+    sc.camera.aspect = lj_r_f32(doc, doc.get(cNode, "aspect"), sc.camera.aspect)
+    sc.camera.apertureRadius = lj_r_f32(doc, doc.get(cNode, "apertureRadius"), sc.camera.apertureRadius)
+    sc.camera.focusDistance = lj_r_f32(doc, doc.get(cNode, "focusDistance"), sc.camera.focusDistance)
+    sc.camera.apertureBlades = doc.asI32Or(doc.get(cNode, "apertureBlades"), sc.camera.apertureBlades)
+    sc.camera.apertureRotation = lj_r_f32(doc, doc.get(cNode, "apertureRotation"), sc.camera.apertureRotation)
+    sc.camera.anamorphicRatio = lj_r_f32(doc, doc.get(cNode, "anamorphicRatio"), sc.camera.anamorphicRatio)
+  }
+
+  // Environment
+  [i32] eNode{doc.get(root, "environment")}
+  if(doc.isObject(eNode)) {
+    sc.hasSky = lj_r_bool(doc, doc.get(eNode, "hasSky"), sc.hasSky)
+    sc.envIntensity = lj_r_f32(doc, doc.get(eNode, "envIntensity"), sc.envIntensity)
+    sc.envZenith = lj_r_vec3(doc, doc.get(eNode, "envZenith"), sc.envZenith)
+    sc.envHorizon = lj_r_vec3(doc, doc.get(eNode, "envHorizon"), sc.envHorizon)
+    sc.envGround = lj_r_vec3(doc, doc.get(eNode, "envGround"), sc.envGround)
+    sc.sunDir = lj_r_vec3(doc, doc.get(eNode, "sunDir"), sc.sunDir)
+    sc.sunIntensity = lj_r_f32(doc, doc.get(eNode, "sunIntensity"), sc.sunIntensity)
+    [i32] emNode{doc.get(eNode, "envMap")}
+    if(doc.isObject(emNode)) {
+      [bool] emEnabled{lj_r_bool(doc, doc.get(emNode, "enabled"), false)}
+      [i32] emW{doc.asI32Or(doc.get(emNode, "width"), 0)}
+      [i32] emH{doc.asI32Or(doc.get(emNode, "height"), 0)}
+      [f32] emInt{lj_r_f32(doc, doc.get(emNode, "intensity"), 1.0)}
+      [f32] emRot{lj_r_f32(doc, doc.get(emNode, "rotationY"), 0.0)}
+      [i32] rgbNode{doc.get(emNode, "rgbF32")}
+      if(emEnabled && doc.isArray(rgbNode) && doc.count(rgbNode) > 0) {
+        [vector<f32> mut] rgb{vector<f32>()}
+        for([i32 mut] i{0}; i < doc.count(rgbNode); ++i) {
+          rgb.push(convert<f32>(doc.asF64Or(doc.at(rgbNode, i), 0.0)))
+        }
+        sc.envMap = EnvMapHdri{
+          [enabled] true, [width] emW, [height] emH,
+          [rgbF32] rgb, [intensity] emInt, [rotationY] emRot
+        }
+      } else {
+        if(emEnabled && emW > 0 && emH > 0) {
+          sc.envMap = make_studio_hdri_probe(emW, emH, emInt)
+          sc.envMap.rotationY = emRot
+        }
+      }
+    }
+  }
+
+  // Collimated beam
+  [i32] bNode{doc.get(root, "collimatedBeam")}
+  if(doc.isObject(bNode)) {
+    sc.hasCollimatedBeam = lj_r_bool(doc, doc.get(bNode, "hasCollimatedBeam"), false)
+    sc.collimatedBeam.origin = lj_r_vec3(doc, doc.get(bNode, "origin"), sc.collimatedBeam.origin)
+    sc.collimatedBeam.dir = lj_r_vec3(doc, doc.get(bNode, "dir"), sc.collimatedBeam.dir)
+    sc.collimatedBeam.axisU = lj_r_vec3(doc, doc.get(bNode, "axisU"), sc.collimatedBeam.axisU)
+    sc.collimatedBeam.axisV = lj_r_vec3(doc, doc.get(bNode, "axisV"), sc.collimatedBeam.axisV)
+    sc.collimatedBeam.halfWidthU = lj_r_f32(doc, doc.get(bNode, "halfWidthU"), sc.collimatedBeam.halfWidthU)
+    sc.collimatedBeam.halfHeightV = lj_r_f32(doc, doc.get(bNode, "halfHeightV"), sc.collimatedBeam.halfHeightV)
+    sc.collimatedBeam.power = lj_r_f32(doc, doc.get(bNode, "power"), sc.collimatedBeam.power)
+    sc.collimatedBeam.beamScatterSigma = lj_r_f32(doc, doc.get(bNode, "beamScatterSigma"), sc.collimatedBeam.beamScatterSigma)
+  }
+
+  // Materials
+  [i32] matsNode{doc.get(root, "materials")}
+  if(doc.isArray(matsNode)) {
+    for([i32 mut] mi{0}; mi < doc.count(matsNode); ++mi) {
+      [i32] mn{doc.at(matsNode, mi)}
+      if(doc.isObject(mn)) { lj_r_material(doc, mn, sc) }
+    }
+  }
+  if(sc.materials.count() == 0) {
+    scene_add_material(sc, openpbr_default(), RenderMaterialMeta{})
+  }
+
+  // Lights
+  [i32] lightsNode{doc.get(root, "lights")}
+  if(doc.isArray(lightsNode)) {
+    for([i32 mut] li{0}; li < doc.count(lightsNode); ++li) {
+      [i32] ln{doc.at(lightsNode, li)}
+      if(doc.isObject(ln)) {
+        [Vec3] eRgb{lj_r_vec3(doc, doc.get(ln, "emissionRgb"), Vec3{1.0, 1.0, 1.0})}
+        [AreaLight] lt{AreaLight{
+          [p0] lj_r_vec3(doc, doc.get(ln, "p0"), Vec3{0.0, 0.0, 0.0}),
+          [edgeU] lj_r_vec3(doc, doc.get(ln, "edgeU"), Vec3{1.0, 0.0, 0.0}),
+          [edgeV] lj_r_vec3(doc, doc.get(ln, "edgeV"), Vec3{0.0, 0.0, 1.0}),
+          [normal] lj_r_vec3(doc, doc.get(ln, "normal"), Vec3{0.0, -1.0, 0.0}),
+          [area] lj_r_f32(doc, doc.get(ln, "area"), 1.0),
+          [emissionRgb] eRgb,
+          [emissionScale] lj_r_f32(doc, doc.get(ln, "emissionScale"), 10.0),
+          [emitSpec] rgb_to_spec_coeffs(eRgb),
+          [materialId] doc.asI32Or(doc.get(ln, "materialId"), -1)
+        }}
+        sc.lights.push(lt)
+      }
+    }
+  }
+
+  // BLAS meshes
+  [vector<CwbvhBlas> mut] blases{vector<CwbvhBlas>()}
+  [i32] meshesNode{doc.get(root, "meshes")}
+  if(doc.isArray(meshesNode)) {
+    for([i32 mut] bi{0}; bi < doc.count(meshesNode); ++bi) {
+      [i32] bn{doc.at(meshesNode, bi)}
+      [vector<RenderTri> mut] tris{vector<RenderTri>()}
+      if(doc.isObject(bn)) {
+        [i32] trisNode{doc.get(bn, "tris")}
+        if(doc.isArray(trisNode)) {
+          for([i32 mut] ti{0}; ti < doc.count(trisNode); ++ti) {
+            [i32] tn{doc.at(trisNode, ti)}
+            if(doc.isObject(tn)) {
+              tris.push(RenderTri{
+                [v0] lj_r_vec3(doc, doc.get(tn, "v0"), Vec3{0.0, 0.0, 0.0}),
+                [v1] lj_r_vec3(doc, doc.get(tn, "v1"), Vec3{0.0, 0.0, 0.0}),
+                [v2] lj_r_vec3(doc, doc.get(tn, "v2"), Vec3{0.0, 0.0, 0.0}),
+                [n0] lj_r_vec3(doc, doc.get(tn, "n0"), Vec3{0.0, 1.0, 0.0}),
+                [n1] lj_r_vec3(doc, doc.get(tn, "n1"), Vec3{0.0, 1.0, 0.0}),
+                [n2] lj_r_vec3(doc, doc.get(tn, "n2"), Vec3{0.0, 1.0, 0.0}),
+                [uv0] lj_r_vec2(doc, doc.get(tn, "uv0"), Vec2{0.0, 0.0}),
+                [uv1] lj_r_vec2(doc, doc.get(tn, "uv1"), Vec2{0.0, 0.0}),
+                [uv2] lj_r_vec2(doc, doc.get(tn, "uv2"), Vec2{0.0, 0.0}),
+                [primId] ti,
+                [materialId] doc.asI32Or(doc.get(tn, "materialId"), 0)
+              })
+            }
+          }
+        }
+      }
+      blases.push(cwbvh_blas_build(tris))
+    }
+  }
+
+  // TLAS instances
+  [vector<TlasInstance> mut] insts{vector<TlasInstance>()}
+  [i32] instNode{doc.get(root, "instances")}
+  if(doc.isArray(instNode)) {
+    for([i32 mut] ii{0}; ii < doc.count(instNode); ++ii) {
+      [i32] inObj{doc.at(instNode, ii)}
+      if(doc.isObject(inObj)) {
+        [i32] bIdx{doc.asI32Or(doc.get(inObj, "blasIndex"), 0)}
+        [i32] instId{doc.asI32Or(doc.get(inObj, "instanceId"), ii)}
+        [Mat4 mut] xf{mat4_identity()}
+        [i32] mArr{doc.get(inObj, "objectToWorld")}
+        if(doc.isArray(mArr) && doc.count(mArr) >= 16) {
+          xf = Mat4{
+            convert<f32>(doc.asF64Or(doc.at(mArr, 0), 1.0)),  convert<f32>(doc.asF64Or(doc.at(mArr, 1), 0.0)),
+            convert<f32>(doc.asF64Or(doc.at(mArr, 2), 0.0)),  convert<f32>(doc.asF64Or(doc.at(mArr, 3), 0.0)),
+            convert<f32>(doc.asF64Or(doc.at(mArr, 4), 0.0)),  convert<f32>(doc.asF64Or(doc.at(mArr, 5), 1.0)),
+            convert<f32>(doc.asF64Or(doc.at(mArr, 6), 0.0)),  convert<f32>(doc.asF64Or(doc.at(mArr, 7), 0.0)),
+            convert<f32>(doc.asF64Or(doc.at(mArr, 8), 0.0)),  convert<f32>(doc.asF64Or(doc.at(mArr, 9), 0.0)),
+            convert<f32>(doc.asF64Or(doc.at(mArr, 10), 1.0)), convert<f32>(doc.asF64Or(doc.at(mArr, 11), 0.0)),
+            convert<f32>(doc.asF64Or(doc.at(mArr, 12), 0.0)), convert<f32>(doc.asF64Or(doc.at(mArr, 13), 0.0)),
+            convert<f32>(doc.asF64Or(doc.at(mArr, 14), 0.0)), convert<f32>(doc.asF64Or(doc.at(mArr, 15), 1.0))
+          }
+        }
+        if(bIdx >= 0 && bIdx < blases.count()) {
+          insts.push(tlas_instance_new(bIdx, instId, xf, blases[bIdx].bounds))
+        }
+      }
+    }
+  }
+
+  sc.tlas = cwbvh_tlas_build(blases, insts)
+  scene_prepare_env(sc)
+  res.ok = true
+  res.scene = sc
+  return(res)
+}

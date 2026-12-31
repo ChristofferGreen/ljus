@@ -1,0 +1,318 @@
+// Ljus Self-Contained Showcase Scene Registry.
+// Provides 7 procedural spectral showcases with zero Heuristics / HalfEdgeMesh dependencies:
+//   1. "atelier"           - The Spectral Atelier (diamond, gold torus, titanium torus, SF11 prism + beam)
+//   2. "newton-prism"      - Newton SF11 Flint-Glass Prism + Collimated Xenon Dispersion Beam
+//   3. "bokeh-hdri"        - Hexagonal Bokeh & Studio HDRI (6-blade thin-lens DoF + studio probe)
+//   4. "glass-sphere"      - Dispersive Glass Sphere on Checkerboard
+//   5. "cornell-box"       - Spectral Cornell Box
+//   6. "iridescent-silk"   - Thin-Film Iridescent Shell (pure procedural triangles)
+//   7. "anamorphic-studio" - 2x Anamorphic Oval Bokeh Neon Studio
+//
+// Pure domain module (zero /std/ui/* or FFI imports) so primec --test runs on the VM.
+import /std/collections/*
+import /std/math/*
+import /std/text/*
+import /std/text/view/*
+import<"../math/mat4.prime">
+import<"./spectrum.prime">
+import<"./bvh_cwbvh.prime">
+import<"./bsdf_layered.prime">
+import<"./gpu_env_dof.prime">
+import<"./integrator_wavefront.prime">
+import<"./atelier_showcase.prime">
+import<"./prism_caustics.prime">
+
+[private return<f32> effects(none)] sh_pi() { return(3.14159265359f32) }
+[private return<f32> effects(none)] sh_two_pi() { return(6.28318530718f32) }
+
+[private return<void> effects(heap_alloc)]
+sh_push_tri_smooth(
+  [vector<RenderTri> mut] out,
+  [Vec3] a, [Vec3] b, [Vec3] c,
+  [Vec3] na, [Vec3] nb, [Vec3] nc,
+  [Vec2] ua, [Vec2] ub, [Vec2] uc,
+  [i32] matId
+) {
+  [i32] idx{out.count()}
+  out.push(RenderTri{
+    [v0] a, [v1] b, [v2] c, [n0] na, [n1] nb, [n2] nc,
+    [uv0] ua, [uv1] ub, [uv2] uc, [primId] idx, [materialId] matId
+  })
+}
+
+[private return<void> effects(heap_alloc)]
+sh_push_sphere(
+  [vector<RenderTri> mut] out,
+  [Vec3] center, [f32] radius, [i32] segsU, [i32] segsV, [i32] matId
+) {
+  for([i32 mut] j{0}; j < segsV; ++j) {
+    [f32] v0{convert<f32>(j) / convert<f32>(segsV)}
+    [f32] v1{convert<f32>(j + 1) / convert<f32>(segsV)}
+    [f32] th0{v0 * sh_pi()}
+    [f32] th1{v1 * sh_pi()}
+    [f32] s0{/std/math/sin(th0)}; [f32] c0{/std/math/cos(th0)}
+    [f32] s1{/std/math/sin(th1)}; [f32] c1{/std/math/cos(th1)}
+    for([i32 mut] i{0}; i < segsU; ++i) {
+      [f32] u0{convert<f32>(i) / convert<f32>(segsU)}
+      [f32] u1{convert<f32>(i + 1) / convert<f32>(segsU)}
+      [f32] ph0{u0 * sh_two_pi()}
+      [f32] ph1{u1 * sh_two_pi()}
+      [Vec3] n00{Vec3{s0 * /std/math/cos(ph0), c0, s0 * /std/math/sin(ph0)}}
+      [Vec3] n10{Vec3{s0 * /std/math/cos(ph1), c0, s0 * /std/math/sin(ph1)}}
+      [Vec3] n11{Vec3{s1 * /std/math/cos(ph1), c1, s1 * /std/math/sin(ph1)}}
+      [Vec3] n01{Vec3{s1 * /std/math/cos(ph0), c1, s1 * /std/math/sin(ph0)}}
+      [Vec3] p00{center.add(n00.mulScalar(radius))}
+      [Vec3] p10{center.add(n10.mulScalar(radius))}
+      [Vec3] p11{center.add(n11.mulScalar(radius))}
+      [Vec3] p01{center.add(n01.mulScalar(radius))}
+      sh_push_tri_smooth(out, p00, p10, p11, n00, n10, n11, Vec2{u0, v0}, Vec2{u1, v0}, Vec2{u1, v1}, matId)
+      sh_push_tri_smooth(out, p00, p11, p01, n00, n11, n01, Vec2{u0, v0}, Vec2{u1, v1}, Vec2{u0, v1}, matId)
+    }
+  }
+}
+
+[private return<void> effects(heap_alloc)]
+sh_push_plane_xz(
+  [vector<RenderTri> mut] out,
+  [f32] y, [f32] halfExt, [i32] matId
+) {
+  [Vec3] n{Vec3{0.0, 1.0, 0.0}}
+  [Vec3] p0{Vec3{-halfExt, y, -halfExt}}
+  [Vec3] p1{Vec3{halfExt, y, -halfExt}}
+  [Vec3] p2{Vec3{halfExt, y, halfExt}}
+  [Vec3] p3{Vec3{-halfExt, y, halfExt}}
+  sh_push_tri_smooth(out, p0, p3, p2, n, n, n, Vec2{0.0, 0.0}, Vec2{0.0, 1.0}, Vec2{1.0, 1.0}, matId)
+  sh_push_tri_smooth(out, p0, p2, p1, n, n, n, Vec2{0.0, 0.0}, Vec2{1.0, 1.0}, Vec2{1.0, 0.0}, matId)
+}
+
+[public return<vector<String>> effects(heap_alloc)]
+ljus_preset_names() {
+  [vector<String> mut] names{vector<String>()}
+  names.push("atelier")
+  names.push("newton-prism")
+  names.push("bokeh-hdri")
+  names.push("glass-sphere")
+  names.push("cornell-box")
+  names.push("iridescent-silk")
+  names.push("anamorphic-studio")
+  return(names)
+}
+
+// 3. Hexagonal Bokeh & Studio HDRI Showcase
+[public return<RenderScene> effects(heap_alloc)]
+build_bokeh_hdri_scene([f32] aspect) {
+  [RenderScene mut] sc{RenderScene{}}
+  sc.hasSky = false
+  sc.envMap = make_studio_hdri_probe(64, 32, 1.25)
+  sc.camera = RenderCamera{
+    [eye] Vec3{0.0, 1.15, 4.4}, [target] Vec3{0.0, 0.55, 0.0}, [up] Vec3{0.0, 1.0, 0.0},
+    [fovYDeg] 36.0, [aspect] /std/math/max(0.05, aspect),
+    [apertureRadius] 0.14, [focusDistance] 4.45,
+    [apertureBlades] 6, [apertureRotation] 0.25, [anamorphicRatio] 1.0
+  }
+
+  // 0: Checkerboard slate floor
+  scene_add_material(sc,
+    OpenPbrMaterial{[baseColor] Vec3{0.22, 0.23, 0.25}, [specularWeight] 0.65, [specularRoughness] 0.14},
+    RenderMaterialMeta{[texType] TEX_CHECKERBOARD(), [texScale] 1.5, [texUseWorldXZ] true,
+      [texColorA] Vec3{0.22, 0.23, 0.25}, [texColorB] Vec3{0.07, 0.075, 0.085}})
+  // 1: Hero SF11 Glass
+  scene_add_material(sc,
+    OpenPbrMaterial{[baseColor] Vec3{1.0, 1.0, 1.0}, [specularWeight] 1.0, [specularRoughness] 0.015,
+      [specularIor] 1.785, [transmissionWeight] 1.0, [transmissionColor] Vec3{0.94, 0.98, 1.0},
+      [transmissionDispersionAbbe] 23.8},
+    RenderMaterialMeta{[isGlass] true, [useGlassPreset] true, [glassPreset] GlassPreset.sf11, [mediumPriority] 20})
+  // 2: Brushed Gold
+  scene_add_material(sc,
+    OpenPbrMaterial{[baseColor] Vec3{1.0, 0.78, 0.34}, [baseMetalness] 1.0, [specularRoughness] 0.08},
+    RenderMaterialMeta{})
+  // 3: Iridescent Ceramic
+  scene_add_material(sc,
+    OpenPbrMaterial{[baseColor] Vec3{0.18, 0.20, 0.26}, [specularWeight] 1.0, [specularRoughness] 0.12,
+      [coatWeight] 1.0, [coatRoughness] 0.04, [thinFilmWeight] 1.0, [thinFilmThicknessNm] 410.0, [thinFilmIor] 1.48},
+    RenderMaterialMeta{})
+  // 4..6: Distant bokeh glint lights
+  scene_add_material(sc, OpenPbrMaterial{[baseColor] Vec3{1.0, 0.9, 0.65}, [emissionColor] Vec3{1.0, 0.85, 0.55}, [emissionLuminance] 32.0}, RenderMaterialMeta{})
+  scene_add_material(sc, OpenPbrMaterial{[baseColor] Vec3{0.45, 0.78, 1.0}, [emissionColor] Vec3{0.45, 0.78, 1.0}, [emissionLuminance] 28.0}, RenderMaterialMeta{})
+  scene_add_material(sc, OpenPbrMaterial{[baseColor] Vec3{1.0, 0.45, 0.62}, [emissionColor] Vec3{1.0, 0.45, 0.62}, [emissionLuminance] 26.0}, RenderMaterialMeta{})
+
+  [vector<RenderTri> mut] tris{vector<RenderTri>()}
+  sh_push_plane_xz(tris, 0.0, 14.0, 0)
+  sh_push_sphere(tris, Vec3{0.0, 0.62, 0.0}, 0.62, 32, 16, 1)
+  sh_push_sphere(tris, Vec3{-1.25, 0.42, 0.65}, 0.42, 24, 12, 2)
+  sh_push_sphere(tris, Vec3{1.22, 0.46, -0.55}, 0.46, 24, 12, 3)
+  // Background bokeh orbs
+  sh_push_sphere(tris, Vec3{-2.6, 1.45, -5.5}, 0.14, 12, 8, 4)
+  sh_push_sphere(tris, Vec3{-1.1, 2.05, -6.4}, 0.12, 12, 8, 5)
+  sh_push_sphere(tris, Vec3{0.85, 1.75, -5.8}, 0.13, 12, 8, 6)
+  sh_push_sphere(tris, Vec3{2.45, 1.35, -6.2}, 0.14, 12, 8, 4)
+  sh_push_sphere(tris, Vec3{0.05, 2.45, -7.2}, 0.11, 12, 8, 5)
+
+  [vector<CwbvhBlas> mut] blases{vector<CwbvhBlas>()}
+  [vector<TlasInstance> mut] insts{vector<TlasInstance>()}
+  [CwbvhBlas] blas{cwbvh_blas_build(tris)}
+  insts.push(tlas_instance_new(0, 0, mat4_identity(), blas.bounds))
+  blases.push(blas)
+  sc.tlas = cwbvh_tlas_build(blases, insts)
+  sc.lights.push(make_area_light_quad(Vec3{2.8, 4.2, 2.8}, Vec3{1.1, 0.0, 0.0}, Vec3{0.0, 0.0, -1.1}, Vec3{1.0, 0.94, 0.86}, 14.0, -1))
+  scene_prepare_env(sc)
+  return(sc)
+}
+
+// 6. Iridescent Thin-Film Silk Shell (pure procedural wave-sheet triangles)
+[public return<RenderScene> effects(heap_alloc)]
+build_iridescent_silk_scene([f32] aspect) {
+  [RenderScene mut] sc{RenderScene{}}
+  sc.hasSky = true
+  sc.envIntensity = 0.85
+  sc.envZenith = Vec3{0.06, 0.09, 0.18}
+  sc.envHorizon = Vec3{0.22, 0.25, 0.34}
+  sc.envGround = Vec3{0.04, 0.04, 0.05}
+  sc.camera = RenderCamera{
+    [eye] Vec3{0.0, 1.55, 3.85}, [target] Vec3{0.0, 0.45, 0.0}, [up] Vec3{0.0, 1.0, 0.0},
+    [fovYDeg] 38.0, [aspect] /std/math/max(0.05, aspect)
+  }
+
+  scene_add_material(sc,
+    OpenPbrMaterial{[baseColor] Vec3{0.05, 0.055, 0.07}, [specularWeight] 0.55, [specularRoughness] 0.22},
+    RenderMaterialMeta{})
+  scene_add_material(sc,
+    OpenPbrMaterial{[baseColor] Vec3{0.10, 0.12, 0.18}, [baseMetalness] 0.65, [specularRoughness] 0.14,
+      [coatWeight] 1.0, [coatRoughness] 0.06, [thinFilmWeight] 1.0, [thinFilmThicknessNm] 465.0, [thinFilmIor] 1.52},
+    RenderMaterialMeta{})
+  scene_add_material(sc,
+    OpenPbrMaterial{[baseColor] Vec3{0.92, 0.80, 0.52}, [baseMetalness] 1.0, [specularRoughness] 0.12},
+    RenderMaterialMeta{})
+
+  [vector<RenderTri> mut] tris{vector<RenderTri>()}
+  sh_push_plane_xz(tris, 0.0, 12.0, 0)
+  // Rippled silk shell (24x24 grid)
+  [i32] gx{24}; [i32] gz{24}
+  [f32] span{2.6}
+  for([i32 mut] j{0}; j < gz; ++j) {
+    for([i32 mut] i{0}; i < gx; ++i) {
+      [f32] u0{convert<f32>(i) / convert<f32>(gx)}; [f32] u1{convert<f32>(i + 1) / convert<f32>(gx)}
+      [f32] v0{convert<f32>(j) / convert<f32>(gz)}; [f32] v1{convert<f32>(j + 1) / convert<f32>(gz)}
+      [f32] x0{(u0 - 0.5) * span}; [f32] x1{(u1 - 0.5) * span}
+      [f32] z0{(v0 - 0.5) * span}; [f32] z1{(v1 - 0.5) * span}
+      [f32] y00{0.55 + 0.24 * /std/math/sin(x0 * 3.1) * /std/math/cos(z0 * 2.7) + 0.12 * /std/math/sin((x0 + z0) * 4.0)}
+      [f32] y10{0.55 + 0.24 * /std/math/sin(x1 * 3.1) * /std/math/cos(z0 * 2.7) + 0.12 * /std/math/sin((x1 + z0) * 4.0)}
+      [f32] y11{0.55 + 0.24 * /std/math/sin(x1 * 3.1) * /std/math/cos(z1 * 2.7) + 0.12 * /std/math/sin((x1 + z1) * 4.0)}
+      [f32] y01{0.55 + 0.24 * /std/math/sin(x0 * 3.1) * /std/math/cos(z1 * 2.7) + 0.12 * /std/math/sin((x0 + z1) * 4.0)}
+      [Vec3] p00{Vec3{x0, y00, z0}}; [Vec3] p10{Vec3{x1, y10, z0}}
+      [Vec3] p11{Vec3{x1, y11, z1}}; [Vec3] p01{Vec3{x0, y01, z1}}
+      [Vec3] nA{vec3_normalize(p01.sub(p00).cross(p11.sub(p00)))}
+      [Vec3] nB{vec3_normalize(p11.sub(p00).cross(p10.sub(p00)))}
+      sh_push_tri_smooth(tris, p00, p01, p11, nA, nA, nA, Vec2{u0, v0}, Vec2{u0, v1}, Vec2{u1, v1}, 1)
+      sh_push_tri_smooth(tris, p00, p11, p10, nB, nB, nB, Vec2{u0, v0}, Vec2{u1, v1}, Vec2{u1, v0}, 1)
+    }
+  }
+  sh_push_sphere(tris, Vec3{0.0, 1.05, 0.0}, 0.28, 24, 12, 2)
+
+  [vector<CwbvhBlas> mut] blases{vector<CwbvhBlas>()}
+  [vector<TlasInstance> mut] insts{vector<TlasInstance>()}
+  [CwbvhBlas] blas{cwbvh_blas_build(tris)}
+  insts.push(tlas_instance_new(0, 0, mat4_identity(), blas.bounds))
+  blases.push(blas)
+  sc.tlas = cwbvh_tlas_build(blases, insts)
+  sc.lights.push(make_area_light_quad(Vec3{-2.4, 3.6, 2.2}, Vec3{0.9, 0.0, 0.0}, Vec3{0.0, 0.0, -0.9}, Vec3{1.0, 0.90, 0.78}, 18.0, -1))
+  sc.lights.push(make_area_light_quad(Vec3{2.8, 2.4, -1.8}, Vec3{0.8, 0.0, 0.0}, Vec3{0.0, 0.8, 0.0}, Vec3{0.55, 0.78, 1.0}, 14.0, -1))
+  scene_prepare_env(sc)
+  return(sc)
+}
+
+// 7. 2x Anamorphic Oval Bokeh Neon Studio
+[public return<RenderScene> effects(heap_alloc)]
+build_anamorphic_studio_scene([f32] aspect) {
+  [RenderScene mut] sc{RenderScene{}}
+  sc.hasSky = false
+  sc.envMap = make_studio_hdri_probe(64, 32, 0.45)
+  sc.camera = RenderCamera{
+    [eye] Vec3{0.0, 0.95, 4.6}, [target] Vec3{0.0, 0.62, 0.0}, [up] Vec3{0.0, 1.0, 0.0},
+    [fovYDeg] 34.0, [aspect] /std/math/max(0.05, aspect),
+    [apertureRadius] 0.16, [focusDistance] 4.62,
+    [apertureBlades] 0, [apertureRotation] 0.0, [anamorphicRatio] 2.0
+  }
+
+  scene_add_material(sc,
+    OpenPbrMaterial{[baseColor] Vec3{0.04, 0.045, 0.06}, [specularWeight] 0.9, [specularRoughness] 0.09},
+    RenderMaterialMeta{})
+  scene_add_material(sc,
+    OpenPbrMaterial{[baseColor] Vec3{0.95, 0.97, 1.0}, [specularWeight] 1.0, [specularRoughness] 0.02,
+      [transmissionWeight] 1.0, [transmissionDispersionAbbe] 32.0},
+    RenderMaterialMeta{[isGlass] true, [useGlassPreset] true, [glassPreset] GlassPreset.diamond, [mediumPriority] 20})
+  scene_add_material(sc,
+    OpenPbrMaterial{[baseColor] Vec3{0.95, 0.68, 0.30}, [baseMetalness] 1.0, [specularRoughness] 0.07},
+    RenderMaterialMeta{})
+  // Neon bokeh emitters (cyan, magenta, amber)
+  scene_add_material(sc, OpenPbrMaterial{[emissionColor] Vec3{0.18, 0.92, 1.0}, [emissionLuminance] 45.0}, RenderMaterialMeta{})
+  scene_add_material(sc, OpenPbrMaterial{[emissionColor] Vec3{1.0, 0.22, 0.68}, [emissionLuminance] 42.0}, RenderMaterialMeta{})
+  scene_add_material(sc, OpenPbrMaterial{[emissionColor] Vec3{1.0, 0.72, 0.22}, [emissionLuminance] 38.0}, RenderMaterialMeta{})
+
+  [vector<RenderTri> mut] tris{vector<RenderTri>()}
+  sh_push_plane_xz(tris, 0.0, 14.0, 0)
+  sh_push_sphere(tris, Vec3{0.0, 0.62, 0.0}, 0.62, 32, 16, 1)
+  sh_push_sphere(tris, Vec3{-1.35, 0.40, 0.35}, 0.40, 24, 12, 2)
+  sh_push_sphere(tris, Vec3{-2.4, 1.35, -5.2}, 0.12, 12, 8, 3)
+  sh_push_sphere(tris, Vec3{-1.2, 1.85, -6.0}, 0.11, 12, 8, 4)
+  sh_push_sphere(tris, Vec3{0.35, 1.55, -5.4}, 0.12, 12, 8, 5)
+  sh_push_sphere(tris, Vec3{1.65, 2.05, -6.2}, 0.12, 12, 8, 3)
+  sh_push_sphere(tris, Vec3{2.65, 1.25, -5.8}, 0.13, 12, 8, 4)
+
+  [vector<CwbvhBlas> mut] blases{vector<CwbvhBlas>()}
+  [vector<TlasInstance> mut] insts{vector<TlasInstance>()}
+  [CwbvhBlas] blas{cwbvh_blas_build(tris)}
+  insts.push(tlas_instance_new(0, 0, mat4_identity(), blas.bounds))
+  blases.push(blas)
+  sc.tlas = cwbvh_tlas_build(blases, insts)
+  sc.lights.push(make_area_light_quad(Vec3{-2.5, 3.8, 2.6}, Vec3{0.8, 0.0, 0.0}, Vec3{0.0, 0.0, -0.8}, Vec3{0.35, 0.85, 1.0}, 16.0, -1))
+  sc.lights.push(make_area_light_quad(Vec3{2.5, 3.6, 2.2}, Vec3{0.8, 0.0, 0.0}, Vec3{0.0, 0.0, -0.8}, Vec3{1.0, 0.42, 0.72}, 15.0, -1))
+  scene_prepare_env(sc)
+  return(sc)
+}
+
+[private return<bool> effects(none)]
+sh_eq([StringView] a, [StringView] b) {
+  if(a.count() != b.count()) { return(false) }
+  for([i32 mut] i{0}; i < a.count(); ++i) {
+    if(a.byteAt(i) != b.byteAt(i)) { return(false) }
+  }
+  return(true)
+}
+
+[public return<RenderScene> effects(heap_alloc)]
+build_ljus_preset_scene([StringView] name, [f32] aspect) {
+  [f32] asp{/std/math/max(0.05, aspect)}
+  if(sh_eq(name, "atelier")) {
+    [RenderScene mut] sc{build_spectral_atelier_scene()}
+    sc.camera.aspect = asp
+    return(sc)
+  }
+  if(sh_eq(name, "newton-prism")) {
+    [RenderScene mut] sc{build_newton_prism_scene()}
+    sc.camera.aspect = asp
+    return(sc)
+  }
+  if(sh_eq(name, "bokeh-hdri")) {
+    return(build_bokeh_hdri_scene(asp))
+  }
+  if(sh_eq(name, "glass-sphere")) {
+    [RenderScene mut] sc{build_glass_sphere_checkerboard_scene()}
+    sc.camera.aspect = asp
+    return(sc)
+  }
+  if(sh_eq(name, "cornell-box")) {
+    [RenderScene mut] sc{build_cornell_box_scene()}
+    sc.camera.aspect = asp
+    return(sc)
+  }
+  if(sh_eq(name, "iridescent-silk")) {
+    return(build_iridescent_silk_scene(asp))
+  }
+  if(sh_eq(name, "anamorphic-studio")) {
+    return(build_anamorphic_studio_scene(asp))
+  }
+  [RenderScene mut] fallback{build_spectral_atelier_scene()}
+  fallback.camera.aspect = asp
+  return(fallback)
+}

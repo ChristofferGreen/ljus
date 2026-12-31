@@ -1,0 +1,419 @@
+// 3D & 2D geometry primitives: Ray, AABB, Plane, Frustum, Moller-Trumbore, picking & angles.
+import /std/math/*
+import /std/maybe/*
+import<"./mat4.prime">
+
+[public struct]
+Ray() {
+  [public Vec3] origin{Vec3{0.0, 0.0, 0.0}}
+  [public Vec3] dir{Vec3{0.0, 0.0, -1.0}}
+}
+
+[public return<Ray> effects(none)]
+unproject_ray([f32] sx, [f32] sy, [f32] vpX, [f32] vpY, [f32] vpW, [f32] vpH, [Mat4] invViewProj) {
+  ndcX{((sx - vpX) / vpW) * 2.0 - 1.0}
+  ndcY{1.0 - ((sy - vpY) / vpH) * 2.0}
+  nearPt{mat4_transform_point(invViewProj, Vec3{ndcX, ndcY, 0.0})}
+  farPt{mat4_transform_point(invViewProj, Vec3{ndcX, ndcY, 1.0})}
+  return(Ray{[origin] nearPt, [dir] vec3_normalize(farPt.sub(nearPt))})
+}
+
+[public return<Vec3> effects(none)]
+ray_point_at([Ray] ray, [f32] t) {
+  return(ray.origin.add(ray.dir.mulScalar(t)))
+}
+
+[public return<f32> effects(none)]
+ray_point_closest_t([Ray] ray, [Vec3] pt) {
+  denom{vec3_length_sq(ray.dir)}
+  if(denom <= 1.0e-12) {
+    return(0.0)
+  }
+  return(pt.sub(ray.origin).dot(ray.dir) / denom)
+}
+
+[public return<f32> effects(none)]
+ray_point_dist_sq([Ray] ray, [Vec3] pt) {
+  t{/std/math/max(0.0, ray_point_closest_t(ray, pt))}
+  closest{ray_point_at(ray, t)}
+  return(vec3_length_sq(pt.sub(closest)))
+}
+
+// --- AABB ---
+
+[public struct]
+AABB() {
+  [public Vec3] minPt{Vec3{0.0, 0.0, 0.0}}
+  [public Vec3] maxPt{Vec3{0.0, 0.0, 0.0}}
+}
+
+[public return<AABB> effects(none)]
+aabb_empty() {
+  inf{1.0e30}
+  return(AABB{[minPt] Vec3{inf, inf, inf}, [maxPt] Vec3{-inf, -inf, -inf}})
+}
+
+[public return<bool> effects(none)]
+aabb_is_valid([AABB] b) {
+  return(b.minPt.x <= b.maxPt.x && b.minPt.y <= b.maxPt.y && b.minPt.z <= b.maxPt.z)
+}
+
+[public return<AABB> effects(none)]
+aabb_expand_point([AABB] b, [Vec3] p) {
+  return(AABB{
+    [minPt] Vec3{
+      /std/math/min(b.minPt.x, p.x),
+      /std/math/min(b.minPt.y, p.y),
+      /std/math/min(b.minPt.z, p.z)
+    },
+    [maxPt] Vec3{
+      /std/math/max(b.maxPt.x, p.x),
+      /std/math/max(b.maxPt.y, p.y),
+      /std/math/max(b.maxPt.z, p.z)
+    }
+  })
+}
+
+[public return<AABB> effects(none)]
+aabb_expand_box([AABB] a, [AABB] b) {
+  if(!aabb_is_valid(b)) {
+    return(a)
+  }
+  if(!aabb_is_valid(a)) {
+    return(b)
+  }
+  return(aabb_expand_point(aabb_expand_point(a, b.minPt), b.maxPt))
+}
+
+[public return<Vec3> effects(none)]
+aabb_center([AABB] b) {
+  return(b.minPt.add(b.maxPt).mulScalar(0.5))
+}
+
+[public return<Vec3> effects(none)]
+aabb_extents([AABB] b) {
+  return(b.maxPt.sub(b.minPt))
+}
+
+[public return<bool> effects(none)]
+aabb_overlaps([AABB] a, [AABB] b) {
+  if(!aabb_is_valid(a) || !aabb_is_valid(b)) {
+    return(false)
+  }
+  return(
+    a.minPt.x <= b.maxPt.x && a.maxPt.x >= b.minPt.x &&
+    a.minPt.y <= b.maxPt.y && a.maxPt.y >= b.minPt.y &&
+    a.minPt.z <= b.maxPt.z && a.maxPt.z >= b.minPt.z
+  )
+}
+
+[public return<Maybe<f32>> effects(none)]
+aabb_ray_intersect([AABB] box, [Ray] ray) {
+  if(!aabb_is_valid(box)) {
+    return(none<f32>())
+  }
+  [mut] tMin{-1.0e30}
+  [mut] tMax{1.0e30}
+
+  // X slab
+  if(/std/math/abs(ray.dir.x) < 1.0e-8) {
+    if(ray.origin.x < box.minPt.x || ray.origin.x > box.maxPt.x) {
+      return(none<f32>())
+    }
+  } else {
+    invD{1.0 / ray.dir.x}
+    [mut] t0{(box.minPt.x - ray.origin.x) * invD}
+    [mut] t1{(box.maxPt.x - ray.origin.x) * invD}
+    if(t0 > t1) { tmp{t0}; t0 = t1; t1 = tmp }
+    tMin = /std/math/max(tMin, t0)
+    tMax = /std/math/min(tMax, t1)
+    if(tMin > tMax) { return(none<f32>()) }
+  }
+
+  // Y slab
+  if(/std/math/abs(ray.dir.y) < 1.0e-8) {
+    if(ray.origin.y < box.minPt.y || ray.origin.y > box.maxPt.y) {
+      return(none<f32>())
+    }
+  } else {
+    invD{1.0 / ray.dir.y}
+    [mut] t0{(box.minPt.y - ray.origin.y) * invD}
+    [mut] t1{(box.maxPt.y - ray.origin.y) * invD}
+    if(t0 > t1) { tmp{t0}; t0 = t1; t1 = tmp }
+    tMin = /std/math/max(tMin, t0)
+    tMax = /std/math/min(tMax, t1)
+    if(tMin > tMax) { return(none<f32>()) }
+  }
+
+  // Z slab
+  if(/std/math/abs(ray.dir.z) < 1.0e-8) {
+    if(ray.origin.z < box.minPt.z || ray.origin.z > box.maxPt.z) {
+      return(none<f32>())
+    }
+  } else {
+    invD{1.0 / ray.dir.z}
+    [mut] t0{(box.minPt.z - ray.origin.z) * invD}
+    [mut] t1{(box.maxPt.z - ray.origin.z) * invD}
+    if(t0 > t1) { tmp{t0}; t0 = t1; t1 = tmp }
+    tMin = /std/math/max(tMin, t0)
+    tMax = /std/math/min(tMax, t1)
+    if(tMin > tMax) { return(none<f32>()) }
+  }
+
+  if(tMax < 0.0) {
+    return(none<f32>())
+  }
+  return(some<f32>(/std/math/max(0.0, tMin)))
+}
+
+// --- Plane ---
+
+[public struct]
+Plane() {
+  [public Vec3] normal{Vec3{0.0, 1.0, 0.0}}
+  [public f32] d{0.0}
+}
+
+[public return<Plane> effects(none)]
+plane_from_point_normal([Vec3] pt, [Vec3] normal) {
+  n{vec3_normalize(normal)}
+  return(Plane{[normal] n, [d] -n.dot(pt)})
+}
+
+[public return<Plane> effects(none)]
+plane_normalize([Plane] p) {
+  len{vec3_length(p.normal)}
+  if(len <= 1.0e-12) {
+    return(p)
+  }
+  inv{1.0 / len}
+  return(Plane{[normal] p.normal.mulScalar(inv), [d] p.d * inv})
+}
+
+[public return<f32> effects(none)]
+plane_signed_dist([Plane] plane, [Vec3] pt) {
+  return(plane.normal.dot(pt) + plane.d)
+}
+
+[public return<Maybe<f32>> effects(none)]
+plane_ray_intersect([Plane] plane, [Ray] ray) {
+  denom{plane.normal.dot(ray.dir)}
+  if(/std/math/abs(denom) <= 1.0e-8) {
+    return(none<f32>())
+  }
+  t{-(plane.normal.dot(ray.origin) + plane.d) / denom}
+  if(t < 0.0) {
+    return(none<f32>())
+  }
+  return(some<f32>(t))
+}
+
+// --- Frustum ---
+
+[public struct]
+Frustum() {
+  [public Plane] left{Plane{}}
+  [public Plane] right{Plane{}}
+  [public Plane] bottom{Plane{}}
+  [public Plane] top{Plane{}}
+  [public Plane] near{Plane{}}
+  [public Plane] far{Plane{}}
+}
+
+// Gribb-Hartmann plane extraction for row-major Metal [0, 1] NDC depth viewProj.
+[public return<Frustum> effects(none)]
+frustum_from_view_proj([Mat4] vp) {
+  return(Frustum{
+    [left] plane_normalize(Plane{
+      [normal] Vec3{vp.m30 + vp.m00, vp.m31 + vp.m01, vp.m32 + vp.m02},
+      [d] vp.m33 + vp.m03
+    }),
+    [right] plane_normalize(Plane{
+      [normal] Vec3{vp.m30 - vp.m00, vp.m31 - vp.m01, vp.m32 - vp.m02},
+      [d] vp.m33 - vp.m03
+    }),
+    [bottom] plane_normalize(Plane{
+      [normal] Vec3{vp.m30 + vp.m10, vp.m31 + vp.m11, vp.m32 + vp.m12},
+      [d] vp.m33 + vp.m13
+    }),
+    [top] plane_normalize(Plane{
+      [normal] Vec3{vp.m30 - vp.m10, vp.m31 - vp.m11, vp.m32 - vp.m12},
+      [d] vp.m33 - vp.m13
+    }),
+    [near] plane_normalize(Plane{
+      [normal] Vec3{vp.m20, vp.m21, vp.m22},
+      [d] vp.m23
+    }),
+    [far] plane_normalize(Plane{
+      [normal] Vec3{vp.m30 - vp.m20, vp.m31 - vp.m21, vp.m32 - vp.m22},
+      [d] vp.m33 - vp.m23
+    })
+  })
+}
+
+[public return<bool> effects(none)]
+frustum_contains_point([Frustum] f, [Vec3] p) {
+  return(
+    plane_signed_dist(f.left, p) >= 0.0 &&
+    plane_signed_dist(f.right, p) >= 0.0 &&
+    plane_signed_dist(f.bottom, p) >= 0.0 &&
+    plane_signed_dist(f.top, p) >= 0.0 &&
+    plane_signed_dist(f.near, p) >= 0.0 &&
+    plane_signed_dist(f.far, p) >= 0.0
+  )
+}
+
+[private return<bool> effects(none)]
+plane_aabb_outside([Plane] pl, [AABB] box) {
+  px{if(pl.normal.x >= 0.0) { box.maxPt.x } else { box.minPt.x }}
+  py{if(pl.normal.y >= 0.0) { box.maxPt.y } else { box.minPt.y }}
+  pz{if(pl.normal.z >= 0.0) { box.maxPt.z } else { box.minPt.z }}
+  return(plane_signed_dist(pl, Vec3{px, py, pz}) < 0.0)
+}
+
+[public return<bool> effects(none)]
+frustum_intersects_aabb([Frustum] f, [AABB] box) {
+  if(!aabb_is_valid(box)) {
+    return(false)
+  }
+  if(plane_aabb_outside(f.left, box)) { return(false) }
+  if(plane_aabb_outside(f.right, box)) { return(false) }
+  if(plane_aabb_outside(f.bottom, box)) { return(false) }
+  if(plane_aabb_outside(f.top, box)) { return(false) }
+  if(plane_aabb_outside(f.near, box)) { return(false) }
+  if(plane_aabb_outside(f.far, box)) { return(false) }
+  return(true)
+}
+
+// --- Ray-Triangle (Moller-Trumbore) ---
+
+[public struct]
+TriHit() {
+  [public bool] hit{false}
+  [public f32] t{0.0}
+  [public f32] u{0.0}
+  [public f32] v{0.0}
+}
+
+[public return<TriHit> effects(none)]
+ray_triangle_intersect([Ray] ray, [Vec3] v0, [Vec3] v1, [Vec3] v2, [bool] cullBackfaces) {
+  eps{1.0e-7}
+  e1{v1.sub(v0)}
+  e2{v2.sub(v0)}
+  h{ray.dir.cross(e2)}
+  det{e1.dot(h)}
+  if(cullBackfaces) {
+    if(det < eps) { return(TriHit{}) }
+  } else {
+    if(/std/math/abs(det) < eps) { return(TriHit{}) }
+  }
+  invDet{1.0 / det}
+  s{ray.origin.sub(v0)}
+  u{invDet * s.dot(h)}
+  if(u < -1.0e-6 || u > 1.0 + 1.0e-6) {
+    return(TriHit{})
+  }
+  q{s.cross(e1)}
+  v{invDet * ray.dir.dot(q)}
+  if(v < -1.0e-6 || u + v > 1.0 + 1.0e-6) {
+    return(TriHit{})
+  }
+  t{invDet * e2.dot(q)}
+  if(t < 0.0) {
+    return(TriHit{})
+  }
+  return(TriHit{[hit] true, [t] t, [u] u, [v] v})
+}
+
+// --- Ray-Line / Ray-Segment closest approach ---
+
+[public struct]
+RayLineHit() {
+  [public bool] valid{false}
+  [public f32] rayT{0.0}
+  [public f32] lineT{0.0}
+  [public f32] dist{0.0}
+}
+
+[public return<RayLineHit> effects(none)]
+ray_line_closest([Ray] ray, [Vec3] lineA, [Vec3] lineB, [bool] clampSegment) {
+  u{ray.dir}
+  v{lineB.sub(lineA)}
+  w{ray.origin.sub(lineA)}
+  a{u.dot(u)}
+  b{u.dot(v)}
+  c{v.dot(v)}
+  d{u.dot(w)}
+  e{v.dot(w)}
+  if(a <= 1.0e-12 || c <= 1.0e-12) {
+    return(RayLineHit{})
+  }
+  denom{a * c - b * b}
+  [mut] s{0.0}
+  [mut] t{0.0}
+  if(/std/math/abs(denom) < 1.0e-8) {
+    s = 0.0
+    t = e / c
+  } else {
+    s = (b * e - c * d) / denom
+    t = (a * e - b * d) / denom
+  }
+  if(s < 0.0) {
+    s = 0.0
+    t = e / c
+  }
+  if(clampSegment) {
+    clampedT{/std/math/clamp(t, 0.0, 1.0)}
+    if(clampedT != t) {
+      t = clampedT
+      s = /std/math/max(0.0, (b * t - d) / a)
+    }
+  }
+  pRay{ray.origin.add(u.mulScalar(s))}
+  pLine{lineA.add(v.mulScalar(t))}
+  dist{vec3_length(pRay.sub(pLine))}
+  return(RayLineHit{[valid] true, [rayT] s, [lineT] t, [dist] dist})
+}
+
+// --- 2D picking & marquee helpers ---
+
+[public return<f32> effects(none)]
+point_segment_dist_sq_2d([f32] px, [f32] py, [f32] ax, [f32] ay, [f32] bx, [f32] by) {
+  abx{bx - ax}
+  aby{by - ay}
+  lenSq{abx * abx + aby * aby}
+  if(lenSq <= 1.0e-12) {
+    dx{px - ax}
+    dy{py - ay}
+    return(dx * dx + dy * dy)
+  }
+  t{/std/math/clamp(((px - ax) * abx + (py - ay) * aby) / lenSq, 0.0, 1.0)}
+  cx{ax + abx * t}
+  cy{ay + aby * t}
+  dx{px - cx}
+  dy{py - cy}
+  return(dx * dx + dy * dy)
+}
+
+[public return<bool> effects(none)]
+point_in_rect_2d([f32] px, [f32] py, [f32] rx0, [f32] ry0, [f32] rx1, [f32] ry1) {
+  minX{/std/math/min(rx0, rx1)}
+  maxX{/std/math/max(rx0, rx1)}
+  minY{/std/math/min(ry0, ry1)}
+  maxY{/std/math/max(ry0, ry1)}
+  return(px >= minX && px <= maxX && py >= minY && py <= maxY)
+}
+
+// Signed angle in radians from vector a to b around plane normal.
+[public return<f32> effects(none)]
+signed_angle_on_plane([Vec3] a, [Vec3] b, [Vec3] normal) {
+  n{vec3_normalize(normal)}
+  pa{a.sub(n.mulScalar(a.dot(n)))}
+  pb{b.sub(n.mulScalar(b.dot(n)))}
+  if(vec3_length_sq(pa) <= 1.0e-12 || vec3_length_sq(pb) <= 1.0e-12) {
+    return(0.0)
+  }
+  sinA{n.dot(pa.cross(pb))}
+  cosA{pa.dot(pb)}
+  return(/std/math/atan2(sinA, cosA))
+}

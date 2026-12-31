@@ -1,0 +1,256 @@
+// PRISM Software 8-Wide CWBVH GPU Ray Traversal & Shadow Trace Kernels.
+// Extracted from gpu_wavefront.prime so every .prime file stays well under 1,000 lines.
+// Pure domain module (zero /std/ui/* or FFI imports) so primec --test runs on the VM.
+import /std/math/*
+import<"gpu_wavefront_math.prime">
+
+// Kernel 3: Coalesced SOA 8-Wide CWBVH TLAS -> BLAS Closest-Hit Traversal
+[compute workgroup_size(64, 1, 1)]
+/gpu_wf_intersect_closest(
+  [Buffer<f32>] nodeF32, [Buffer<i32>] nodeI32, [Buffer<i32>] bvhIndexI32,
+  [Buffer<f32>] instF32, [Buffer<i32>] instI32, [Buffer<f32>] triF32, [Buffer<i32>] triI32,
+  [Buffer<f32>] pathF32, [Buffer<i32>] pathI32,
+  [Buffer<i32>] bvhStackIdx, [Buffer<f32>] bvhStackT,
+  [i32] numPaths, [i32] tlasNodeCount
+) {
+  [i32] gid{/std/gpu/global_id_x()}
+  if(gid >= numPaths) { return() }
+  if(/std/gpu/buffer_load(pathI32, 4 * numPaths + gid) == 0) { return() }
+
+  [f32 mut] bestT{1.0e20}; [i32 mut] bestInst{-1}; [i32 mut] bestPrim{-1}
+  [f32 mut] bestU{0.0}; [f32 mut] bestV{0.0}
+  if(tlasNodeCount > 0) {
+    [f32] rox{/std/gpu/buffer_load(pathF32, 0 * numPaths + gid)}; [f32] roy{/std/gpu/buffer_load(pathF32, 1 * numPaths + gid)}; [f32] roz{/std/gpu/buffer_load(pathF32, 2 * numPaths + gid)}
+    [f32] rdx{/std/gpu/buffer_load(pathF32, 3 * numPaths + gid)}; [f32] rdy{/std/gpu/buffer_load(pathF32, 4 * numPaths + gid)}; [f32] rdz{/std/gpu/buffer_load(pathF32, 5 * numPaths + gid)}
+    [f32] idx{gwf_safe_inv(rdx)}; [f32] idy{gwf_safe_inv(rdy)}; [f32] idz{gwf_safe_inv(rdz)}; [f32] tMin{gwf_eps()}
+    /std/gpu/buffer_store(bvhStackIdx, gid, 0); /std/gpu/buffer_store(bvhStackT, gid, tMin)
+    [i32 mut] tlasSp{1}
+    while(tlasSp > 0) {
+      tlasSp = tlasSp - 1
+      [i32] tNode{/std/gpu/buffer_load(bvhStackIdx, tlasSp * numPaths + gid)}
+      if(/std/gpu/buffer_load(bvhStackT, tlasSp * numPaths + gid) <= bestT) {
+        [i32] tnf{tNode * 54}; [i32] tni{tNode * 16}
+        [f32] tox{/std/gpu/buffer_load(nodeF32, tnf)}; [f32] toy{/std/gpu/buffer_load(nodeF32, tnf + 1)}; [f32] toz{/std/gpu/buffer_load(nodeF32, tnf + 2)}
+        [f32] tsx{/std/gpu/buffer_load(nodeF32, tnf + 3)}; [f32] tsy{/std/gpu/buffer_load(nodeF32, tnf + 4)}; [f32] tsz{/std/gpu/buffer_load(nodeF32, tnf + 5)}
+        for([i32 mut] lane{0}; lane < 8; ++lane) {
+          [i32] tCnt{/std/gpu/buffer_load(nodeI32, tni + 8 + lane)}
+          if(tCnt >= 0) {
+            [f32] tHit{gwf_slab_t_scalar(
+              /std/gpu/buffer_load(nodeF32, tnf + 6 + lane) * tsx + tox, /std/gpu/buffer_load(nodeF32, tnf + 14 + lane) * tsx + tox,
+              /std/gpu/buffer_load(nodeF32, tnf + 22 + lane) * tsy + toy, /std/gpu/buffer_load(nodeF32, tnf + 30 + lane) * tsy + toy,
+              /std/gpu/buffer_load(nodeF32, tnf + 38 + lane) * tsz + toz, /std/gpu/buffer_load(nodeF32, tnf + 46 + lane) * tsz + toz,
+              rox, roy, roz, idx, idy, idz, tMin, bestT)}
+            if(tHit >= 0.0 && tHit <= bestT) {
+              [i32] tIdx{/std/gpu/buffer_load(nodeI32, tni + lane)}
+              if(tCnt > 0) {
+                for([i32 mut] k{0}; k < tCnt; ++k) {
+                  [i32] instIdx{/std/gpu/buffer_load(bvhIndexI32, tIdx + k)}
+                  if(/std/gpu/buffer_load(instI32, instIdx * 4 + 1) != 0) {
+                    [i32] ifB{instIdx * 48 + 16}
+                    [f32] lox{/std/gpu/buffer_load(instF32, ifB) * rox + /std/gpu/buffer_load(instF32, ifB + 1) * roy + /std/gpu/buffer_load(instF32, ifB + 2) * roz + /std/gpu/buffer_load(instF32, ifB + 3)}
+                    [f32] loy{/std/gpu/buffer_load(instF32, ifB + 4) * rox + /std/gpu/buffer_load(instF32, ifB + 5) * roy + /std/gpu/buffer_load(instF32, ifB + 6) * roz + /std/gpu/buffer_load(instF32, ifB + 7)}
+                    [f32] loz{/std/gpu/buffer_load(instF32, ifB + 8) * rox + /std/gpu/buffer_load(instF32, ifB + 9) * roy + /std/gpu/buffer_load(instF32, ifB + 10) * roz + /std/gpu/buffer_load(instF32, ifB + 11)}
+                    [f32] ldx{/std/gpu/buffer_load(instF32, ifB) * rdx + /std/gpu/buffer_load(instF32, ifB + 1) * rdy + /std/gpu/buffer_load(instF32, ifB + 2) * rdz}
+                    [f32] ldy{/std/gpu/buffer_load(instF32, ifB + 4) * rdx + /std/gpu/buffer_load(instF32, ifB + 5) * rdy + /std/gpu/buffer_load(instF32, ifB + 6) * rdz}
+                    [f32] ldz{/std/gpu/buffer_load(instF32, ifB + 8) * rdx + /std/gpu/buffer_load(instF32, ifB + 9) * rdy + /std/gpu/buffer_load(instF32, ifB + 10) * rdz}
+                    [f32] ix{gwf_safe_inv(ldx)}; [f32] iy{gwf_safe_inv(ldy)}; [f32] iz{gwf_safe_inv(ldz)}
+                    /std/gpu/buffer_store(bvhStackIdx, 8 * numPaths + gid, /std/gpu/buffer_load(instI32, instIdx * 4))
+                    /std/gpu/buffer_store(bvhStackT, 8 * numPaths + gid, tMin)
+                    [i32 mut] blasSp{9}
+                    while(blasSp > 8) {
+                      blasSp = blasSp - 1
+                      [i32] bNode{/std/gpu/buffer_load(bvhStackIdx, blasSp * numPaths + gid)}
+                      if(/std/gpu/buffer_load(bvhStackT, blasSp * numPaths + gid) <= bestT) {
+                        [i32] bnf{bNode * 54}; [i32] bni{bNode * 16}
+                        [f32] box{/std/gpu/buffer_load(nodeF32, bnf)}; [f32] boy{/std/gpu/buffer_load(nodeF32, bnf + 1)}; [f32] boz{/std/gpu/buffer_load(nodeF32, bnf + 2)}
+                        [f32] bsx{/std/gpu/buffer_load(nodeF32, bnf + 3)}; [f32] bsy{/std/gpu/buffer_load(nodeF32, bnf + 4)}; [f32] bsz{/std/gpu/buffer_load(nodeF32, bnf + 5)}
+                        for([i32 mut] bl{0}; bl < 8; ++bl) {
+                          [i32] bCnt{/std/gpu/buffer_load(nodeI32, bni + 8 + bl)}
+                          if(bCnt >= 0) {
+                            [f32] bHit{gwf_slab_t_scalar(
+                              /std/gpu/buffer_load(nodeF32, bnf + 6 + bl) * bsx + box, /std/gpu/buffer_load(nodeF32, bnf + 14 + bl) * bsx + box,
+                              /std/gpu/buffer_load(nodeF32, bnf + 22 + bl) * bsy + boy, /std/gpu/buffer_load(nodeF32, bnf + 30 + bl) * bsy + boy,
+                              /std/gpu/buffer_load(nodeF32, bnf + 38 + bl) * bsz + boz, /std/gpu/buffer_load(nodeF32, bnf + 46 + bl) * bsz + boz,
+                              lox, loy, loz, ix, iy, iz, tMin, bestT)}
+                            if(bHit >= 0.0 && bHit <= bestT) {
+                              [i32] bIdx{/std/gpu/buffer_load(nodeI32, bni + bl)}
+                              if(bCnt > 0) {
+                                for([i32 mut] pk{0}; pk < bCnt; ++pk) {
+                                  [i32] triIdx{/std/gpu/buffer_load(bvhIndexI32, bIdx + pk)}
+                                  [i32] tb{triIdx * 24}
+                                  [f32] th{gwf_tri_t_scalar(lox, loy, loz, ldx, ldy, ldz, tMin, bestT,
+                                    /std/gpu/buffer_load(triF32, tb + 0), /std/gpu/buffer_load(triF32, tb + 1), /std/gpu/buffer_load(triF32, tb + 2),
+                                    /std/gpu/buffer_load(triF32, tb + 3), /std/gpu/buffer_load(triF32, tb + 4), /std/gpu/buffer_load(triF32, tb + 5),
+                                    /std/gpu/buffer_load(triF32, tb + 6), /std/gpu/buffer_load(triF32, tb + 7), /std/gpu/buffer_load(triF32, tb + 8))}
+                                  if(th >= 0.0 && th <= bestT) { bestT = th; bestInst = instIdx; bestPrim = triIdx }
+                                }
+                              } else {
+                                if(blasSp < 32) { /std/gpu/buffer_store(bvhStackIdx, blasSp * numPaths + gid, bIdx); /std/gpu/buffer_store(bvhStackT, blasSp * numPaths + gid, bHit); blasSp = blasSp + 1 }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              } else {
+                if(tlasSp < 8) { /std/gpu/buffer_store(bvhStackIdx, tlasSp * numPaths + gid, tIdx); /std/gpu/buffer_store(bvhStackT, tlasSp * numPaths + gid, tHit); tlasSp = tlasSp + 1 }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  if(bestPrim >= 0) {
+    [f32] rox{/std/gpu/buffer_load(pathF32, 0 * numPaths + gid)}; [f32] roy{/std/gpu/buffer_load(pathF32, 1 * numPaths + gid)}; [f32] roz{/std/gpu/buffer_load(pathF32, 2 * numPaths + gid)}
+    [f32] rdx{/std/gpu/buffer_load(pathF32, 3 * numPaths + gid)}; [f32] rdy{/std/gpu/buffer_load(pathF32, 4 * numPaths + gid)}; [f32] rdz{/std/gpu/buffer_load(pathF32, 5 * numPaths + gid)}
+    [i32] ifB{bestInst * 48 + 16}
+    [f32] lox{/std/gpu/buffer_load(instF32, ifB) * rox + /std/gpu/buffer_load(instF32, ifB + 1) * roy + /std/gpu/buffer_load(instF32, ifB + 2) * roz + /std/gpu/buffer_load(instF32, ifB + 3)}
+    [f32] loy{/std/gpu/buffer_load(instF32, ifB + 4) * rox + /std/gpu/buffer_load(instF32, ifB + 5) * roy + /std/gpu/buffer_load(instF32, ifB + 6) * roz + /std/gpu/buffer_load(instF32, ifB + 7)}
+    [f32] loz{/std/gpu/buffer_load(instF32, ifB + 8) * rox + /std/gpu/buffer_load(instF32, ifB + 9) * roy + /std/gpu/buffer_load(instF32, ifB + 10) * roz + /std/gpu/buffer_load(instF32, ifB + 11)}
+    [f32] ldx{/std/gpu/buffer_load(instF32, ifB) * rdx + /std/gpu/buffer_load(instF32, ifB + 1) * rdy + /std/gpu/buffer_load(instF32, ifB + 2) * rdz}
+    [f32] ldy{/std/gpu/buffer_load(instF32, ifB + 4) * rdx + /std/gpu/buffer_load(instF32, ifB + 5) * rdy + /std/gpu/buffer_load(instF32, ifB + 6) * rdz}
+    [f32] ldz{/std/gpu/buffer_load(instF32, ifB + 8) * rdx + /std/gpu/buffer_load(instF32, ifB + 9) * rdy + /std/gpu/buffer_load(instF32, ifB + 10) * rdz}
+    [i32] base{bestPrim * 24}
+    [f32] e1x{/std/gpu/buffer_load(triF32, base + 3) - /std/gpu/buffer_load(triF32, base)}; [f32] e1y{/std/gpu/buffer_load(triF32, base + 4) - /std/gpu/buffer_load(triF32, base + 1)}; [f32] e1z{/std/gpu/buffer_load(triF32, base + 5) - /std/gpu/buffer_load(triF32, base + 2)}
+    [f32] e2x{/std/gpu/buffer_load(triF32, base + 6) - /std/gpu/buffer_load(triF32, base)}; [f32] e2y{/std/gpu/buffer_load(triF32, base + 7) - /std/gpu/buffer_load(triF32, base + 1)}; [f32] e2z{/std/gpu/buffer_load(triF32, base + 8) - /std/gpu/buffer_load(triF32, base + 2)}
+    [f32] px{lox + ldx * bestT - /std/gpu/buffer_load(triF32, base)}; [f32] py{loy + ldy * bestT - /std/gpu/buffer_load(triF32, base + 1)}; [f32] pz{loz + ldz * bestT - /std/gpu/buffer_load(triF32, base + 2)}
+    [f32] d00{e1x * e1x + e1y * e1y + e1z * e1z}; [f32] d01{e1x * e2x + e1y * e2y + e1z * e2z}; [f32] d11{e2x * e2x + e2y * e2y + e2z * e2z}
+    [f32] d20{px * e1x + py * e1y + pz * e1z}; [f32] d21{px * e2x + py * e2y + pz * e2z}
+    [f32] denom{d00 * d11 - d01 * d01}
+    if(/std/gpu/abs(denom) > 1.0e-12) { bestU = gwf_clamp((d11 * d20 - d01 * d21) / denom, 0.0, 1.0); bestV = gwf_clamp((d00 * d21 - d01 * d20) / denom, 0.0, 1.0 - bestU) }
+  }
+  /std/gpu/buffer_store(pathF32, 31 * numPaths + gid, bestT); /std/gpu/buffer_store(pathF32, 32 * numPaths + gid, bestU); /std/gpu/buffer_store(pathF32, 33 * numPaths + gid, bestV)
+  /std/gpu/buffer_store(pathI32, 6 * numPaths + gid, bestInst); /std/gpu/buffer_store(pathI32, 7 * numPaths + gid, bestPrim)
+}
+
+// Kernel 4d: Dedicated NEE Shadow Ray Trace (Caustic Glass Pass-Through)
+[compute workgroup_size(64, 1, 1)]
+/gpu_wf_shadow_trace(
+  [Buffer<f32>] nodeF32, [Buffer<i32>] nodeI32, [Buffer<i32>] bvhIndexI32,
+  [Buffer<f32>] instF32, [Buffer<i32>] instI32, [Buffer<f32>] triF32, [Buffer<i32>] triI32,
+  [Buffer<f32>] matF32, [Buffer<i32>] matI32,
+  [Buffer<f32>] pathF32, [Buffer<f32>] shadowF32,
+  [Buffer<i32>] bvhStackIdx, [Buffer<f32>] bvhStackT,
+  [i32] numPaths, [i32] tlasNodeCount, [i32] matCount
+) {
+  [i32] gid{/std/gpu/global_id_x()}
+  if(gid >= numPaths) { return() }
+  [f32 mut] rem{/std/gpu/buffer_load(shadowF32, 6 * numPaths + gid)}
+  if(rem <= gwf_eps() || tlasNodeCount <= 0) { return() }
+
+  [f32 mut] sox{/std/gpu/buffer_load(shadowF32, 0 * numPaths + gid)}; [f32 mut] soy{/std/gpu/buffer_load(shadowF32, 1 * numPaths + gid)}; [f32 mut] soz{/std/gpu/buffer_load(shadowF32, 2 * numPaths + gid)}
+  [f32] wiX{/std/gpu/buffer_load(shadowF32, 3 * numPaths + gid)}; [f32] wiY{/std/gpu/buffer_load(shadowF32, 4 * numPaths + gid)}; [f32] wiZ{/std/gpu/buffer_load(shadowF32, 5 * numPaths + gid)}
+  [f32] sIdx{gwf_safe_inv(wiX)}; [f32] sIdy{gwf_safe_inv(wiY)}; [f32] sIdz{gwf_safe_inv(wiZ)}
+  [f32 mut] tr0{1.0}; [f32 mut] tr1{1.0}; [f32 mut] tr2{1.0}; [f32 mut] tr3{1.0}
+  for([i32 mut] step{0}; step < 5; ++step) {
+    if(rem <= gwf_eps()) { step = 5 } else {
+      [f32 mut] sBestT{rem}; [i32 mut] sBestTri{-1}
+      /std/gpu/buffer_store(bvhStackIdx, gid, 0); /std/gpu/buffer_store(bvhStackT, gid, gwf_eps())
+      [i32 mut] tSp{1}
+      while(tSp > 0) {
+        tSp = tSp - 1
+        [i32] tn{/std/gpu/buffer_load(bvhStackIdx, tSp * numPaths + gid)}
+        if(/std/gpu/buffer_load(bvhStackT, tSp * numPaths + gid) <= sBestT) {
+          [i32] tnf{tn * 54}; [i32] tni{tn * 16}
+          [f32] tox{/std/gpu/buffer_load(nodeF32, tnf)}; [f32] toy{/std/gpu/buffer_load(nodeF32, tnf + 1)}; [f32] toz{/std/gpu/buffer_load(nodeF32, tnf + 2)}
+          [f32] tsx{/std/gpu/buffer_load(nodeF32, tnf + 3)}; [f32] tsy{/std/gpu/buffer_load(nodeF32, tnf + 4)}; [f32] tsz{/std/gpu/buffer_load(nodeF32, tnf + 5)}
+          for([i32 mut] lane{0}; lane < 8; ++lane) {
+            [i32] tCnt{/std/gpu/buffer_load(nodeI32, tni + 8 + lane)}
+            if(tCnt >= 0) {
+              [f32] tH{gwf_slab_t_scalar(
+                /std/gpu/buffer_load(nodeF32, tnf + 6 + lane) * tsx + tox, /std/gpu/buffer_load(nodeF32, tnf + 14 + lane) * tsx + tox,
+                /std/gpu/buffer_load(nodeF32, tnf + 22 + lane) * tsy + toy, /std/gpu/buffer_load(nodeF32, tnf + 30 + lane) * tsy + toy,
+                /std/gpu/buffer_load(nodeF32, tnf + 38 + lane) * tsz + toz, /std/gpu/buffer_load(nodeF32, tnf + 46 + lane) * tsz + toz,
+                sox, soy, soz, sIdx, sIdy, sIdz, gwf_eps(), sBestT)}
+              if(tH >= 0.0 && tH <= sBestT) {
+                [i32] tI{/std/gpu/buffer_load(nodeI32, tni + lane)}
+                if(tCnt > 0) {
+                  for([i32 mut] k{0}; k < tCnt; ++k) {
+                    [i32] ii{/std/gpu/buffer_load(bvhIndexI32, tI + k)}
+                    if(/std/gpu/buffer_load(instI32, ii * 4 + 1) != 0) {
+                      [i32] ifB{ii * 48 + 16}
+                      [f32] lox{/std/gpu/buffer_load(instF32, ifB) * sox + /std/gpu/buffer_load(instF32, ifB + 1) * soy + /std/gpu/buffer_load(instF32, ifB + 2) * soz + /std/gpu/buffer_load(instF32, ifB + 3)}
+                      [f32] loy{/std/gpu/buffer_load(instF32, ifB + 4) * sox + /std/gpu/buffer_load(instF32, ifB + 5) * soy + /std/gpu/buffer_load(instF32, ifB + 6) * soz + /std/gpu/buffer_load(instF32, ifB + 7)}
+                      [f32] loz{/std/gpu/buffer_load(instF32, ifB + 8) * sox + /std/gpu/buffer_load(instF32, ifB + 9) * soy + /std/gpu/buffer_load(instF32, ifB + 10) * soz + /std/gpu/buffer_load(instF32, ifB + 11)}
+                      [f32] ldx{/std/gpu/buffer_load(instF32, ifB) * wiX + /std/gpu/buffer_load(instF32, ifB + 1) * wiY + /std/gpu/buffer_load(instF32, ifB + 2) * wiZ}
+                      [f32] ldy{/std/gpu/buffer_load(instF32, ifB + 4) * wiX + /std/gpu/buffer_load(instF32, ifB + 5) * wiY + /std/gpu/buffer_load(instF32, ifB + 6) * wiZ}
+                      [f32] ldz{/std/gpu/buffer_load(instF32, ifB + 8) * wiX + /std/gpu/buffer_load(instF32, ifB + 9) * wiY + /std/gpu/buffer_load(instF32, ifB + 10) * wiZ}
+                      [f32] ix{gwf_safe_inv(ldx)}; [f32] iy{gwf_safe_inv(ldy)}; [f32] iz{gwf_safe_inv(ldz)}
+                      /std/gpu/buffer_store(bvhStackIdx, 8 * numPaths + gid, /std/gpu/buffer_load(instI32, ii * 4))
+                      /std/gpu/buffer_store(bvhStackT, 8 * numPaths + gid, gwf_eps())
+                      [i32 mut] bSp{9}
+                      while(bSp > 8) {
+                        bSp = bSp - 1
+                        [i32] bn{/std/gpu/buffer_load(bvhStackIdx, bSp * numPaths + gid)}
+                        if(/std/gpu/buffer_load(bvhStackT, bSp * numPaths + gid) <= sBestT) {
+                          [i32] bnf{bn * 54}; [i32] bni{bn * 16}
+                          [f32] box{/std/gpu/buffer_load(nodeF32, bnf)}; [f32] boy{/std/gpu/buffer_load(nodeF32, bnf + 1)}; [f32] boz{/std/gpu/buffer_load(nodeF32, bnf + 2)}
+                          [f32] bsx{/std/gpu/buffer_load(nodeF32, bnf + 3)}; [f32] bsy{/std/gpu/buffer_load(nodeF32, bnf + 4)}; [f32] bsz{/std/gpu/buffer_load(nodeF32, bnf + 5)}
+                          for([i32 mut] bl{0}; bl < 8; ++bl) {
+                            [i32] bCnt{/std/gpu/buffer_load(nodeI32, bni + 8 + bl)}
+                            if(bCnt >= 0) {
+                              [f32] bH{gwf_slab_t_scalar(
+                                /std/gpu/buffer_load(nodeF32, bnf + 6 + bl) * bsx + box, /std/gpu/buffer_load(nodeF32, bnf + 14 + bl) * bsx + box,
+                                /std/gpu/buffer_load(nodeF32, bnf + 22 + bl) * bsy + boy, /std/gpu/buffer_load(nodeF32, bnf + 30 + bl) * bsy + boy,
+                                /std/gpu/buffer_load(nodeF32, bnf + 38 + bl) * bsz + boz, /std/gpu/buffer_load(nodeF32, bnf + 46 + bl) * bsz + boz,
+                                lox, loy, loz, ix, iy, iz, gwf_eps(), sBestT)}
+                              if(bH >= 0.0 && bH <= sBestT) {
+                                [i32] bI{/std/gpu/buffer_load(nodeI32, bni + bl)}
+                                if(bCnt > 0) {
+                                  for([i32 mut] pk{0}; pk < bCnt; ++pk) {
+                                    [i32] ti{/std/gpu/buffer_load(bvhIndexI32, bI + pk)}; [i32] stb{ti * 24}
+                                    [f32] sth{gwf_tri_t_scalar(lox, loy, loz, ldx, ldy, ldz, gwf_eps(), sBestT,
+                                      /std/gpu/buffer_load(triF32, stb), /std/gpu/buffer_load(triF32, stb + 1), /std/gpu/buffer_load(triF32, stb + 2),
+                                      /std/gpu/buffer_load(triF32, stb + 3), /std/gpu/buffer_load(triF32, stb + 4), /std/gpu/buffer_load(triF32, stb + 5),
+                                      /std/gpu/buffer_load(triF32, stb + 6), /std/gpu/buffer_load(triF32, stb + 7), /std/gpu/buffer_load(triF32, stb + 8))}
+                                    if(sth >= 0.0 && sth <= sBestT) { sBestT = sth; sBestTri = ti }
+                                  }
+                                } else {
+                                  if(bSp < 32) { /std/gpu/buffer_store(bvhStackIdx, bSp * numPaths + gid, bI); /std/gpu/buffer_store(bvhStackT, bSp * numPaths + gid, bH); bSp = bSp + 1 }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                } else {
+                  if(tSp < 8) { /std/gpu/buffer_store(bvhStackIdx, tSp * numPaths + gid, tI); /std/gpu/buffer_store(bvhStackT, tSp * numPaths + gid, tH); tSp = tSp + 1 }
+                }
+              }
+            }
+          }
+        }
+      }
+      if(sBestTri < 0) { step = 5 } else {
+        [i32] smR{/std/gpu/buffer_load(triI32, sBestTri * 2 + 1)}; [i32] sm{if(smR >= 0 && smR < matCount) { smR } else { 0 }}
+        if(/std/gpu/buffer_load(matF32, sm * 48 + 13) < 0.5 && /std/gpu/buffer_load(matI32, sm * 8 + 2) == 0) {
+          tr0 = 0.0; tr1 = 0.0; tr2 = 0.0; tr3 = 0.0; step = 5
+        } else {
+          [f32] pass{1.0 - gwf_fresnel_diel(0.7, /std/gpu/max(1.0, /std/gpu/buffer_load(matF32, sm * 48 + 12)))}
+          [f32] st0{/std/gpu/buffer_load(matF32, sm * 48 + 37)}; [f32] st1{/std/gpu/buffer_load(matF32, sm * 48 + 38)}; [f32] st2{/std/gpu/buffer_load(matF32, sm * 48 + 39)}
+          for([i32 mut] lane{0}; lane < 4; ++lane) {
+            [f32] lam{/std/gpu/buffer_load(pathF32, (18 + lane) * numPaths + gid)}
+            [f32] f{gwf_jh(st0, st1, st2, lam) * pass}
+            if(lane == 0) { tr0 = tr0 * f } else { if(lane == 1) { tr1 = tr1 * f } else { if(lane == 2) { tr2 = tr2 * f } else { tr3 = tr3 * f } } }
+          }
+          [f32] adv{sBestT + gwf_eps() * 2.0}
+          sox = sox + wiX * adv; soy = soy + wiY * adv; soz = soz + wiZ * adv; rem = rem - adv
+        }
+      }
+    }
+  }
+  if(/std/gpu/max(/std/gpu/max(tr0, tr1), /std/gpu/max(tr2, tr3)) > 1.0e-5) {
+    [f32] sSeen{/std/gpu/buffer_load(shadowF32, 11 * numPaths + gid)}
+    for([i32 mut] lane{0}; lane < 4; ++lane) {
+      [f32] trL{if(lane == 0) { tr0 } else { if(lane == 1) { tr1 } else { if(lane == 2) { tr2 } else { tr3 } } }}
+      [f32] nL{/std/gpu/buffer_load(shadowF32, (7 + lane) * numPaths + gid) * trL}
+      /std/gpu/buffer_store(pathF32, (10 + lane) * numPaths + gid, gwf_clamp_spec(/std/gpu/buffer_load(pathF32, (10 + lane) * numPaths + gid) + nL, 5000.0))
+      if(sSeen > 0.5) { /std/gpu/buffer_store(pathF32, (14 + lane) * numPaths + gid, gwf_clamp_spec(/std/gpu/buffer_load(pathF32, (14 + lane) * numPaths + gid) + nL, 5000.0)) }
+    }
+  }
+}

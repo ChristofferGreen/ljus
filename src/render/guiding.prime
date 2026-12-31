@@ -1,0 +1,907 @@
+// PRISM 5D Factorized Surface/Volume Path Guiding, Control Variates & Adjoint RR.
+//
+// Implements:
+//   - 1D-by-1D distribution factorization on cylindrical equal-area sphere (p(u,v) = p(u)*p(v|u))
+//     with online EMA splatting and Laplace smoothing floor.
+//   - Adaptive binary spatial guiding tree (SD-tree style, Müller et al. 2017).
+//   - Adjoint-driven Russian roulette & splitting (Vorba & Křivánek, SIGGRAPH 2016).
+//   - Volumetric phase-product guiding mixing Henyey-Greenstein with learned guiding density
+//     (Herholz et al., SIGGRAPH 2019).
+//   - Control variates estimator with optimal correlation coefficient (Müller et al. 2020).
+//
+// Pure domain module: zero /std/ui/* or FFI imports, runs directly on the PrimeStruct VM.
+import /std/math/*
+import /std/collections/*
+import<"../math/mat4.prime">
+import<"sampler.prime">
+
+// ---------------------------------------------------------------------------
+// Constants & Elementary Math Helpers
+// ---------------------------------------------------------------------------
+
+[public return<i32> effects(none)] guiding_n_u() { return(16) }
+[public return<i32> effects(none)] guiding_n_v() { return(16) }
+[public return<i32> effects(none)] guiding_num_bins() { return(256) }
+[public return<f32> effects(none)] guiding_pi() { return(3.14159265359) }
+[public return<f32> effects(none)] guiding_two_pi() { return(6.28318530718) }
+[public return<f32> effects(none)] guiding_four_pi() { return(12.56637061436) }
+[public return<f32> effects(none)] guiding_inv_four_pi() { return(0.07957747155) }
+
+// Pure-arithmetic atan(x) approximation (error < 2e-6 on R).
+[private return<f32> effects(none)]
+guiding_atan([f32] x) {
+  [f32] piOver2{1.57079632679}
+  [f32] piOver4{0.78539816339}
+  [f32] absX{/std/math/abs(x)}
+  [f32 mut] z{absX}
+  [bool mut] invert{false}
+  if(absX > 1.0) {
+    z = 1.0 / absX
+    invert = true
+  }
+  // Range reduction for z in [tan(pi/12), 1] -> centered near tan(pi/6)
+  [f32 mut] reduced{z}
+  [f32 mut] offset{0.0}
+  if(z > 0.26794919243) {
+    [f32] sqrt3{1.73205080757}
+    reduced = (sqrt3 * z - 1.0) / (sqrt3 + z)
+    offset = 0.52359877560 // pi / 6
+  }
+  [f32] r2{reduced * reduced}
+  [f32] poly{reduced * (1.0 + r2 * (-0.3333333333 + r2 * (0.2000000000 + r2 * (-0.1428571429 + r2 * (0.1111111111 - r2 * 0.0909090909)))))}
+  [f32 mut] res{offset + poly}
+  if(invert) {
+    res = piOver2 - res
+  }
+  if(x < 0.0) {
+    return(0.0 - res)
+  }
+  if(absX == 1.0) {
+    return(if(x >= 0.0) { piOver4 } else { 0.0 - piOver4 })
+  }
+  return(res)
+}
+
+// Pure-arithmetic atan2(y, x) in [-pi, pi].
+[public return<f32> effects(none)]
+guiding_atan2([f32] y, [f32] x) {
+  [f32] pi{guiding_pi()}
+  if(x > 0.0) {
+    return(guiding_atan(y / x))
+  }
+  if(x < 0.0) {
+    if(y >= 0.0) {
+      return(guiding_atan(y / x) + pi)
+    }
+    return(guiding_atan(y / x) - pi)
+  }
+  if(y > 0.0) { return(pi * 0.5) }
+  if(y < 0.0) { return(0.0 - pi * 0.5) }
+  return(0.0)
+}
+
+// Cylindrical equal-area parameterization:
+//   (u, v) in [0, 1]^2 -> unit sphere S^2 with constant Jacobian domega = 4*pi * du * dv.
+[public return<Vec3> effects(none)]
+cylindrical_uv_to_dir([f32] u, [f32] v) {
+  [f32] uc{/std/math/clamp(u, 0.0, 1.0)}
+  [f32] vc{/std/math/clamp(v, 0.0, 1.0)}
+  [f32] phi{guiding_two_pi() * uc}
+  [f32] cosTheta{/std/math/clamp(2.0 * vc - 1.0, -1.0, 1.0)}
+  [f32] sinTheta{math_sqrt(/std/math/max(0.0, 1.0 - cosTheta * cosTheta))}
+  return(vec3_normalize(Vec3{
+    sinTheta * /std/math/cos(phi),
+    sinTheta * /std/math/sin(phi),
+    cosTheta
+  }))
+}
+
+[public return<Vec2> effects(none)]
+dir_to_cylindrical_uv([Vec3] dirRaw) {
+  [Vec3] d{vec3_normalize(dirRaw)}
+  [f32 mut] phi{guiding_atan2(d.y, d.x)}
+  if(phi < 0.0) {
+    phi = phi + guiding_two_pi()
+  }
+  [f32] u{/std/math/clamp(phi / guiding_two_pi(), 0.0, 0.99999994)}
+  [f32] v{/std/math/clamp(0.5 * (d.z + 1.0), 0.0, 0.99999994)}
+  return(Vec2{u, v})
+}
+
+// Branchless orthonormal basis around unit vector n (Duff et al. 2017).
+[private return<void> effects(none)]
+guiding_build_onb([Vec3] n, [Vec3 mut] tangent, [Vec3 mut] bitangent) {
+  [f32] s{if(n.z >= 0.0) { 1.0 } else { -1.0 }}
+  [f32] a{-1.0 / (s + n.z)}
+  [f32] b{n.x * n.y * a}
+  tangent = Vec3{1.0 + s * n.x * n.x * a, s * b, -s * n.x}
+  bitangent = Vec3{b, s + n.y * n.y * a, -n.y}
+}
+
+// ---------------------------------------------------------------------------
+// 1D-by-1D Factorized Directional Distribution (Cylindrical Equal-Area)
+// ---------------------------------------------------------------------------
+
+[public struct]
+GuidedSample() {
+  [public Vec3] dir{Vec3{0.0, 0.0, 1.0}}
+  [public f32] pdf{0.0}
+  [public f32] u{0.5}
+  [public f32] v{0.5}
+}
+
+// Parameterizes the unit sphere via (u, v) in [0, 1]^2 and factorizes
+//   p(u, v) = p(u) * p(v | u)
+// using N_U = 16 marginal bins and N_V = 16 conditional bins per u-bin.
+[public struct]
+FactorizedDirDist() {
+  [public vector<f32>] condWeights{vector<f32>()} // 16 * 16 = 256 raw/EMA weights
+  [public vector<f32>] margWeights{vector<f32>()} // 16 smoothed row sums
+  [public vector<f32>] margPdf{vector<f32>()}     // 16 discrete marginal probs (sum = 1)
+  [public vector<f32>] margCdf{vector<f32>()}     // 17 marginal CDF entries
+  [public vector<f32>] condPdf{vector<f32>()}     // 256 discrete conditional probs (row sum = 1)
+  [public vector<f32>] condCdf{vector<f32>()}     // 16 * 17 = 272 conditional CDF entries
+  [public f32] totalWeight{0.0}
+  [public f32] laplaceFloor{1.0e-3}
+  [public i32] sampleCount{0}
+}
+
+[public return<void> effects(heap_alloc)]
+factorized_dir_rebuild_cdf([FactorizedDirDist mut] dist) {
+  [i32] nu{guiding_n_u()}
+  [i32] nv{guiding_n_v()}
+  [i32] nv1{nv + 1}
+
+  // Compute raw weight sum to scale the Laplace smoothing floor consistently.
+  [f32 mut] rawTotal{0.0}
+  for([i32 mut] i{0}; i < nu * nv; ++i) {
+    rawTotal = rawTotal + /std/math/max(0.0, dist.condWeights[i])
+  }
+  [f32] avgRaw{rawTotal / convert<f32>(nu * nv)}
+  [f32] eps{/std/math/max(dist.laplaceFloor, 1.0e-6) * /std/math/max(1.0, avgRaw)}
+
+  [f32 mut] grandTotal{0.0}
+  for([i32 mut] iu{0}; iu < nu; ++iu) {
+    [i32] rowBase{iu * nv}
+    [f32 mut] rowSum{0.0}
+    for([i32 mut] iv{0}; iv < nv; ++iv) {
+      rowSum = rowSum + /std/math/max(0.0, dist.condWeights[rowBase + iv]) + eps
+    }
+    dist.margWeights[iu] = rowSum
+    grandTotal = grandTotal + rowSum
+
+    [f32] invRow{1.0 / rowSum}
+    [i32] cdfBase{iu * nv1}
+    dist.condCdf[cdfBase] = 0.0
+    [f32 mut] cAccum{0.0}
+    for([i32 mut] iv{0}; iv < nv; ++iv) {
+      [f32] p{( /std/math/max(0.0, dist.condWeights[rowBase + iv]) + eps ) * invRow}
+      dist.condPdf[rowBase + iv] = p
+      cAccum = cAccum + p
+      dist.condCdf[cdfBase + iv + 1] = cAccum
+    }
+    dist.condCdf[cdfBase + nv] = 1.0
+  }
+
+  [f32] invTotal{1.0 / grandTotal}
+  dist.margCdf[0] = 0.0
+  [f32 mut] mAccum{0.0}
+  for([i32 mut] iu{0}; iu < nu; ++iu) {
+    [f32] pm{dist.margWeights[iu] * invTotal}
+    dist.margPdf[iu] = pm
+    mAccum = mAccum + pm
+    dist.margCdf[iu + 1] = mAccum
+  }
+  dist.margCdf[nu] = 1.0
+}
+
+[public return<FactorizedDirDist> effects(heap_alloc)]
+factorized_dir_create([f32] laplaceFloor) {
+  [i32] nu{guiding_n_u()}
+  [i32] nv{guiding_n_v()}
+  [i32] nv1{nv + 1}
+
+  [vector<f32> mut] condW{vector<f32>()}
+  [vector<f32> mut] condP{vector<f32>()}
+  for([i32 mut] i{0}; i < nu * nv; ++i) {
+    condW.push(0.0)
+    condP.push(0.0)
+  }
+
+  [vector<f32> mut] margW{vector<f32>()}
+  [vector<f32> mut] margP{vector<f32>()}
+  for([i32 mut] iu{0}; iu < nu; ++iu) {
+    margW.push(0.0)
+    margP.push(0.0)
+  }
+
+  [vector<f32> mut] margC{vector<f32>()}
+  for([i32 mut] i{0}; i < nu + 1; ++i) {
+    margC.push(0.0)
+  }
+
+  [vector<f32> mut] condC{vector<f32>()}
+  for([i32 mut] i{0}; i < nu * nv1; ++i) {
+    condC.push(0.0)
+  }
+
+  [FactorizedDirDist mut] dist{FactorizedDirDist{
+    [condWeights] condW,
+    [margWeights] margW,
+    [margPdf] margP,
+    [margCdf] margC,
+    [condPdf] condP,
+    [condCdf] condC,
+    [totalWeight] 0.0,
+    [laplaceFloor] /std/math/max(laplaceFloor, 1.0e-6),
+    [sampleCount] 0
+  }}
+  factorized_dir_rebuild_cdf(dist)
+  return(dist)
+}
+
+[public return<FactorizedDirDist> effects(heap_alloc)]
+factorized_dir_clone([FactorizedDirDist] src) {
+  [i32] nu{guiding_n_u()}
+  [i32] nv{guiding_n_v()}
+  [i32] nv1{nv + 1}
+
+  [vector<f32> mut] condW{vector<f32>()}
+  [vector<f32> mut] condP{vector<f32>()}
+  for([i32 mut] i{0}; i < nu * nv; ++i) {
+    condW.push(src.condWeights[i])
+    condP.push(src.condPdf[i])
+  }
+
+  [vector<f32> mut] margW{vector<f32>()}
+  [vector<f32> mut] margP{vector<f32>()}
+  for([i32 mut] iu{0}; iu < nu; ++iu) {
+    margW.push(src.margWeights[iu])
+    margP.push(src.margPdf[iu])
+  }
+
+  [vector<f32> mut] margC{vector<f32>()}
+  for([i32 mut] i{0}; i < nu + 1; ++i) {
+    margC.push(src.margCdf[i])
+  }
+
+  [vector<f32> mut] condC{vector<f32>()}
+  for([i32 mut] i{0}; i < nu * nv1; ++i) {
+    condC.push(src.condCdf[i])
+  }
+
+  return(FactorizedDirDist{
+    [condWeights] condW,
+    [margWeights] margW,
+    [margPdf] margP,
+    [margCdf] margC,
+    [condPdf] condP,
+    [condCdf] condC,
+    [totalWeight] src.totalWeight,
+    [laplaceFloor] src.laplaceFloor,
+    [sampleCount] src.sampleCount
+  })
+}
+
+// Splat a directional radiance observation into the factorized distribution.
+// If emaAlpha > 0, applies exact exponential moving average decay across all bins.
+// If emaAlpha <= 0, accumulates directly into the histogram.
+[public return<void> effects(heap_alloc)]
+factorized_dir_splat([FactorizedDirDist mut] dist, [Vec3] dir, [f32] weight, [f32] emaAlpha) {
+  if(weight <= 0.0) {
+    return()
+  }
+  [i32] nu{guiding_n_u()}
+  [i32] nv{guiding_n_v()}
+  [Vec2] uv{dir_to_cylindrical_uv(dir)}
+  [i32] iu{/std/math/clamp(convert<i32>(/std/math/floor(uv.x * convert<f32>(nu))), 0, nu - 1)}
+  [i32] iv{/std/math/clamp(convert<i32>(/std/math/floor(uv.y * convert<f32>(nv))), 0, nv - 1)}
+  [i32] idx{iu * nv + iv}
+
+  if(emaAlpha > 0.0) {
+    [f32] a{/std/math/clamp(emaAlpha, 0.0, 1.0)}
+    [f32] keep{1.0 - a}
+    for([i32 mut] i{0}; i < nu * nv; ++i) {
+      dist.condWeights[i] = dist.condWeights[i] * keep
+    }
+    dist.condWeights[idx] = dist.condWeights[idx] + a * weight
+    dist.totalWeight = dist.totalWeight * keep + a * weight
+  } else {
+    dist.condWeights[idx] = dist.condWeights[idx] + weight
+    dist.totalWeight = dist.totalWeight + weight
+  }
+  dist.sampleCount = dist.sampleCount + 1
+}
+
+// Exact spherical solid-angle PDF p(dir) = p(u) * p(v | u) / (4 * pi).
+[public return<f32> effects(none)]
+pdf_factorized_dir([FactorizedDirDist] dist, [Vec3] dir) {
+  [i32] nu{guiding_n_u()}
+  [i32] nv{guiding_n_v()}
+  [Vec2] uv{dir_to_cylindrical_uv(dir)}
+  [i32] iu{/std/math/clamp(convert<i32>(/std/math/floor(uv.x * convert<f32>(nu))), 0, nu - 1)}
+  [i32] iv{/std/math/clamp(convert<i32>(/std/math/floor(uv.y * convert<f32>(nv))), 0, nv - 1)}
+  [f32] pm{dist.margPdf[iu]}
+  [f32] pc{dist.condPdf[iu * nv + iv]}
+  // Joint density on [0,1]^2 is pm * pc * (N_U * N_V); divide by 4*pi for solid angle.
+  return(pm * pc * convert<f32>(nu * nv) * guiding_inv_four_pi())
+}
+
+// Exact sampling from p(u, v) = p(u) * p(v | u) mapped to unit sphere S^2.
+[public return<GuidedSample> effects(none)]
+sample_factorized_dir([FactorizedDirDist] dist, [f32] u1Raw, [f32] u2Raw) {
+  [i32] nu{guiding_n_u()}
+  [i32] nv{guiding_n_v()}
+  [i32] nv1{nv + 1}
+  [f32] u1{/std/math/clamp(u1Raw, 0.0, 0.99999994)}
+  [f32] u2{/std/math/clamp(u2Raw, 0.0, 0.99999994)}
+
+  // Invert marginal CDF p(u)
+  [i32 mut] iu{nu - 1}
+  for([i32 mut] i{0}; i < nu; ++i) {
+    if(u1 < dist.margCdf[i + 1]) {
+      iu = i
+      i = nu
+    }
+  }
+  [f32] mLo{dist.margCdf[iu]}
+  [f32] mSpan{dist.margCdf[iu + 1] - mLo}
+  [f32 mut] du{0.5}
+  if(mSpan > 1.0e-12) {
+    du = /std/math/clamp((u1 - mLo) / mSpan, 0.0, 0.999999)
+  }
+  [f32] u{(convert<f32>(iu) + du) / convert<f32>(nu)}
+
+  // Invert conditional CDF p(v | u)
+  [i32] cdfBase{iu * nv1}
+  [i32 mut] iv{nv - 1}
+  for([i32 mut] j{0}; j < nv; ++j) {
+    if(u2 < dist.condCdf[cdfBase + j + 1]) {
+      iv = j
+      j = nv
+    }
+  }
+  [f32] cLo{dist.condCdf[cdfBase + iv]}
+  [f32] cSpan{dist.condCdf[cdfBase + iv + 1] - cLo}
+  [f32 mut] dv{0.5}
+  if(cSpan > 1.0e-12) {
+    dv = /std/math/clamp((u2 - cLo) / cSpan, 0.0, 0.999999)
+  }
+  [f32] v{(convert<f32>(iv) + dv) / convert<f32>(nv)}
+
+  [Vec3] dir{cylindrical_uv_to_dir(u, v)}
+  [f32] pm{dist.margPdf[iu]}
+  [f32] pc{dist.condPdf[iu * nv + iv]}
+  [f32] pdf{pm * pc * convert<f32>(nu * nv) * guiding_inv_four_pi()}
+  return(GuidedSample{[dir] dir, [pdf] pdf, [u] u, [v] v})
+}
+
+// ---------------------------------------------------------------------------
+// Adaptive Binary Spatial Guiding Tree (SD-Tree, Müller et al. 2017)
+// ---------------------------------------------------------------------------
+
+[public struct]
+GuidingNode() {
+  [public bool] isLeaf{true}
+  [public i32] splitAxis{0}
+  [public f32] splitPos{0.0}
+  [public i32] childLeft{-1}
+  [public i32] childRight{-1}
+  [public i32] leafIndex{-1}
+  [public Vec3] boundsMin{Vec3{0.0, 0.0, 0.0}}
+  [public Vec3] boundsMax{Vec3{1.0, 1.0, 1.0}}
+  [public i32] depth{0}
+}
+
+[public struct]
+GuidingLeaf() {
+  [public FactorizedDirDist] dist{FactorizedDirDist{}}
+  [public f32] incidentRadiance{0.0}
+  [public f32] weightSum{0.0}
+  [public i32] sampleCount{0}
+}
+
+[public struct]
+GuidingField() {
+  [public vector<GuidingNode>] nodes{vector<GuidingNode>()}
+  [public vector<GuidingLeaf>] leaves{vector<GuidingLeaf>()}
+  [public Vec3] boundsMin{Vec3{0.0, 0.0, 0.0}}
+  [public Vec3] boundsMax{Vec3{1.0, 1.0, 1.0}}
+  [public i32] splitThreshold{64}
+  [public i32] maxDepth{8}
+  [public f32] laplaceFloor{1.0e-3}
+}
+
+[private return<f32> effects(none)]
+vec3_component([Vec3] v, [i32] axis) {
+  if(axis == 0) { return(v.x) }
+  if(axis == 1) { return(v.y) }
+  return(v.z)
+}
+
+[private return<Vec3> effects(none)]
+vec3_set_component([Vec3] v, [i32] axis, [f32] val) {
+  if(axis == 0) { return(Vec3{val, v.y, v.z}) }
+  if(axis == 1) { return(Vec3{v.x, val, v.z}) }
+  return(Vec3{v.x, v.y, val})
+}
+
+[public return<GuidingField> effects(heap_alloc)]
+guiding_create([Vec3] boundsMin, [Vec3] boundsMax, [i32] splitThreshold, [i32] maxDepth, [f32] laplaceFloor) {
+  [vector<GuidingNode> mut] nodes{vector<GuidingNode>()}
+  [vector<GuidingLeaf> mut] leaves{vector<GuidingLeaf>()}
+  [FactorizedDirDist] rootDist{factorized_dir_create(laplaceFloor)}
+  leaves.push(GuidingLeaf{
+    [dist] rootDist,
+    [incidentRadiance] 0.0,
+    [weightSum] 0.0,
+    [sampleCount] 0
+  })
+  nodes.push(GuidingNode{
+    [isLeaf] true,
+    [splitAxis] 0,
+    [splitPos] 0.0,
+    [childLeft] -1,
+    [childRight] -1,
+    [leafIndex] 0,
+    [boundsMin] boundsMin,
+    [boundsMax] boundsMax,
+    [depth] 0
+  })
+  return(GuidingField{
+    [nodes] nodes,
+    [leaves] leaves,
+    [boundsMin] boundsMin,
+    [boundsMax] boundsMax,
+    [splitThreshold] /std/math/max(splitThreshold, 2),
+    [maxDepth] /std/math/max(maxDepth, 1),
+    [laplaceFloor] /std/math/max(laplaceFloor, 1.0e-6)
+  })
+}
+
+[public return<i32> effects(none)]
+guiding_find_leaf([GuidingField] field, [Vec3] pos) {
+  [i32 mut] idx{0}
+  [i32 mut] guard{0}
+  while(guard < 64) {
+    [GuidingNode] node{field.nodes[idx]}
+    if(node.isLeaf) {
+      return(node.leafIndex)
+    }
+    [f32] p{vec3_component(pos, node.splitAxis)}
+    if(p < node.splitPos) {
+      idx = node.childLeft
+    } else {
+      idx = node.childRight
+    }
+    guard = guard + 1
+  }
+  return(0)
+}
+
+[public return<void> effects(heap_alloc)]
+guiding_splat([GuidingField mut] field, [Vec3] pos, [Vec3] dir, [f32] radiance, [f32] emaAlpha) {
+  if(radiance <= 0.0) {
+    return()
+  }
+  [i32] leafIdx{guiding_find_leaf(field, pos)}
+  [GuidingLeaf mut] leaf{field.leaves[leafIdx]}
+  factorized_dir_splat(leaf.dist, dir, radiance, emaAlpha)
+  leaf.sampleCount = leaf.sampleCount + 1
+  if(emaAlpha > 0.0) {
+    [f32] a{/std/math/clamp(emaAlpha, 0.0, 1.0)}
+    leaf.incidentRadiance = leaf.incidentRadiance * (1.0 - a) + a * radiance
+    leaf.weightSum = leaf.weightSum * (1.0 - a) + a * radiance
+  } else {
+    leaf.weightSum = leaf.weightSum + radiance
+    leaf.incidentRadiance = leaf.weightSum / convert<f32>(leaf.sampleCount)
+  }
+  field.leaves[leafIdx] = leaf
+}
+
+[public return<void> effects(heap_alloc)]
+guiding_rebuild_all([GuidingField mut] field) {
+  for([i32 mut] i{0}; i < field.leaves.count(); ++i) {
+    [GuidingLeaf mut] leaf{field.leaves[i]}
+    factorized_dir_rebuild_cdf(leaf.dist)
+    field.leaves[i] = leaf
+  }
+}
+
+// Adaptive binary split of leaves exceeding splitThreshold.
+// Returns the number of splits performed.
+[public return<i32> effects(heap_alloc)]
+guiding_refine([GuidingField mut] field) {
+  [i32] origNodes{field.nodes.count()}
+  [i32 mut] splitCount{0}
+
+  for([i32 mut] i{0}; i < origNodes; ++i) {
+    [GuidingNode mut] node{field.nodes[i]}
+    if(node.isLeaf && node.depth < field.maxDepth) {
+      [i32] leafIdx{node.leafIndex}
+      [GuidingLeaf mut] leftLeaf{field.leaves[leafIdx]}
+      if(leftLeaf.sampleCount >= field.splitThreshold) {
+        // Choose longest bounding box axis for splitting (ties prefer X).
+        [Vec3] ext{node.boundsMax.sub(node.boundsMin)}
+        [i32 mut] axis{0}
+        if(ext.y > ext.x && ext.y >= ext.z) {
+          axis = 1
+        } else {
+          if(ext.z > ext.x && ext.z > ext.y) {
+            axis = 2
+          }
+        }
+        [f32] splitPos{0.5 * (vec3_component(node.boundsMin, axis) + vec3_component(node.boundsMax, axis))}
+        [Vec3] leftMax{vec3_set_component(node.boundsMax, axis, splitPos)}
+        [Vec3] rightMin{vec3_set_component(node.boundsMin, axis, splitPos)}
+
+        // Clone directional distribution and halve sample counts so both children
+        // inherit learned densities with strictly positive PDFs everywhere.
+        [FactorizedDirDist mut] rightDist{factorized_dir_clone(leftLeaf.dist)}
+        factorized_dir_rebuild_cdf(leftLeaf.dist)
+        factorized_dir_rebuild_cdf(rightDist)
+
+        [i32] halfCount{leftLeaf.sampleCount / 2}
+        [f32] halfWeight{leftLeaf.weightSum * 0.5}
+        leftLeaf.sampleCount = halfCount
+        leftLeaf.weightSum = halfWeight
+        field.leaves[leafIdx] = leftLeaf
+
+        [i32] rightLeafIdx{field.leaves.count()}
+        field.leaves.push(GuidingLeaf{
+          [dist] rightDist,
+          [incidentRadiance] leftLeaf.incidentRadiance,
+          [weightSum] halfWeight,
+          [sampleCount] halfCount
+        })
+
+        [i32] leftNodeIdx{field.nodes.count()}
+        field.nodes.push(GuidingNode{
+          [isLeaf] true,
+          [splitAxis] 0,
+          [splitPos] 0.0,
+          [childLeft] -1,
+          [childRight] -1,
+          [leafIndex] leafIdx,
+          [boundsMin] node.boundsMin,
+          [boundsMax] leftMax,
+          [depth] node.depth + 1
+        })
+
+        [i32] rightNodeIdx{field.nodes.count()}
+        field.nodes.push(GuidingNode{
+          [isLeaf] true,
+          [splitAxis] 0,
+          [splitPos] 0.0,
+          [childLeft] -1,
+          [childRight] -1,
+          [leafIndex] rightLeafIdx,
+          [boundsMin] rightMin,
+          [boundsMax] node.boundsMax,
+          [depth] node.depth + 1
+        })
+
+        node.isLeaf = false
+        node.splitAxis = axis
+        node.splitPos = splitPos
+        node.childLeft = leftNodeIdx
+        node.childRight = rightNodeIdx
+        node.leafIndex = -1
+        field.nodes[i] = node
+        splitCount = splitCount + 1
+      }
+    }
+  }
+
+  guiding_rebuild_all(field)
+  return(splitCount)
+}
+
+[public return<GuidedSample> effects(none)]
+guiding_sample_dir([GuidingField] field, [Vec3] pos, [f32] u1, [f32] u2) {
+  [i32] leafIdx{guiding_find_leaf(field, pos)}
+  return(sample_factorized_dir(field.leaves[leafIdx].dist, u1, u2))
+}
+
+[public return<f32> effects(none)]
+guiding_pdf_dir([GuidingField] field, [Vec3] pos, [Vec3] dir) {
+  [i32] leafIdx{guiding_find_leaf(field, pos)}
+  return(pdf_factorized_dir(field.leaves[leafIdx].dist, dir))
+}
+
+[public return<f32> effects(none)]
+guiding_incident_radiance([GuidingField] field, [Vec3] pos) {
+  [i32] leafIdx{guiding_find_leaf(field, pos)}
+  return(field.leaves[leafIdx].incidentRadiance)
+}
+
+// ---------------------------------------------------------------------------
+// Adjoint-Driven Russian Roulette & Splitting (Vorba & Křivánek, SIGGRAPH 2016)
+// ---------------------------------------------------------------------------
+
+[public struct]
+AdjointRRResult() {
+  [public bool] survived{true}
+  [public i32] splitCount{1}
+  [public f32] weight{1.0} // Multiplier applied to each spawned path copy (E[sum weight] == 1.0)
+  [public f32] factor{1.0} // Raw adjoint relative importance factor q
+}
+
+// Computes exact unbiased Russian roulette or splitting decision driven by the
+// learned incident radiance estimate E_in at the shading point:
+//   q = (throughput * incidentRadiance) / max(pixelEstimate, 1e-6)
+// - If q <= 1.0: Russian roulette with survival prob p = clamp(q, rrMin, 1.0).
+//   Surviving copy receives weight = 1.0 / p; terminated copy receives 0.0.
+// - If q > 1.0: Stochastic integer splitting of clamp(q, 1.0, maxSplit) into k copies,
+//   each receiving weight = 1.0 / k (exact expectation E[k * weight] == 1.0).
+[public return<AdjointRRResult> effects(none)]
+adjoint_rr_and_split(
+  [f32] throughput,
+  [f32] incidentRadiance,
+  [f32] pixelEstimate,
+  [f32] rrMin,
+  [i32] maxSplit,
+  [f32] uRaw
+) {
+  [f32] u{/std/math/clamp(uRaw, 0.0, 0.99999994)}
+  [f32] denom{/std/math/max(pixelEstimate, 1.0e-6)}
+  [f32] q{/std/math/max(0.0, throughput * incidentRadiance) / denom}
+
+  if(q <= 1.0) {
+    [f32] pSurvive{/std/math/clamp(q, /std/math/clamp(rrMin, 0.001, 1.0), 1.0)}
+    if(u < pSurvive) {
+      return(AdjointRRResult{
+        [survived] true,
+        [splitCount] 1,
+        [weight] 1.0 / pSurvive,
+        [factor] q
+      })
+    }
+    return(AdjointRRResult{
+      [survived] false,
+      [splitCount] 0,
+      [weight] 0.0,
+      [factor] q
+    })
+  }
+
+  [f32] maxS{convert<f32>(/std/math/max(maxSplit, 1))}
+  [f32] qc{/std/math/min(q, maxS)}
+  [i32] base{convert<i32>(/std/math/floor(qc))}
+  [f32] frac{qc - convert<f32>(base)}
+  [i32 mut] splitCount{base}
+  if(u < frac) {
+    splitCount = base + 1
+  }
+  if(splitCount < 1) {
+    splitCount = 1
+  }
+  return(AdjointRRResult{
+    [survived] true,
+    [splitCount] splitCount,
+    [weight] 1.0 / convert<f32>(splitCount),
+    [factor] q
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Volumetric Phase-Product Guiding (Herholz et al., SIGGRAPH 2019)
+// ---------------------------------------------------------------------------
+
+// Henyey-Greenstein phase function PDF (normalized over S^2).
+[public return<f32> effects(none)]
+hg_phase_pdf([f32] cosTheta, [f32] gRaw) {
+  [f32] g{/std/math/clamp(gRaw, -0.99, 0.99)}
+  [f32] g2{g * g}
+  [f32] denom{1.0 + g2 - 2.0 * g * /std/math/clamp(cosTheta, -1.0, 1.0)}
+  if(denom <= 1.0e-8) {
+    return(guiding_inv_four_pi())
+  }
+  return((1.0 - g2) * guiding_inv_four_pi() / (denom * math_sqrt(denom)))
+}
+
+// Exact Henyey-Greenstein phase sampling around incoming forward direction.
+[public return<Vec3> effects(none)]
+hg_sample_dir([Vec3] forwardRaw, [f32] gRaw, [f32] u1Raw, [f32] u2Raw) {
+  [Vec3] forward{vec3_normalize(forwardRaw)}
+  [f32] g{/std/math/clamp(gRaw, -0.99, 0.99)}
+  [f32] u1{/std/math/clamp(u1Raw, 0.0, 0.99999994)}
+  [f32] u2{/std/math/clamp(u2Raw, 0.0, 0.99999994)}
+  [f32 mut] cosTheta{0.0}
+  if(/std/math/abs(g) < 1.0e-3) {
+    cosTheta = 1.0 - 2.0 * u1
+  } else {
+    [f32] sqr{(1.0 - g * g) / (1.0 - g + 2.0 * g * u1)}
+    cosTheta = (1.0 + g * g - sqr * sqr) / (2.0 * g)
+    cosTheta = /std/math/clamp(cosTheta, -1.0, 1.0)
+  }
+  [f32] sinTheta{math_sqrt(/std/math/max(0.0, 1.0 - cosTheta * cosTheta))}
+  [f32] phi{guiding_two_pi() * u2}
+
+  [Vec3 mut] t{Vec3{1.0, 0.0, 0.0}}
+  [Vec3 mut] b{Vec3{0.0, 1.0, 0.0}}
+  guiding_build_onb(forward, t, b)
+  [Vec3] localX{t.mulScalar(sinTheta * /std/math/cos(phi))}
+  [Vec3] localY{b.mulScalar(sinTheta * /std/math/sin(phi))}
+  [Vec3] localZ{forward.mulScalar(cosTheta)}
+  return(vec3_normalize(localX.add(localY).add(localZ)))
+}
+
+[public struct]
+VolumeGuidedSample() {
+  [public Vec3] dir{Vec3{0.0, 0.0, 1.0}}
+  [public f32] pdfComb{0.0}
+  [public f32] pdfGuide{0.0}
+  [public f32] pdfPhase{0.0}
+  [public f32] misWeightBalance{0.5}
+  [public f32] misWeightPower{0.5}
+  [public bool] choseGuide{false}
+}
+
+[public return<f32> effects(none)]
+pdf_volume_guided_dir(
+  [FactorizedDirDist] dist,
+  [Vec3] forwardRaw,
+  [f32] g,
+  [f32] guideWeight,
+  [Vec3] wiRaw
+) {
+  [f32] wG{/std/math/clamp(guideWeight, 0.0, 1.0)}
+  [f32] wP{1.0 - wG}
+  [Vec3] forward{vec3_normalize(forwardRaw)}
+  [Vec3] wi{vec3_normalize(wiRaw)}
+  [f32] pG{pdf_factorized_dir(dist, wi)}
+  [f32] pP{hg_phase_pdf(forward.dot(wi), g)}
+  return(wG * pG + wP * pP)
+}
+
+// Mixes learned incident radiance distribution with Henyey-Greenstein phase sampling
+// using balance/power MIS weights.
+[public return<VolumeGuidedSample> effects(none)]
+sample_volume_guided_dir(
+  [FactorizedDirDist] dist,
+  [Vec3] forwardRaw,
+  [f32] g,
+  [f32] guideWeight,
+  [f32] uMix,
+  [f32] u1,
+  [f32] u2
+) {
+  [f32] wG{/std/math/clamp(guideWeight, 0.0, 1.0)}
+  [f32] wP{1.0 - wG}
+  [Vec3] forward{vec3_normalize(forwardRaw)}
+
+  [bool] choseGuide{uMix < wG}
+  [Vec3 mut] wi{Vec3{0.0, 0.0, 1.0}}
+  if(choseGuide) {
+    [GuidedSample] gs{sample_factorized_dir(dist, u1, u2)}
+    wi = gs.dir
+  } else {
+    wi = hg_sample_dir(forward, g, u1, u2)
+  }
+
+  [f32] pG{pdf_factorized_dir(dist, wi)}
+  [f32] pP{hg_phase_pdf(forward.dot(wi), g)}
+  [f32] wpG{wG * pG}
+  [f32] wpP{wP * pP}
+  [f32] pComb{wpG + wpP}
+
+  [f32] misBal{if(choseGuide) { mis_balance_weight(wpG, wpP) } else { mis_balance_weight(wpP, wpG) }}
+  [f32] misPow{if(choseGuide) { mis_power_weight(wpG, wpP) } else { mis_power_weight(wpP, wpG) }}
+
+  return(VolumeGuidedSample{
+    [dir] wi,
+    [pdfComb] pComb,
+    [pdfGuide] pG,
+    [pdfPhase] pP,
+    [misWeightBalance] misBal,
+    [misWeightPower] misPow,
+    [choseGuide] choseGuide
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Control Variates Estimator (Müller et al. 2020)
+// ---------------------------------------------------------------------------
+
+// Tracks online Welford statistics for X = f(x)/p(x) and Y = g(x)/p(x) against a
+// known analytical integral G = E[Y], computing optimal correlation coefficient
+//   alpha = Cov(X, Y) / Var(Y)
+// and unbiased control-variate estimate:
+//   I_cv = alpha * G + (mean(X) - alpha * mean(Y)).
+[public struct]
+ControlVariateAccum() {
+  [public i32] sampleCount{0}
+  [public f32] analyticalG{0.0}
+  [public f32] meanX{0.0}
+  [public f32] meanY{0.0}
+  [public f32] m2X{0.0}
+  [public f32] m2Y{0.0}
+  [public f32] covXY{0.0}
+}
+
+[public return<ControlVariateAccum> effects(none)]
+cv_create([f32] analyticalG) {
+  return(ControlVariateAccum{
+    [sampleCount] 0,
+    [analyticalG] analyticalG,
+    [meanX] 0.0,
+    [meanY] 0.0,
+    [m2X] 0.0,
+    [m2Y] 0.0,
+    [covXY] 0.0
+  })
+}
+
+[public return<void> effects(none)]
+cv_add_sample([ControlVariateAccum mut] acc, [f32] f, [f32] g, [f32] pdf) {
+  if(pdf <= 1.0e-12) {
+    return()
+  }
+  [f32] invP{1.0 / pdf}
+  [f32] x{f * invP}
+  [f32] y{g * invP}
+  [i32] n{acc.sampleCount + 1}
+  [f32] invN{1.0 / convert<f32>(n)}
+  [f32] dx{x - acc.meanX}
+  [f32] dy{y - acc.meanY}
+  [f32] newMeanX{acc.meanX + dx * invN}
+  [f32] newMeanY{acc.meanY + dy * invN}
+  [f32] dx2{x - newMeanX}
+  [f32] dy2{y - newMeanY}
+
+  acc.sampleCount = n
+  acc.meanX = newMeanX
+  acc.meanY = newMeanY
+  acc.m2X = acc.m2X + dx * dx2
+  acc.m2Y = acc.m2Y + dy * dy2
+  acc.covXY = acc.covXY + dx * dy2
+}
+
+// Optimal linear control-variate coefficient alpha = Cov(X, Y) / Var(Y).
+[public return<f32> effects(none)]
+cv_optimal_alpha([ControlVariateAccum] acc) {
+  if(acc.sampleCount < 2 || acc.m2Y <= 1.0e-12) {
+    return(0.0)
+  }
+  return(acc.covXY / acc.m2Y)
+}
+
+// Standard Monte Carlo estimate without control variate.
+[public return<f32> effects(none)]
+cv_mc_estimate([ControlVariateAccum] acc) {
+  return(acc.meanX)
+}
+
+// Unbiased control-variate estimate using a fixed correlation coefficient alpha.
+[public return<f32> effects(none)]
+cv_estimate_with_alpha([ControlVariateAccum] acc, [f32] alpha) {
+  return(alpha * acc.analyticalG + (acc.meanX - alpha * acc.meanY))
+}
+
+// Control-variate estimate using the empirically optimal alpha.
+[public return<f32> effects(none)]
+cv_estimate([ControlVariateAccum] acc) {
+  [f32] alpha{cv_optimal_alpha(acc)}
+  return(cv_estimate_with_alpha(acc, alpha))
+}
+
+// Single-sample unbiased control-variate evaluation for a fixed alpha.
+[public return<f32> effects(none)]
+cv_eval_sample([f32] f, [f32] g, [f32] pdf, [f32] analyticalG, [f32] alpha) {
+  if(pdf <= 1.0e-12) {
+    return(0.0)
+  }
+  return(alpha * analyticalG + (f - alpha * g) / pdf)
+}
+
+// Empirical variance reduction factor Var(X) / Var(X - alpha*Y) = 1 / (1 - r^2).
+[public return<f32> effects(none)]
+cv_variance_reduction([ControlVariateAccum] acc) {
+  if(acc.sampleCount < 2 || acc.m2X <= 1.0e-12 || acc.m2Y <= 1.0e-12) {
+    return(1.0)
+  }
+  [f32] r2{(acc.covXY * acc.covXY) / (acc.m2X * acc.m2Y)}
+  [f32] oneMinusR2{/std/math/max(1.0e-6, 1.0 - r2)}
+  return(1.0 / oneMinusR2)
+}

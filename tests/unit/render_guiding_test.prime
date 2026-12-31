@@ -1,0 +1,413 @@
+// Unit tests for src/render/guiding.prime:
+//   - 1D-by-1D factorized directional density (normalization, unbiasedness, >15x variance reduction)
+//   - Adaptive spatial guiding tree (SD-tree refinement & positive PDFs)
+//   - Adjoint-driven Russian roulette & splitting (exact expectation E[weight] == 1.0)
+//   - Volumetric phase-product guiding (Henyey-Greenstein + learned density)
+//   - Control variates estimator (unbiased & >4x variance reduction)
+import /std/test/*
+import /std/math/*
+import /std/collections/*
+import<"../../src/math/mat4.prime">
+import<"../../src/render/sampler.prime">
+import<"../../src/render/guiding.prime">
+
+[private return<bool> effects(none)]
+near([f32] a, [f32] b, [f32] eps) {
+  return(/std/math/abs(a - b) <= eps)
+}
+
+[private return<f32> effects(heap_alloc)]
+integrate_factorized_pdf([FactorizedDirDist] dist, [i32] gridRes) {
+  [f32] invN{1.0 / convert<f32>(gridRes)}
+  [f32] dOmega{guiding_four_pi() * invN * invN}
+  [f32 mut] integral{0.0}
+  for([i32 mut] iy{0}; iy < gridRes; ++iy) {
+    [f32] v{(convert<f32>(iy) + 0.5) * invN}
+    for([i32 mut] ix{0}; ix < gridRes; ++ix) {
+      [f32] u{(convert<f32>(ix) + 0.5) * invN}
+      [Vec3] dir{cylindrical_uv_to_dir(u, v)}
+      integral = integral + pdf_factorized_dir(dist, dir) * dOmega
+    }
+  }
+  return(integral)
+}
+
+[test effects(heap_alloc)]
+factorized_dir_normalization_and_roundtrip() {
+  // Cylindrical equal-area map round-trip accuracy
+  [vector<Vec3> mut] dirs{vector<Vec3>()}
+  dirs.push(Vec3{1.0, 0.0, 0.0})
+  dirs.push(Vec3{-1.0, 0.0, 0.0})
+  dirs.push(Vec3{0.0, 1.0, 0.0})
+  dirs.push(Vec3{0.0, -1.0, 0.0})
+  dirs.push(vec3_normalize(Vec3{0.4, -0.7, 0.6}))
+  dirs.push(vec3_normalize(Vec3{-0.8, 0.2, -0.5}))
+  for([i32 mut] i{0}; i < dirs.count(); ++i) {
+    [Vec3] d{dirs[i]}
+    [Vec2] uv{dir_to_cylindrical_uv(d)}
+    [Vec3] rec{cylindrical_uv_to_dir(uv.x, uv.y)}
+    check(near(d.x, rec.x, 1.0e-3))
+    check(near(d.y, rec.y, 1.0e-3))
+    check(near(d.z, rec.z, 1.0e-3))
+  }
+
+  // Uniform initial distribution integrates to 1.0 +/- 0.02
+  [FactorizedDirDist mut] dist{factorized_dir_create(1.0e-3)}
+  [f32] initInt{integrate_factorized_pdf(dist, 64)}
+  check(near(initInt, 1.0, 0.02))
+
+  // Splat sharp anisotropic lobe using online EMA and verify normalization
+  [Vec3] peak{vec3_normalize(Vec3{0.5, 0.6, 0.6})}
+  for([i32 mut] i{0}; i < 64; ++i) {
+    factorized_dir_splat(dist, peak, 10.0, 0.05)
+  }
+  factorized_dir_rebuild_cdf(dist)
+
+  [f32] trainedInt{integrate_factorized_pdf(dist, 64)}
+  check(near(trainedInt, 1.0, 0.02))
+
+  // Laplace smoothing ensures strictly positive PDF everywhere (including opposite side)
+  [Vec3] opp{peak.mulScalar(-1.0)}
+  check(pdf_factorized_dir(dist, peak) > pdf_factorized_dir(dist, opp) * 10.0)
+  check(pdf_factorized_dir(dist, opp) > 0.0)
+
+  // Sampled direction PDF matches pdf_factorized_dir identically
+  [GuidedSample] gs{sample_factorized_dir(dist, 0.37, 0.81)}
+  check(near(vec3_length(gs.dir), 1.0, 1.0e-5))
+  check(near(gs.pdf, pdf_factorized_dir(dist, gs.dir), 1.0e-5))
+}
+
+[test effects(heap_alloc)]
+factorized_dir_keyhole_spotlight_variance_reduction() {
+  // Narrow ajar-door / keyhole spotlight cap with solid angle ~0.05 sr in upper hemisphere.
+  // Spherical cap: Omega = 2 * pi * (1 - cosHalfAngle) = 0.05 sr.
+  [f32] targetSolidAngle{0.05}
+  [f32] cosHalfAngle{1.0 - targetSolidAngle / guiding_two_pi()}
+  [f32] exactIntegral{targetSolidAngle}
+
+  // Center the keyhole inside bin (iu=4, iv=12) so it sits cleanly in the upper hemisphere (+Z).
+  [Vec3] lobeDir{cylindrical_uv_to_dir(4.5 / 16.0, 12.5 / 16.0)}
+  [f32] sinHalfAngle{math_sqrt(/std/math/max(0.0, 1.0 - cosHalfAngle * cosHalfAngle))}
+
+  // Build orthonormal basis around lobeDir to generate training directions inside the cap.
+  [Vec3] refUp{Vec3{0.0, 0.0, 1.0}}
+  [Vec3] tAxis{vec3_normalize(lobeDir.cross(refUp))}
+  [Vec3] bAxis{vec3_normalize(tAxis.cross(lobeDir))}
+
+  [FactorizedDirDist mut] guided{factorized_dir_create(1.0e-3)}
+  [u64 mut] rng{987654321u64}
+
+  // Stage 1: train guiding distribution from 512 sphere observations (simulating prior passes).
+  // Splat both hits inside the keyhole cap (high radiance) and zero-radiance misses.
+  for([i32 mut] i{0}; i < 512; ++i) {
+    rng = u64_add32(u64_mul32(rng, 1664525u64), 1013904223u64)
+    [f32] u1{u32_to_unit_f32(rng)}
+    rng = u64_add32(u64_mul32(rng, 1664525u64), 1013904223u64)
+    [f32] u2{u32_to_unit_f32(rng)}
+
+    [f32] cosT{1.0 - u1 * (1.0 - cosHalfAngle)}
+    [f32] sinT{math_sqrt(/std/math/max(0.0, 1.0 - cosT * cosT))}
+    [f32] phi{guiding_two_pi() * u2}
+    [Vec3] d{vec3_normalize(
+      lobeDir.mulScalar(cosT)
+        .add(tAxis.mulScalar(sinT * /std/math/cos(phi)))
+        .add(bAxis.mulScalar(sinT * /std/math/sin(phi)))
+    )}
+    factorized_dir_splat(guided, d, 1.0, 0.0)
+  }
+  factorized_dir_rebuild_cdf(guided)
+
+  // Verify the trained PDF still integrates to 1.0 +/- 0.02
+  check(near(integrate_factorized_pdf(guided, 64), 1.0, 0.02))
+
+  // Stage 2: compare variance of uniform sphere, cosine hemisphere, and guided sampling
+  // over 32 independent MC trials (64 spp per trial).
+  [i32] numTrials{32}
+  [i32] sppPerTrial{64}
+  [f32 mut] sumUnif{0.0}
+  [f32 mut] sumCos{0.0}
+  [f32 mut] sumGuided{0.0}
+  [f32 mut] sqErrUnif{0.0}
+  [f32 mut] sqErrCos{0.0}
+  [f32 mut] sqErrGuided{0.0}
+  [f32] invFourPi{guiding_inv_four_pi()}
+  [f32] invPi{1.0 / guiding_pi()}
+
+  for([i32 mut] t{0}; t < numTrials; ++t) {
+    [f32 mut] trialUnif{0.0}
+    [f32 mut] trialCos{0.0}
+    [f32 mut] trialGuided{0.0}
+
+    for([i32 mut] s{0}; s < sppPerTrial; ++s) {
+      rng = u64_add32(u64_mul32(rng, 1664525u64), 1013904223u64)
+      [f32] u1{u32_to_unit_f32(rng)}
+      rng = u64_add32(u64_mul32(rng, 1664525u64), 1013904223u64)
+      [f32] u2{u32_to_unit_f32(rng)}
+
+      // Uniform sphere sample
+      [Vec3] dUnif{cylindrical_uv_to_dir(u1, u2)}
+      if(dUnif.dot(lobeDir) >= cosHalfAngle) {
+        trialUnif = trialUnif + 1.0 / invFourPi
+      }
+
+      // Cosine hemisphere sample (local +Z)
+      [Vec3] dCos{sample_cosine_hemisphere(u1, u2)}
+      if(dCos.z > 1.0e-6 && dCos.dot(lobeDir) >= cosHalfAngle) {
+        trialCos = trialCos + 1.0 / (dCos.z * invPi)
+      }
+
+      // Factorized guided sample
+      [GuidedSample] gs{sample_factorized_dir(guided, u1, u2)}
+      if(gs.dir.dot(lobeDir) >= cosHalfAngle) {
+        trialGuided = trialGuided + 1.0 / gs.pdf
+      }
+    }
+
+    trialUnif = trialUnif / convert<f32>(sppPerTrial)
+    trialCos = trialCos / convert<f32>(sppPerTrial)
+    trialGuided = trialGuided / convert<f32>(sppPerTrial)
+
+    sumUnif = sumUnif + trialUnif
+    sumCos = sumCos + trialCos
+    sumGuided = sumGuided + trialGuided
+
+    [f32] eUnif{trialUnif - exactIntegral}
+    [f32] eCos{trialCos - exactIntegral}
+    [f32] eGuided{trialGuided - exactIntegral}
+    sqErrUnif = sqErrUnif + eUnif * eUnif
+    sqErrCos = sqErrCos + eCos * eCos
+    sqErrGuided = sqErrGuided + eGuided * eGuided
+  }
+
+  [f32] meanGuided{sumGuided / convert<f32>(numTrials)}
+  [f32] mseUnif{sqErrUnif / convert<f32>(numTrials)}
+  [f32] mseCos{sqErrCos / convert<f32>(numTrials)}
+  [f32] mseGuided{sqErrGuided / convert<f32>(numTrials)}
+  [f32] sigmaMeanGuided{math_sqrt(/std/math/max(mseGuided, 1.0e-12) / convert<f32>(numTrials))}
+
+  // Unbiasedness: |I_guided - I_exact| < 2.5 sigma (with small floor for tiny sigma).
+  check(/std/math/abs(meanGuided - exactIntegral) < /std/math/max(2.5 * sigmaMeanGuided, 0.005))
+
+  // >15x variance reduction over both uniform sphere and cosine hemisphere sampling.
+  check(mseUnif > mseGuided * 15.0)
+  check(mseCos > mseGuided * 15.0)
+  // Avoid unused local warnings
+  check(sinHalfAngle > 0.0)
+  check(sumUnif >= 0.0)
+  check(sumCos >= 0.0)
+}
+
+[test effects(heap_alloc)]
+spatial_tree_refinement_and_positive_pdf() {
+  [GuidingField mut] field{guiding_create(
+    Vec3{-2.0, -2.0, -2.0},
+    Vec3{2.0, 2.0, 2.0},
+    32,
+    4,
+    1.0e-3
+  )}
+  check(field.leaves.count() == 1)
+
+  [Vec3] leftPos{Vec3{-1.0, 0.0, 0.0}}
+  [Vec3] rightPos{Vec3{1.0, 0.0, 0.0}}
+  [Vec3] dirPlusX{Vec3{1.0, 0.0, 0.0}}
+  [Vec3] dirMinusX{Vec3{-1.0, 0.0, 0.0}}
+
+  for([i32 mut] i{0}; i < 40; ++i) {
+    guiding_splat(field, leftPos, dirPlusX, 2.0, 0.0)
+    guiding_splat(field, rightPos, dirMinusX, 5.0, 0.0)
+  }
+
+  [i32] splits{guiding_refine(field)}
+  check(splits >= 1)
+  check(field.leaves.count() >= 2)
+
+  [i32] leafL{guiding_find_leaf(field, leftPos)}
+  [i32] leafR{guiding_find_leaf(field, rightPos)}
+  check(leafL != leafR)
+
+  // Both refined leaves preserve strictly positive PDFs everywhere on the sphere.
+  [Vec3] diagDir{vec3_normalize(Vec3{0.0, 1.0, -1.0})}
+  check(guiding_pdf_dir(field, leftPos, dirPlusX) > 0.0)
+  check(guiding_pdf_dir(field, leftPos, diagDir) > 0.0)
+  check(guiding_pdf_dir(field, rightPos, dirMinusX) > 0.0)
+  check(guiding_pdf_dir(field, rightPos, diagDir) > 0.0)
+  check(guiding_incident_radiance(field, leftPos) > 0.0)
+  check(guiding_incident_radiance(field, rightPos) > 0.0)
+
+  // Now specialize left vs right leaves with EMA updates and verify independent peaks.
+  for([i32 mut] i{0}; i < 32; ++i) {
+    guiding_splat(field, leftPos, dirPlusX, 4.0, 0.2)
+    guiding_splat(field, rightPos, dirMinusX, 4.0, 0.2)
+  }
+  guiding_rebuild_all(field)
+  check(guiding_pdf_dir(field, leftPos, dirPlusX) > guiding_pdf_dir(field, leftPos, dirMinusX) * 5.0)
+  check(guiding_pdf_dir(field, rightPos, dirMinusX) > guiding_pdf_dir(field, rightPos, dirPlusX) * 5.0)
+}
+
+[test effects(none)]
+adjoint_rr_and_split_expectation() {
+  // Bright high-adjoint path: q = (2.0 * 3.0) / 2.0 = 3.0 => splitCount == 3, weight == 1/3
+  [AdjointRRResult] bright{adjoint_rr_and_split(2.0, 3.0, 2.0, 0.05, 8, 0.4)}
+  check(bright.survived)
+  check(bright.splitCount >= 2)
+  check(bright.splitCount == 3)
+  check(near(bright.weight, 1.0 / 3.0, 1.0e-6))
+  check(near(convert<f32>(bright.splitCount) * bright.weight, 1.0, 1.0e-6))
+
+  // Fractional splitting: q = 2.7 => exact expectation E[splitCount] == 2.7, E[sum weight] == 1.0
+  [i32] n{200}
+  [f32 mut] sumSplit{0.0}
+  [f32 mut] sumWeightSplit{0.0}
+  for([i32 mut] i{0}; i < n; ++i) {
+    [f32] u{(convert<f32>(i) + 0.5) / convert<f32>(n)}
+    [AdjointRRResult] r{adjoint_rr_and_split(2.7, 1.0, 1.0, 0.05, 8, u)}
+    check(r.survived)
+    check(r.splitCount == 2 || r.splitCount == 3)
+    sumSplit = sumSplit + convert<f32>(r.splitCount)
+    sumWeightSplit = sumWeightSplit + convert<f32>(r.splitCount) * r.weight
+  }
+  check(near(sumSplit / convert<f32>(n), 2.7, 0.02))
+  check(near(sumWeightSplit / convert<f32>(n), 1.0, 1.0e-5))
+
+  // Dim low-adjoint path: q = 0.25 => RR with survival prob 0.25, exact E[weight] == 1.0
+  [i32 mut] survivedCount{0}
+  [f32 mut] sumWeightRR{0.0}
+  for([i32 mut] i{0}; i < n; ++i) {
+    [f32] u{(convert<f32>(i) + 0.5) / convert<f32>(n)}
+    [AdjointRRResult] r{adjoint_rr_and_split(0.25, 1.0, 1.0, 0.05, 8, u)}
+    if(r.survived) {
+      survivedCount = survivedCount + 1
+      sumWeightRR = sumWeightRR + r.weight
+    }
+  }
+  check(near(convert<f32>(survivedCount) / convert<f32>(n), 0.25, 0.01))
+  check(near(sumWeightRR / convert<f32>(n), 1.0, 1.0e-4))
+
+  // Minimum clamp test: q = 0.0 => clamped to rrMin = 0.05
+  [i32 mut] minSurvived{0}
+  [f32 mut] minWeightSum{0.0}
+  for([i32 mut] i{0}; i < n; ++i) {
+    [f32] u{(convert<f32>(i) + 0.5) / convert<f32>(n)}
+    [AdjointRRResult] r{adjoint_rr_and_split(0.0, 1.0, 1.0, 0.05, 8, u)}
+    if(r.survived) {
+      minSurvived = minSurvived + 1
+      minWeightSum = minWeightSum + r.weight
+    }
+  }
+  check(near(convert<f32>(minSurvived) / convert<f32>(n), 0.05, 0.01))
+  check(near(minWeightSum / convert<f32>(n), 1.0, 1.0e-4))
+}
+
+[test effects(heap_alloc)]
+volumetric_phase_product_guiding() {
+  [FactorizedDirDist mut] dist{factorized_dir_create(1.0e-3)}
+  [Vec3] lightDir{vec3_normalize(Vec3{0.0, 1.0, 0.2})}
+  for([i32 mut] i{0}; i < 32; ++i) {
+    factorized_dir_splat(dist, lightDir, 5.0, 0.0)
+  }
+  factorized_dir_rebuild_cdf(dist)
+
+  [Vec3] forward{vec3_normalize(Vec3{0.0, 0.0, 1.0})}
+  [f32] g{0.55}
+  [f32] guideW{0.5}
+
+  // Numerical integration of HG phase PDF and mixed volume-guided PDF over S^2.
+  [i32] gridRes{96}
+  [f32] invN{1.0 / convert<f32>(gridRes)}
+  [f32] dOmega{guiding_four_pi() * invN * invN}
+  [f32 mut] hgInt{0.0}
+  [f32 mut] mixInt{0.0}
+  for([i32 mut] iy{0}; iy < gridRes; ++iy) {
+    [f32] v{(convert<f32>(iy) + 0.5) * invN}
+    for([i32 mut] ix{0}; ix < gridRes; ++ix) {
+      [f32] u{(convert<f32>(ix) + 0.5) * invN}
+      [Vec3] wi{cylindrical_uv_to_dir(u, v)}
+      hgInt = hgInt + hg_phase_pdf(forward.dot(wi), g) * dOmega
+      mixInt = mixInt + pdf_volume_guided_dir(dist, forward, g, guideW, wi) * dOmega
+    }
+  }
+  check(near(hgInt, 1.0, 0.02))
+  check(near(mixInt, 1.0, 0.02))
+
+  // Sample from guide branch and phase branch; verify PDF & MIS consistency.
+  [VolumeGuidedSample] sg{sample_volume_guided_dir(dist, forward, g, guideW, 0.2, 0.4, 0.7)}
+  check(sg.choseGuide)
+  check(near(vec3_length(sg.dir), 1.0, 1.0e-5))
+  check(near(sg.pdfComb, pdf_volume_guided_dir(dist, forward, g, guideW, sg.dir), 1.0e-5))
+  check(sg.misWeightBalance >= 0.0 && sg.misWeightBalance <= 1.0)
+  check(sg.misWeightPower >= 0.0 && sg.misWeightPower <= 1.0)
+
+  [VolumeGuidedSample] sp{sample_volume_guided_dir(dist, forward, g, guideW, 0.8, 0.4, 0.7)}
+  check(sp.choseGuide == false)
+  check(near(vec3_length(sp.dir), 1.0, 1.0e-5))
+  check(near(sp.pdfComb, pdf_volume_guided_dir(dist, forward, g, guideW, sp.dir), 1.0e-5))
+  check(sp.misWeightBalance >= 0.0 && sp.misWeightBalance <= 1.0)
+  check(sp.misWeightPower >= 0.0 && sp.misWeightPower <= 1.0)
+}
+
+[test effects(none)]
+control_variates_unbiased_and_variance_reduction() {
+  // Integrand on [0, 1]: f(x) = 2.0 + 6.0 * x^2 + 0.4 * sin(2 * pi * x)
+  // Exact integral: 2.0 + 2.0 + 0.0 = 4.0
+  // Surrogate:      g(x) = 2.0 + 6.0 * x^2, exact integral G = 4.0
+  [f32] exactI{4.0}
+  [f32] analyticalG{4.0}
+  [f32] twoPi{guiding_two_pi()}
+
+  // Stage 1: fit optimal correlation coefficient alpha on 256 samples.
+  [ControlVariateAccum mut] train{cv_create(analyticalG)}
+  [u64 mut] rng{314159265u64}
+  for([i32 mut] i{0}; i < 256; ++i) {
+    rng = u64_add32(u64_mul32(rng, 1664525u64), 1013904223u64)
+    [f32] x{u32_to_unit_f32(rng)}
+    [f32] g{2.0 + 6.0 * x * x}
+    [f32] f{g + 0.4 * /std/math/sin(twoPi * x)}
+    cv_add_sample(train, f, g, 1.0)
+  }
+
+  // Exact optimal alpha = 1 + Cov(g, 0.4*sin(2*pi*x)) / Var(g) = 1 - (2.4/(2*pi)) / 3.2 ~= 0.8806.
+  [f32] alpha{cv_optimal_alpha(train)}
+  check(/std/math/abs(alpha - 0.8806) < 0.1)
+  check(cv_variance_reduction(train) > 4.0)
+  check(near(cv_estimate(train), exactI, 0.15))
+
+  // Stage 2: compare 32 independent MC trials (32 spp each) using fixed alpha (strictly unbiased).
+  [i32] numTrials{32}
+  [i32] sppPerTrial{32}
+  [f32 mut] sumMc{0.0}
+  [f32 mut] sumCv{0.0}
+  [f32 mut] sqErrMc{0.0}
+  [f32 mut] sqErrCv{0.0}
+
+  for([i32 mut] t{0}; t < numTrials; ++t) {
+    [f32 mut] trialMc{0.0}
+    [f32 mut] trialCv{0.0}
+    for([i32 mut] i{0}; i < sppPerTrial; ++i) {
+      rng = u64_add32(u64_mul32(rng, 1664525u64), 1013904223u64)
+      [f32] x{u32_to_unit_f32(rng)}
+      [f32] g{2.0 + 6.0 * x * x}
+      [f32] f{g + 0.4 * /std/math/sin(twoPi * x)}
+      trialMc = trialMc + f
+      trialCv = trialCv + cv_eval_sample(f, g, 1.0, analyticalG, alpha)
+    }
+    trialMc = trialMc / convert<f32>(sppPerTrial)
+    trialCv = trialCv / convert<f32>(sppPerTrial)
+    sumMc = sumMc + trialMc
+    sumCv = sumCv + trialCv
+    [f32] eMc{trialMc - exactI}
+    [f32] eCv{trialCv - exactI}
+    sqErrMc = sqErrMc + eMc * eMc
+    sqErrCv = sqErrCv + eCv * eCv
+  }
+
+  [f32] meanCv{sumCv / convert<f32>(numTrials)}
+  [f32] mseMc{sqErrMc / convert<f32>(numTrials)}
+  [f32] mseCv{sqErrCv / convert<f32>(numTrials)}
+  [f32] sigmaMeanCv{math_sqrt(/std/math/max(mseCv, 1.0e-12) / convert<f32>(numTrials))}
+
+  // Unbiasedness and >4x variance reduction
+  check(/std/math/abs(meanCv - exactI) < /std/math/max(2.5 * sigmaMeanCv, 0.05))
+  check(mseMc > mseCv * 4.0)
+  check(sumMc > 0.0)
+}

@@ -1,0 +1,356 @@
+// Unit tests for PRISM watertight ray-triangle intersection & H-PLOC CWBVH8 BLAS/TLAS.
+import /std/test/*
+import /std/collections/*
+import /std/math/*
+import<"../../src/math/mat4.prime">
+import<"../../src/math/geometry.prime">
+import<"../../src/render/bvh_cwbvh.prime">
+
+[private return<void> effects(heap_alloc)]
+cwbvh_push_tri([vector<RenderTri> mut] out, [Vec3] a, [Vec3] b, [Vec3] c, [i32] matId) {
+  [Vec3] n{vec3_normalize(b.sub(a).cross(c.sub(a)))}
+  out.push(RenderTri{
+    [v0] a, [v1] b, [v2] c, [n0] n, [n1] n, [n2] n,
+    [uv0] Vec2{0.0, 0.0}, [uv1] Vec2{1.0, 0.0}, [uv2] Vec2{0.0, 1.0},
+    [primId] out.count(), [materialId] matId
+  })
+}
+
+[private return<void> effects(heap_alloc)]
+cwbvh_push_quad([vector<RenderTri> mut] out, [Vec3] a, [Vec3] b, [Vec3] c, [Vec3] d, [i32] matId) {
+  cwbvh_push_tri(out, a, b, c, matId)
+  cwbvh_push_tri(out, a, c, d, matId)
+}
+
+[private return<vector<RenderTri>> effects(heap_alloc)]
+test_make_cube_tris([i32] matId) {
+  [vector<RenderTri> mut] out{vector<RenderTri>()}
+  [Vec3] p000{Vec3{-0.5, -0.5, -0.5}}; [Vec3] p100{Vec3{0.5, -0.5, -0.5}}
+  [Vec3] p110{Vec3{0.5, 0.5, -0.5}};   [Vec3] p010{Vec3{-0.5, 0.5, -0.5}}
+  [Vec3] p001{Vec3{-0.5, -0.5, 0.5}};  [Vec3] p101{Vec3{0.5, -0.5, 0.5}}
+  [Vec3] p111{Vec3{0.5, 0.5, 0.5}};    [Vec3] p011{Vec3{-0.5, 0.5, 0.5}}
+  cwbvh_push_quad(out, p001, p101, p111, p011, matId)
+  cwbvh_push_quad(out, p100, p000, p010, p110, matId)
+  cwbvh_push_quad(out, p000, p001, p011, p010, matId)
+  cwbvh_push_quad(out, p101, p100, p110, p111, matId)
+  cwbvh_push_quad(out, p011, p111, p110, p010, matId)
+  cwbvh_push_quad(out, p000, p100, p101, p001, matId)
+  return(out)
+}
+
+[private return<vector<RenderTri>> effects(heap_alloc)]
+test_make_sphere_tris([i32] segsU, [i32] segsV, [i32] matId) {
+  [vector<RenderTri> mut] out{vector<RenderTri>()}
+  [f32] pi{3.14159265359}
+  [f32] twoPi{6.28318530718}
+  for([i32 mut] j{0}; j < segsV; ++j) {
+    [f32] th0{pi * convert<f32>(j) / convert<f32>(segsV)}
+    [f32] th1{pi * convert<f32>(j + 1) / convert<f32>(segsV)}
+    for([i32 mut] i{0}; i < segsU; ++i) {
+      [f32] ph0{twoPi * convert<f32>(i) / convert<f32>(segsU)}
+      [f32] ph1{twoPi * convert<f32>(i + 1) / convert<f32>(segsU)}
+      [Vec3] a{Vec3{/std/math/sin(th0) * /std/math/cos(ph0), /std/math/cos(th0), /std/math/sin(th0) * /std/math/sin(ph0)}}
+      [Vec3] b{Vec3{/std/math/sin(th0) * /std/math/cos(ph1), /std/math/cos(th0), /std/math/sin(th0) * /std/math/sin(ph1)}}
+      [Vec3] c{Vec3{/std/math/sin(th1) * /std/math/cos(ph1), /std/math/cos(th1), /std/math/sin(th1) * /std/math/sin(ph1)}}
+      [Vec3] d{Vec3{/std/math/sin(th1) * /std/math/cos(ph0), /std/math/cos(th1), /std/math/sin(th1) * /std/math/sin(ph0)}}
+      cwbvh_push_tri(out, a, b, c, matId)
+      cwbvh_push_tri(out, a, c, d, matId)
+    }
+  }
+  return(out)
+}
+
+[private return<vector<RenderTri>> effects(heap_alloc)]
+test_make_cone_tris([i32] segs, [i32] matId) {
+  [vector<RenderTri> mut] out{vector<RenderTri>()}
+  [f32] twoPi{6.28318530718}
+  [Vec3] apex{Vec3{0.0, 0.5, 0.0}}
+  [Vec3] baseC{Vec3{0.0, -0.5, 0.0}}
+  for([i32 mut] i{0}; i < segs; ++i) {
+    [f32] ph0{twoPi * convert<f32>(i) / convert<f32>(segs)}
+    [f32] ph1{twoPi * convert<f32>(i + 1) / convert<f32>(segs)}
+    [Vec3] p0{Vec3{0.5 * /std/math/cos(ph0), -0.5, 0.5 * /std/math/sin(ph0)}}
+    [Vec3] p1{Vec3{0.5 * /std/math/cos(ph1), -0.5, 0.5 * /std/math/sin(ph1)}}
+    cwbvh_push_tri(out, apex, p1, p0, matId)
+    cwbvh_push_tri(out, baseC, p0, p1, matId)
+  }
+  return(out)
+}
+
+[private return<bool> effects(none)]
+near([f32] a, [f32] b, [f32] eps) {
+  return(/std/math/abs(a - b) <= eps)
+}
+
+[private return<RayHit> effects(none)]
+brute_force_tris([vector<RenderTri>] tris, [Ray] ray, [f32] tMin, [f32] tMax, [i32] instanceId) {
+  [RayHit mut] best{RayHit{[t] tMax}}
+  for([i32 mut] i{0}; i < tris.count(); ++i) {
+    [RenderTri] tri{tris[i]}
+    [TriHit] th{intersect_tri_watertight(ray, tMin, best.t, tri.v0, tri.v1, tri.v2)}
+    if(th.hit && th.t <= best.t) {
+      [f32] bU{th.u}
+      [f32] bV{th.v}
+      [f32] bW{1.0 - bU - bV}
+      [Vec3] p{tri.v0.mulScalar(bW).add(tri.v1.mulScalar(bU)).add(tri.v2.mulScalar(bV))}
+      best = RayHit{
+        [hit] true,
+        [t] th.t,
+        [baryU] bU,
+        [baryV] bV,
+        [primId] tri.primId,
+        [instanceId] instanceId,
+        [materialId] tri.materialId,
+        [p] p
+      }
+    }
+  }
+  return(best)
+}
+
+[private return<RayHit> effects(none)]
+brute_force_tlas([CwbvhTlas] tlas, [Ray] ray, [f32] tMin, [f32] tMax) {
+  [RayHit mut] best{RayHit{[t] tMax}}
+  for([i32 mut] i{0}; i < tlas.instances.count(); ++i) {
+    [TlasInstance] inst{tlas.instances[i]}
+    [Vec3] localO{mat4_transform_point(inst.worldToObject, ray.origin)}
+    [Vec3] localD{mat4_transform_dir(inst.worldToObject, ray.dir)}
+    [Ray] localRay{Ray{[origin] localO, [dir] localD}}
+    [RayHit] lh{brute_force_tris(tlas.blases[inst.blasIndex].tris, localRay, tMin, best.t, inst.instanceId)}
+    if(lh.hit && lh.t <= best.t) {
+      best = RayHit{
+        [hit] true,
+        [t] lh.t,
+        [baryU] lh.baryU,
+        [baryV] lh.baryV,
+        [primId] lh.primId,
+        [instanceId] inst.instanceId,
+        [materialId] lh.materialId,
+        [p] mat4_transform_point(inst.objectToWorld, lh.p)
+      }
+    }
+  }
+  return(best)
+}
+
+[private return<f32> effects(none)]
+hash_f32([i32] seed) {
+  // Simple deterministic LCG mapped to [-1, 1] without bitwise ops.
+  [i64] s{convert<i64>(seed)}
+  [i64] x{(s * 1103515245i64 + 12345i64)}
+  [i64] m{x - (x / 2147483647i64) * 2147483647i64}
+  [i64] am{if(m < 0i64) { -m } else { m }}
+  return(convert<f32>(am) / 2147483647.0 * 2.0 - 1.0)
+}
+
+[test effects(none)]
+morton3d_ordering_and_corners() {
+  check(morton3d_u64(0, 0, 0) == 0u64)
+  check(morton3d_u64(1, 0, 0) == 1u64)
+  check(morton3d_u64(0, 1, 0) == 2u64)
+  check(morton3d_u64(0, 0, 1) == 4u64)
+  check(morton3d_u64(1, 1, 1) == 7u64)
+  check(morton3d_u64(2, 0, 0) == 8u64)
+  check(morton3d_u64(1048575, 1048575, 1048575) > morton3d_u64(1048574, 1048575, 1048575))
+}
+
+[test effects(heap_alloc)]
+watertight_closed_meshes_zero_cracks() {
+  // 1) Cube: shoot rays through all 8 vertices, all 12 edge midpoints, and edge quarter-points
+  // from both exterior (pointing inward) and interior (pointing outward).
+  [vector<RenderTri>] cubeTris{test_make_cube_tris(1)}
+  [CwbvhBlas] cubeBlas{cwbvh_blas_build(cubeTris)}
+  check(cubeBlas.nodes.count() > 0)
+
+  [i32 mut] misses{0}
+  [i32 mut] tested{0}
+
+  // Shoot directly at every triangle vertex & edge midpoint on the cube from interior & exterior.
+  for([i32 mut] ti{0}; ti < cubeTris.count(); ++ti) {
+    [RenderTri] tri{cubeTris[ti]}
+    [Vec3] e01{tri.v0.add(tri.v1).mulScalar(0.5)}
+    [Vec3] e12{tri.v1.add(tri.v2).mulScalar(0.5)}
+    [Vec3] e20{tri.v2.add(tri.v0).mulScalar(0.5)}
+    [Vec3] q01{tri.v0.mulScalar(0.25).add(tri.v1.mulScalar(0.75))}
+    [Vec3] q12{tri.v1.mulScalar(0.25).add(tri.v2.mulScalar(0.75))}
+    [Vec3] q20{tri.v2.mulScalar(0.25).add(tri.v0.mulScalar(0.75))}
+    [vector<Vec3> mut] targets{vector<Vec3>()}
+    targets.push(tri.v0); targets.push(tri.v1); targets.push(tri.v2)
+    targets.push(e01); targets.push(e12); targets.push(e20)
+    targets.push(q01); targets.push(q12); targets.push(q20)
+
+    for([i32 mut] p{0}; p < targets.count(); ++p) {
+      [Vec3] tgt{targets[p]}
+      [Vec3] dir{vec3_normalize(tgt)}
+      // Interior -> outward
+      [Ray] rIn{Ray{[origin] Vec3{0.0, 0.0, 0.0}, [dir] dir}}
+      [RayHit] hIn{cwbvh_blas_intersect_closest(cubeBlas, rIn, 0.0, 100.0, 0)}
+      tested = tested + 1
+      if(!hIn.hit) { misses = misses + 1 }
+
+      // Exterior -> inward
+      [Ray] rOut{Ray{[origin] tgt.add(dir.mulScalar(4.0)), [dir] dir.mulScalar(-1.0)}}
+      [RayHit] hOut{cwbvh_blas_intersect_closest(cubeBlas, rOut, 0.0, 100.0, 0)}
+      tested = tested + 1
+      if(!hOut.hit) { misses = misses + 1 }
+    }
+  }
+  check(tested > 200)
+  check(misses == 0)
+
+  // 2) Closed UV Sphere (16 x 12): shoot 1,000+ rays directly through every vertex, edge midpoint,
+  // and randomized interior directions to verify zero crack misses.
+  [vector<RenderTri>] sphereTris{test_make_sphere_tris(16, 12, 2)}
+  [CwbvhBlas] sphereBlas{cwbvh_blas_build(sphereTris)}
+  check(sphereBlas.nodes.count() > 0)
+
+  [i32 mut] sTested{0}
+  [i32 mut] sMisses{0}
+  for([i32 mut] ti{0}; ti < sphereTris.count(); ++ti) {
+    [RenderTri] tri{sphereTris[ti]}
+    [Vec3] m01{tri.v0.add(tri.v1).mulScalar(0.5)}
+    [Vec3] m12{tri.v1.add(tri.v2).mulScalar(0.5)}
+    [Vec3] m20{tri.v2.add(tri.v0).mulScalar(0.5)}
+    [vector<Vec3> mut] targets{vector<Vec3>()}
+    targets.push(tri.v0)
+    targets.push(m01)
+    targets.push(m12)
+    targets.push(m20)
+
+    for([i32 mut] p{0}; p < targets.count(); ++p) {
+      [Vec3] tgt{targets[p]}
+      [Vec3] dir{vec3_normalize(tgt)}
+      [Ray] rIn{Ray{[origin] Vec3{0.0, 0.0, 0.0}, [dir] dir}}
+      [RayHit] hIn{cwbvh_blas_intersect_closest(sphereBlas, rIn, 0.0, 100.0, 0)}
+      sTested = sTested + 1
+      if(!hIn.hit) { sMisses = sMisses + 1 }
+    }
+  }
+  // Also fire 600 pseudorandom interior rays inside the closed sphere.
+  for([i32 mut] r{0}; r < 600; ++r) {
+    [Vec3] d{vec3_normalize(Vec3{hash_f32(r * 3 + 1), hash_f32(r * 3 + 2), hash_f32(r * 3 + 3)})}
+    if(vec3_length_sq(d) > 0.5) {
+      [Ray] ray{Ray{[origin] Vec3{0.0, 0.0, 0.0}, [dir] d}}
+      [RayHit] h{cwbvh_blas_intersect_closest(sphereBlas, ray, 0.0, 100.0, 0)}
+      sTested = sTested + 1
+      if(!h.hit) { sMisses = sMisses + 1 }
+    }
+  }
+  check(sTested > 1500)
+  check(sMisses == 0)
+}
+
+[test effects(heap_alloc)]
+cwbvh_blas_parity_with_brute_force() {
+  [vector<RenderTri>] tris{test_make_sphere_tris(12, 10, 7)}
+  [CwbvhBlas] blas{cwbvh_blas_build(tris)}
+
+  [i32 mut] hitCount{0}
+  [i32 mut] missCount{0}
+  for([i32 mut] i{0}; i < 300; ++i) {
+    [f32] u{convert<f32>(i - (i / 20) * 20) / 19.0 * 3.0 - 1.5}
+    [f32] v{convert<f32>(i / 20) / 14.0 * 3.0 - 1.5}
+    [Vec3] o{Vec3{u, v, 5.0}}
+    [Vec3] tgt{Vec3{u * 0.9, v * 0.9, 0.0}}
+    [Ray] ray{Ray{[origin] o, [dir] vec3_normalize(tgt.sub(o))}}
+    [RayHit] hBvh{cwbvh_blas_intersect_closest(blas, ray, 0.001, 100.0, 42)}
+    [RayHit] hRef{brute_force_tris(tris, ray, 0.001, 100.0, 42)}
+    [bool] hAny{cwbvh_blas_intersect_any(blas, ray, 0.001, 100.0)}
+
+    check(hBvh.hit == hRef.hit)
+    check(hAny == hRef.hit)
+    if(hRef.hit) {
+      hitCount = hitCount + 1
+      check(hBvh.primId == hRef.primId)
+      check(hBvh.instanceId == 42)
+      check(hBvh.materialId == 7)
+      check(near(hBvh.t, hRef.t, 1.0e-4))
+      check(near(hBvh.baryU, hRef.baryU, 1.0e-4))
+      check(near(hBvh.baryV, hRef.baryV, 1.0e-4))
+      // Shadow ray capped just before hit should miss; just after hit should occlude.
+      if(hRef.t > 0.01) {
+        check(!cwbvh_blas_intersect_any(blas, ray, 0.001, hRef.t - 0.005))
+        check(cwbvh_blas_intersect_any(blas, ray, 0.001, hRef.t + 0.005))
+      }
+    } else {
+      missCount = missCount + 1
+    }
+  }
+  check(hitCount > 30)
+  check(missCount > 30)
+}
+
+[test effects(heap_alloc)]
+cwbvh_tlas_multi_instance_parity_and_shadows() {
+  [CwbvhBlas] cubeBlas{cwbvh_blas_build(test_make_cube_tris(1))}
+  [CwbvhBlas] sphereBlas{cwbvh_blas_build(test_make_sphere_tris(10, 8, 2))}
+  [CwbvhBlas] coneBlas{cwbvh_blas_build(test_make_cone_tris(12, 3))}
+
+  [vector<CwbvhBlas> mut] blases{vector<CwbvhBlas>()}
+  blases.push(cubeBlas)
+  blases.push(sphereBlas)
+  blases.push(coneBlas)
+
+  [Mat4] rot1{mat4_rotation_axis_angle(Vec3{0.0, 1.0, 0.25}, 0.7)}
+  [Mat4] tr1{mat4_translation(Vec3{-2.2, 0.4, 0.0})}
+  [Mat4] sc1{mat4_scale(Vec3{0.9, 1.2, 0.8})}
+  [Mat4] m1_tr{tr1 * rot1}
+  [Mat4] m1{m1_tr * sc1}
+
+  [Mat4] tr2{mat4_translation(Vec3{0.0, -0.3, -1.2})}
+  [Mat4] sc2{mat4_scale(Vec3{1.1, 1.1, 1.1})}
+  [Mat4] m2{tr2 * sc2}
+
+  [Mat4] rot3{mat4_rotation_axis_angle(Vec3{1.0, 0.0, 0.5}, -0.5)}
+  [Mat4] tr3{mat4_translation(Vec3{2.3, 0.0, 0.5})}
+  [Mat4] sc3{mat4_scale(Vec3{1.0, 1.6, 1.0})}
+  [Mat4] m3_tr{tr3 * rot3}
+  [Mat4] m3{m3_tr * sc3}
+
+  [vector<TlasInstance> mut] instances{vector<TlasInstance>()}
+  instances.push(tlas_instance_new(0, 10, m1, blases[0].bounds))
+  instances.push(tlas_instance_new(1, 20, m2, blases[1].bounds))
+  instances.push(tlas_instance_new(2, 30, m3, blases[2].bounds))
+
+  [CwbvhTlas] tlas{cwbvh_tlas_build(blases, instances)}
+  check(tlas.nodes.count() > 0)
+
+  [i32 mut] hitCube{0}
+  [i32 mut] hitSphere{0}
+  [i32 mut] hitCone{0}
+  [i32 mut] misses{0}
+
+  for([i32 mut] iy{0}; iy < 12; ++iy) {
+    [f32] py{-2.2 + convert<f32>(iy) * 0.4}
+    for([i32 mut] ix{0}; ix < 20; ++ix) {
+      [f32] px{-3.8 + convert<f32>(ix) * 0.4}
+      [Ray] ray{Ray{[origin] Vec3{px, py, 6.0}, [dir] Vec3{0.0, 0.0, -1.0}}}
+      [RayHit] hBvh{cwbvh_tlas_intersect_closest(tlas, ray, 0.001, 100.0)}
+      [RayHit] hRef{brute_force_tlas(tlas, ray, 0.001, 100.0)}
+      [bool] hAny{cwbvh_tlas_intersect_any(tlas, ray, 0.001, 100.0)}
+
+      check(hBvh.hit == hRef.hit)
+      check(hAny == hRef.hit)
+      if(hRef.hit) {
+        check(hBvh.instanceId == hRef.instanceId)
+        check(hBvh.primId == hRef.primId)
+        check(hBvh.materialId == hRef.materialId)
+        check(near(hBvh.t, hRef.t, 1.0e-4))
+        check(near(hBvh.baryU, hRef.baryU, 1.0e-4))
+        check(near(hBvh.baryV, hRef.baryV, 1.0e-4))
+        check(near(hBvh.p.x, hRef.p.x, 1.0e-3))
+        check(near(hBvh.p.y, hRef.p.y, 1.0e-3))
+        check(near(hBvh.p.z, hRef.p.z, 1.0e-3))
+        if(hBvh.instanceId == 10) { hitCube = hitCube + 1 }
+        if(hBvh.instanceId == 20) { hitSphere = hitSphere + 1 }
+        if(hBvh.instanceId == 30) { hitCone = hitCone + 1 }
+      } else {
+        misses = misses + 1
+      }
+    }
+  }
+  check(hitCube > 0)
+  check(hitSphere > 0)
+  check(hitCone > 0)
+  check(misses > 0)
+}

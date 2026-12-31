@@ -1,0 +1,245 @@
+// Unit tests for src/render/medium_null.prime
+// (Null-Scattering Heterogeneous Volumes, Volumetric 3D Gaussians, HG/Microflake & Non-Exp SSS).
+import /std/test/*
+import /std/math/*
+import /std/simd/*
+import<"../../src/render/medium_null.prime">
+
+[private return<bool> effects(none)]
+near([f32] a, [f32] b, [f32] eps) {
+  return(/std/math/abs(a - b) <= eps)
+}
+
+// Reference composite Simpson quadrature for a 3D Gaussian along rayOrigin + t * rayDir.
+[private return<f32> effects(none)]
+simpson_gaussian_optical_depth([VolumetricGaussian3D] g, [Vec3] ro, [Vec3] rd,
+                               [f32] tMin, [f32] tMax, [i32] intervals) {
+  [i32] n{(intervals / 2) * 2}
+  [f32] h{(tMax - tMin) / convert<f32>(n)}
+  [f32 mut] sum{eval_volumetric_gaussian_density(g, ro.add(rd.mulScalar(tMin)))
+              + eval_volumetric_gaussian_density(g, ro.add(rd.mulScalar(tMax)))}
+  for([i32 mut] i{1}; i < n; ++i) {
+    [f32] t{tMin + convert<f32>(i) * h}
+    [f32] d{eval_volumetric_gaussian_density(g, ro.add(rd.mulScalar(t)))}
+    if(i - (i / 2) * 2 == 1) {
+      sum = sum + 4.0 * d
+    } else {
+      sum = sum + 2.0 * d
+    }
+  }
+  return(sum * (h / 3.0))
+}
+
+// 1. Zero-Bias Heterogeneous Transmittance (Miller et al. 2019 Ratio Tracking)
+// Sinusoidal extinction sigma_t(z) = a + b * sin(k * z) matches closed-form
+// exp(-int_0^L sigma_t(z) dz) within < 2.5 sigma Monte Carlo SE across 4 chromatic channels.
+[test effects(heap_alloc)]
+zero_bias_sinusoidal_ratio_tracking_transmittance() {
+  [f32] aBase{1.2}
+  [f32] bAmp{0.6}
+  [f32] kFreq{2.5}
+  [f32] zLen{3.2}
+
+  [HeterogeneousField] field{HeterogeneousField{
+    [kind] MediumFieldKind.sinusoidalZ,
+    [baseSigmaA] F32x4{0.3 * aBase, 0.5 * aBase, 0.8 * aBase, 0.15 * aBase},
+    [baseSigmaS] F32x4{0.7 * aBase, 0.5 * aBase, 0.2 * aBase, 0.85 * aBase},
+    [amp] bAmp,
+    [freq] kFreq,
+    [majMargin] 1.15,
+    [boundsMin] Vec3{-2.0, -2.0, 0.0},
+    [boundsMax] Vec3{2.0, 2.0, zLen}
+  }}
+
+  // Construct chromatic spectral scaling across the 4 hero wavelength channels
+  // (extinction varies ~4.5x across channels, optical depth ~0.6..2.8).
+  [HeterogeneousField] chromField{HeterogeneousField{
+    [kind] MediumFieldKind.sinusoidalZ,
+    [baseSigmaA] F32x4{0.10, 0.22, 0.35, 0.05},
+    [baseSigmaS] F32x4{0.20, 0.38, 0.50, 0.14},
+    [amp] bAmp,
+    [freq] kFreq,
+    [majMargin] 1.15,
+    [boundsMin] Vec3{-2.0, -2.0, 0.0},
+    [boundsMax] Vec3{2.0, 2.0, zLen}
+  }}
+  [F32x4] sigmaMaj{eval_field_majorant(chromField)}
+  [Vec3] ro{Vec3{0.0, 0.0, 0.0}}
+  [Vec3] rd{Vec3{0.0, 0.0, 1.0}}
+
+  // Analytical optical depth per hero channel.
+  [F32x4] baseT{medium_f32x4_add(chromField.baseSigmaA, chromField.baseSigmaS)}
+  [F32x4] exactTr{F32x4{
+    spectral_exp(-eval_sinusoidal_z_optical_depth(baseT.x, baseT.x * bAmp, kFreq, 0.0, zLen)),
+    spectral_exp(-eval_sinusoidal_z_optical_depth(baseT.y, baseT.y * bAmp, kFreq, 0.0, zLen)),
+    spectral_exp(-eval_sinusoidal_z_optical_depth(baseT.z, baseT.z * bAmp, kFreq, 0.0, zLen)),
+    spectral_exp(-eval_sinusoidal_z_optical_depth(baseT.w, baseT.w * bAmp, kFreq, 0.0, zLen))
+  }}
+
+  // Accumulate mean & variance over N Monte Carlo ratio-tracking estimates.
+  [i32] numSamples{1024}
+  [F32x4 mut] sumTr{F32x4{0.0, 0.0, 0.0, 0.0}}
+  [F32x4 mut] sumTr2{F32x4{0.0, 0.0, 0.0, 0.0}}
+  for([i32 mut] i{0}; i < numSamples; ++i) {
+    [u64] seed{u64_add32(convert<u64>(i + 1) * 7919u64, 104729u64)}
+    [F32x4] est{null_ratio_tracking_transmittance(chromField, ro, rd, zLen, sigmaMaj, seed)}
+    sumTr = medium_f32x4_add(sumTr, est)
+    sumTr2 = medium_f32x4_add(sumTr2, medium_f32x4_mul(est, est))
+  }
+  [f32] invN{1.0 / convert<f32>(numSamples)}
+  for([i32 mut] k{0}; k < 4; ++k) {
+    [f32] mean{sumTr.get(k) * invN}
+    [f32] var{/std/math/max(1.0e-8, sumTr2.get(k) * invN - mean * mean)}
+    [f32] se{math_sqrt(var * invN)}
+    [f32] ref{exactTr.get(k)}
+    [f32] diff{/std/math/abs(mean - ref)}
+    check(diff < 2.5 * se + 1.0e-4)
+  }
+
+  // Also verify DDA MajorantGrid3D accelerated ratio tracking matches analytical exactTr.
+  [MajorantGrid3D] grid{majorant_grid_build_from_field(chromField, 2, 2, 8, 5)}
+  [DdaStepResult] firstStep{dda_step_majorant_grid(grid, ro, rd, 0.0, zLen)}
+  check(firstStep.valid)
+  check(firstStep.majorant > 0.0)
+  check(firstStep.tExit > firstStep.tEnter)
+
+  [F32x4 mut] gridSum{F32x4{0.0, 0.0, 0.0, 0.0}}
+  [F32x4 mut] gridSum2{F32x4{0.0, 0.0, 0.0, 0.0}}
+  [i32] gridSamples{512}
+  for([i32 mut] i{0}; i < gridSamples; ++i) {
+    [u64] seed{u64_add32(convert<u64>(i + 1) * 9973u64, 424242u64)}
+    [F32x4] est{null_ratio_tracking_transmittance_grid(grid, chromField, ro, rd, zLen, seed)}
+    gridSum = medium_f32x4_add(gridSum, est)
+    gridSum2 = medium_f32x4_add(gridSum2, medium_f32x4_mul(est, est))
+  }
+  [f32] invG{1.0 / convert<f32>(gridSamples)}
+  for([i32 mut] k{0}; k < 4; ++k) {
+    [f32] mean{gridSum.get(k) * invG}
+    [f32] var{/std/math/max(1.0e-8, gridSum2.get(k) * invG - mean * mean)}
+    [f32] se{math_sqrt(var * invG)}
+    check(/std/math/abs(mean - exactTr.get(k)) < 2.5 * se + 1.0e-4)
+  }
+
+  // Smoke-check spectral delta tracking returns valid escape/collision weights.
+  [i32 mut] hits{0}
+  [f32 mut] escapeSum{0.0}
+  for([i32 mut] i{0}; i < 256; ++i) {
+    [u64] seed{u64_add32(convert<u64>(i + 1) * 3571u64, 77777u64)}
+    [MediumSample] ms{null_delta_tracking_sample_distance(field, ro, rd, zLen, eval_field_majorant(field), seed)}
+    if(ms.hitMedium) {
+      hits = hits + 1
+      check(ms.t >= 0.0 && ms.t <= zLen)
+    } else {
+      escapeSum = escapeSum + ms.throughputWeight.x
+    }
+  }
+  check(hits > 0 && hits < 256)
+  check(escapeSum > 0.0)
+}
+
+// 2. Volumetric 3D Gaussian Analytical Optical Depth vs. Dense Simpson Quadrature
+[test effects(none)]
+volumetric_gaussian_analytical_optical_depth_and_sampling() {
+  [Quat] rot{quat_from_axis_angle(Vec3{0.35, 0.8, -0.45}, 0.92)}
+  [VolumetricGaussian3D] g{VolumetricGaussian3D{
+    [mean] Vec3{0.4, -0.3, 1.2},
+    [scale] Vec3{0.65, 1.35, 0.42},
+    [rotation] rot,
+    [peakDensity] 2.4,
+    [sigmaScale] F32x4{1.0, 0.7, 0.4, 1.2}
+  }}
+
+  // Arbitrary oblique ray #1
+  [Vec3] ro1{Vec3{-1.8, -1.1, 0.2}}
+  [Vec3] rd1{vec3_normalize(Vec3{1.4, 0.65, 0.85})}
+  [f32] tauAnalytic1{eval_volumetric_gaussian_optical_depth(g, ro1, rd1, 0.0, 6.0)}
+  [f32] tauSimpson1{simpson_gaussian_optical_depth(g, ro1, rd1, 0.0, 6.0, 400)}
+  check(tauAnalytic1 > 0.0)
+  check(near(tauAnalytic1, tauSimpson1, 1.0e-4))
+
+  // Arbitrary oblique ray #2 (clipped finite sub-interval crossing the peak)
+  [Vec3] ro2{Vec3{1.5, 0.9, 2.3}}
+  [Vec3] rd2{vec3_normalize(Vec3{-0.7, -0.95, -0.8})}
+  [f32] tauAnalytic2{eval_volumetric_gaussian_optical_depth(g, ro2, rd2, 0.5, 2.8)}
+  [f32] tauSimpson2{simpson_gaussian_optical_depth(g, ro2, rd2, 0.5, 2.8, 400)}
+  check(tauAnalytic2 > 0.0)
+  check(near(tauAnalytic2, tauSimpson2, 1.0e-4))
+
+  // Exact free-flight inverse-CDF round-trip: optical depth from tMin to sampled t
+  // must equal -ln(1 - u).
+  [f32] u{0.42}
+  [f32] tHit{sample_volumetric_gaussian_free_flight(g, ro1, rd1, 0.0, 6.0, u)}
+  check(tHit >= 0.0 && tHit <= 6.0)
+  [f32] tauHit{eval_volumetric_gaussian_optical_depth(g, ro1, rd1, 0.0, tHit)}
+  [f32] tauExpected{-medium_ln(1.0 - u)}
+  check(near(tauHit, tauExpected, 1.0e-4))
+
+  // Extremely large u escapes past tMax.
+  [f32] tEscape{sample_volumetric_gaussian_free_flight(g, ro1, rd1, 0.0, 6.0, 0.999999)}
+  check(tEscape > 6.0)
+}
+
+// 3. Henyey-Greenstein Normalization, Microflake Closure & Non-Exponential SSS
+[test effects(none)]
+hg_phase_microflake_and_non_exp_sss() {
+  // HG phase integrates to 1.0 +/- 0.02 over the sphere for g in {-0.6, 0.0, 0.75}.
+  [f32] twoPi{2.0 * medium_pi()}
+  [i32] nTheta{512}
+  [f32] dMu{2.0 / convert<f32>(nTheta)}
+
+  [f32 mut] g0{-0.6}
+  [f32 mut] g1{0.0}
+  [f32 mut] g2{0.75}
+  [f32 mut] int0{0.0}
+  [f32 mut] int1{0.0}
+  [f32 mut] int2{0.0}
+  for([i32 mut] i{0}; i < nTheta; ++i) {
+    [f32] mu{-1.0 + (convert<f32>(i) + 0.5) * dMu}
+    int0 = int0 + eval_hg_phase(mu, g0) * dMu * twoPi
+    int1 = int1 + eval_hg_phase(mu, g1) * dMu * twoPi
+    int2 = int2 + eval_hg_phase(mu, g2) * dMu * twoPi
+  }
+  check(near(int0, 1.0, 0.02))
+  check(near(int1, 1.0, 0.02))
+  check(near(int2, 1.0, 0.02))
+
+  // Sampled HG direction is unit-length.
+  [Vec3] wo{vec3_normalize(Vec3{0.2, 0.8, -0.5})}
+  [Vec3] wi{sample_hg_phase(0.75, wo, 0.37, 0.61)}
+  check(near(vec3_length(wi), 1.0, 1.0e-4))
+
+  // Microflake multiple-scattering closure bounds and monotonicity.
+  check(near(eval_microflake_multiscatter_albedo(0.0, 0.5), 0.0, 1.0e-6))
+  check(near(eval_microflake_multiscatter_albedo(1.0, 0.5), 1.0, 1.0e-6))
+  [f32] msIso{eval_microflake_multiscatter_albedo(0.8, 0.0)}
+  [f32] msFwd{eval_microflake_multiscatter_albedo(0.8, 0.7)}
+  [f32] msBwd{eval_microflake_multiscatter_albedo(0.8, -0.7)}
+  check(msFwd > 0.0 && msFwd < msIso && msIso < msBwd && msBwd < 1.0)
+
+  // Non-exponential free-flight reduces to exact Beer-Lambert exponential when beta == 1.0.
+  [f32] sigmaT{2.5}
+  for([i32 mut] i{1}; i <= 9; ++i) {
+    [f32] u{convert<f32>(i) * 0.1}
+    [f32] tNonExp{sample_non_exp_free_flight(sigmaT, 1.0, u)}
+    [f32] tBeer{-medium_ln(1.0 - u) / sigmaT}
+    check(near(tNonExp, tBeer, 1.0e-5))
+    check(near(eval_non_exp_transmittance(sigmaT, 1.0, tNonExp), 1.0 - u, 1.0e-5))
+  }
+
+  // Non-exponential beta < 1 gives heavier tail than beta == 1 for small T (large u).
+  [f32] tExp{sample_non_exp_free_flight(1.5, 1.0, 0.9)}
+  [f32] tHeavy{sample_non_exp_free_flight(1.5, 0.65, 0.9)}
+  check(tHeavy > tExp)
+
+  // Chromatic SSS albedo-to-extinction mapping: sigmaA + sigmaS == sigmaT == 1/mfp.
+  [Vec3] albedo{Vec3{0.82, 0.41, 0.23}}
+  [Vec3] mfp{Vec3{1.2, 0.5, 0.25}}
+  [SssParams] sss{sss_params_from_albedo_and_mfp(albedo, mfp, 0.35)}
+  check(near(sss.sigmaT.x, 1.0 / 1.2, 1.0e-5))
+  check(near(sss.sigmaT.y, 1.0 / 0.5, 1.0e-5))
+  check(near(sss.sigmaT.z, 1.0 / 0.25, 1.0e-5))
+  check(near(sss.sigmaA.x + sss.sigmaS.x, sss.sigmaT.x, 1.0e-5))
+  check(near(sss.sigmaA.y + sss.sigmaS.y, sss.sigmaT.y, 1.0e-5))
+  check(near(sss.sigmaA.z + sss.sigmaS.z, sss.sigmaT.z, 1.0e-5))
+  check(sss.alpha.x > sss.alpha.y && sss.alpha.y > sss.alpha.z)
+}

@@ -1,0 +1,175 @@
+// Pure arithmetic bit manipulation, half-edge twin, and i32-pair packing helpers.
+// PrimeStruct surface syntax has no bitwise operators (&, |, ^, <<, >>, ~).
+
+[public return<i32> effects(none)]
+pow2_i32([i32] n) {
+  if(n <= 0) {
+    return(1)
+  }
+  [mut] result{1}
+  for([i32 mut] i{0}; i < n; ++i) {
+    result = result * 2
+  }
+  return(result)
+}
+
+[public return<i64> effects(none)]
+pow2_i64([i32] n) {
+  if(n <= 0) {
+    return(1i64)
+  }
+  [mut] result{1i64}
+  for([i32 mut] i{0}; i < n; ++i) {
+    result = result * 2i64
+  }
+  return(result)
+}
+
+[public return<u32> effects(none)]
+pow2_u32([i32] n) {
+  if(n <= 0) {
+    return(1u32)
+  }
+  [mut] result{1u32}
+  for([i32 mut] i{0}; i < n; ++i) {
+    result = result * 2u32
+  }
+  return(result)
+}
+
+[public return<bool> effects(none)]
+has_bit_i32([i32] bits, [i32] pow2) {
+  if(pow2 <= 0) {
+    return(false)
+  }
+  above{bits / pow2}
+  return(above - (above / 2) * 2 == 1)
+}
+
+[public return<i32> effects(none)]
+set_bit_i32([i32] bits, [i32] pow2) {
+  if(has_bit_i32(bits, pow2)) {
+    return(bits)
+  }
+  return(bits + pow2)
+}
+
+[public return<i32> effects(none)]
+clear_bit_i32([i32] bits, [i32] pow2) {
+  if(has_bit_i32(bits, pow2)) {
+    return(bits - pow2)
+  }
+  return(bits)
+}
+
+[public return<u32> effects(none)]
+bit_and_u32([u32] a, [u32] b) {
+  [mut] ra{a}
+  [mut] rb{b}
+  [mut] place{1u32}
+  [mut] result{0u32}
+  for([i32 mut] i{0}; i < 32; ++i) {
+    ba{ra - (ra / 2u32) * 2u32}
+    bb{rb - (rb / 2u32) * 2u32}
+    if(ba == 1u32 && bb == 1u32) {
+      result = result + place
+    }
+    ra = ra / 2u32
+    rb = rb / 2u32
+    if(ra == 0u32 || rb == 0u32) {
+      return(result)
+    }
+    if(i < 31) {
+      place = place * 2u32
+    }
+  }
+  return(result)
+}
+
+[public return<u32> effects(none)]
+bit_or_u32([u32] a, [u32] b) {
+  [mut] ra{a}
+  [mut] rb{b}
+  [mut] place{1u32}
+  [mut] result{0u32}
+  for([i32 mut] i{0}; i < 32; ++i) {
+    ba{ra - (ra / 2u32) * 2u32}
+    bb{rb - (rb / 2u32) * 2u32}
+    if(ba == 1u32 || bb == 1u32) {
+      result = result + place
+    }
+    ra = ra / 2u32
+    rb = rb / 2u32
+    if(ra == 0u32 && rb == 0u32) {
+      return(result)
+    }
+    if(i < 31) {
+      place = place * 2u32
+    }
+  }
+  return(result)
+}
+
+[public return<u32> effects(none)]
+bit_xor_u32([u32] a, [u32] b) {
+  [mut] ra{a}
+  [mut] rb{b}
+  [mut] place{1u32}
+  [mut] result{0u32}
+  for([i32 mut] i{0}; i < 32; ++i) {
+    ba{ra - (ra / 2u32) * 2u32}
+    bb{rb - (rb / 2u32) * 2u32}
+    if(ba != bb) {
+      result = result + place
+    }
+    ra = ra / 2u32
+    rb = rb / 2u32
+    if(ra == 0u32 && rb == 0u32) {
+      return(result)
+    }
+    if(i < 31) {
+      place = place * 2u32
+    }
+  }
+  return(result)
+}
+
+// Twin half-edge index for contiguous (2k, 2k+1) edge pairs.
+[public return<i32> effects(none)]
+he_twin([i32] he) {
+  base{(he / 2) * 2}
+  return(base + (1 - (he - base)))
+}
+
+// Lossless packing of two signed 32-bit integers into a single i64 key.
+[public return<i64> effects(none)]
+pack_i32_pair([i32] a, [i32] b) {
+  [mut] lo{convert<i64>(b)}
+  if(lo < 0i64) {
+    lo = lo + 4294967296i64
+  }
+  return(convert<i64>(a) * 4294967296i64 + lo)
+}
+
+[public return<i32> effects(none)]
+unpack_i32_hi([i64] key) {
+  [mut] hi{key / 4294967296i64}
+  rem{key - hi * 4294967296i64}
+  if(rem < 0i64) {
+    hi = hi - 1i64
+  }
+  return(convert<i32>(hi))
+}
+
+[public return<i32> effects(none)]
+unpack_i32_lo([i64] key) {
+  hi{key / 4294967296i64}
+  [mut] rem{key - hi * 4294967296i64}
+  if(rem < 0i64) {
+    rem = rem + 4294967296i64
+  }
+  if(rem >= 2147483648i64) {
+    rem = rem - 4294967296i64
+  }
+  return(convert<i32>(rem))
+}

@@ -1,0 +1,217 @@
+// Unit tests for src/render/polarimetry.prime
+// (PRISM 4x4 Mueller-Stokes Polarimetry & Bispectral Fluorescence).
+import /std/test/*
+import /std/math/*
+import /std/simd/*
+import<"../../src/render/polarimetry.prime">
+
+[private return<bool> effects(none)]
+near([f32] a, [f32] b, [f32] eps) {
+  return(/std/math/abs(a - b) <= eps)
+}
+
+[private return<bool> effects(none)]
+near4([F32x4] a, [f32] expected, [f32] eps) {
+  return(
+    near(a.x, expected, eps) &&
+    near(a.y, expected, eps) &&
+    near(a.z, expected, eps) &&
+    near(a.w, expected, eps)
+  )
+}
+
+[test effects(none)]
+brewsters_angle_and_dielectric_energy_conservation() {
+  [f32] eta{1.5}
+  [f32] thetaB{polar_atan(eta)}
+  [f32] cosB{polar_cos(thetaB)}
+
+  [Mueller4x4] mR{mueller_fresnel_dielectric_reflect(cosB, eta)}
+  // At Brewster's angle, R_p = m00 - m01 == 0 identically.
+  [f32] rP{mR.m00.x - mR.m01.x}
+  check(near(rP, 0.0, 1.0e-5))
+
+  // Unpolarized light starts with polarized == false and promotes to true.
+  [StokesSpectrum] unpol{stokes_unpolarized(f32x4_splat(1.0), Vec3{1.0, 0.0, 0.0})}
+  check(!unpol.polarized)
+  [StokesSpectrum] reflected{mueller_mul_stokes(mR, unpol)}
+  check(reflected.polarized)
+
+  // Reflected light at Brewster's angle is 100% s-polarized: DoLP = 1.0000 +/- 1e-5.
+  [F32x4] dolp{stokes_dolp(reflected)}
+  check(near4(dolp, 1.0, 1.0e-5))
+  [F32x4] docp{stokes_docp(reflected)}
+  check(near4(docp, 0.0, 1.0e-5))
+  // AoLP is 0 rad (along s-axis).
+  [F32x4] aolp{stokes_aolp(reflected)}
+  check(near4(aolp, 0.0, 1.0e-5))
+
+  // Dielectric reflection + transmission strictly conserves energy: R[0,0] + T[0,0] = 1.0.
+  [Mueller4x4] mT{mueller_fresnel_dielectric_transmit(cosB, eta)}
+  check(near4(F32x4{
+    mR.m00.x + mT.m00.x,
+    mR.m00.y + mT.m00.y,
+    mR.m00.z + mT.m00.z,
+    mR.m00.w + mT.m00.w
+  }, 1.0, 1.0e-5))
+
+  // Off-Brewster angle check (30 deg).
+  [f32] cos30{polar_cos(0.5235987756)}
+  [Mueller4x4] mR30{mueller_fresnel_dielectric_reflect(cos30, eta)}
+  [Mueller4x4] mT30{mueller_fresnel_dielectric_transmit(cos30, eta)}
+  check(near(mR30.m00.x + mT30.m00.x, 1.0, 1.0e-5))
+  check(near(mR30.m00.x - mR30.m01.x + mT30.m00.x - mT30.m01.x, 1.0, 1.0e-5))
+}
+
+[test effects(none)]
+malus_law_linear_polarizer() {
+  [f32] pi{3.14159265359}
+  [StokesSpectrum] horiz{stokes_linear(f32x4_splat(2.5), 0.0, Vec3{1.0, 0.0, 0.0})}
+  check(horiz.polarized)
+
+  // Test angles: 0, 30, 45, 60, 90 degrees.
+  for([i32 mut] k{0}; k < 5; ++k) {
+    [f32 mut] deg{0.0}
+    if(k == 1) { deg = 30.0 }
+    if(k == 2) { deg = 45.0 }
+    if(k == 3) { deg = 60.0 }
+    if(k == 4) { deg = 90.0 }
+    [f32] rad{deg * (pi / 180.0)}
+    [f32] c{polar_cos(rad)}
+    [f32] expectedRatio{c * c}
+
+    [Mueller4x4] lp{mueller_linear_polarizer(rad)}
+    [StokesSpectrum] out{mueller_mul_stokes(lp, horiz)}
+    [f32] ratio{out.stokesI.x / horiz.stokesI.x}
+    check(near(ratio, expectedRatio, 1.0e-5))
+  }
+
+  // Unpolarized light through a 45-degree polarizer halves intensity and promotes to polarized.
+  [StokesSpectrum] unpol{stokes_unpolarized(f32x4_splat(1.0), Vec3{1.0, 0.0, 0.0})}
+  [StokesSpectrum] pOut{mueller_mul_stokes(mueller_linear_polarizer(pi * 0.25), unpol)}
+  check(pOut.polarized)
+  check(near4(pOut.stokesI, 0.5, 1.0e-5))
+  check(near4(stokes_dolp(pOut), 1.0, 1.0e-5))
+  check(near4(stokes_aolp(pOut), pi * 0.25, 1.0e-5))
+}
+
+[test effects(none)]
+quarter_wave_plate_and_half_wave_plate() {
+  [f32] pi{3.14159265359}
+  [f32] deg45{pi * 0.25}
+
+  // +45 deg linearly polarized light through horizontal QWP (delta = pi/2, fastAxis = 0).
+  [StokesSpectrum] lin45{stokes_linear(f32x4_splat(1.0), deg45, Vec3{1.0, 0.0, 0.0})}
+  [Mueller4x4] qwp{mueller_retarder(pi * 0.5, 0.0)}
+  [StokesSpectrum] circ{mueller_mul_stokes(qwp, lin45)}
+
+  check(circ.polarized)
+  check(near4(circ.stokesI, 1.0, 1.0e-5))
+  check(near4(stokes_docp(circ), 1.0, 1.0e-5))
+  check(near4(stokes_dolp(circ), 0.0, 1.0e-5))
+
+  // Two QWPs with aligned fast axis act as a half-wave plate (delta = pi), flipping +45 to -45.
+  [Mueller4x4] hwpFromTwo{mueller_mul_mueller(qwp, qwp)}
+  [StokesSpectrum] flipped{mueller_mul_stokes(hwpFromTwo, lin45)}
+  check(near4(flipped.stokesI, 1.0, 1.0e-5))
+  check(near4(flipped.stokesQ, 0.0, 1.0e-5))
+  check(near4(flipped.stokesU, -1.0, 1.0e-5))
+  check(near4(flipped.stokesV, 0.0, 1.0e-5))
+
+  // Rotated retarder at 45 deg leaves +45 deg linear polarization unchanged.
+  [Mueller4x4] qwp45{mueller_retarder(pi * 0.5, deg45)}
+  [StokesSpectrum] unchanged{mueller_mul_stokes(qwp45, lin45)}
+  check(near4(unchanged.stokesQ, 0.0, 1.0e-5))
+  check(near4(unchanged.stokesU, 1.0, 1.0e-5))
+  check(near4(unchanged.stokesV, 0.0, 1.0e-5))
+}
+
+[test effects(none)]
+tir_and_conductor_phase_retardance() {
+  [f32] pi{3.14159265359}
+  [f32] deg45{pi * 0.25}
+  [f32] cos60{0.5}
+  [StokesSpectrum] lin45{stokes_linear(f32x4_splat(1.0), deg45, Vec3{1.0, 0.0, 0.0})}
+
+  // Total Internal Reflection: glass (n=1.5) -> air (n=1.0), eta = 1/1.5, at 60 deg (> 41.8 deg critical).
+  [f32] etaTir{1.0 / 1.5}
+  [Mueller4x4] mTir{mueller_fresnel_dielectric_reflect(cos60, etaTir)}
+  [Mueller4x4] mTirT{mueller_fresnel_dielectric_transmit(cos60, etaTir)}
+  [StokesSpectrum] tirOut{mueller_mul_stokes(mTir, lin45)}
+
+  // Total intensity is strictly conserved and transmission is zero.
+  check(near4(tirOut.stokesI, 1.0, 1.0e-5))
+  check(near4(mTirT.m00, 0.0, 1.0e-6))
+  // Phase shift between r_s and r_p induces non-zero circular polarization V.
+  check(/std/math/abs(tirOut.stokesV.x) > 0.1)
+  check(stokes_docp(tirOut).x > 0.1)
+
+  // Conductor reflection (gold-like optical constants at ~550 nm: eta = 0.27, k = 3.0) at 60 deg.
+  [Mueller4x4] mGold{mueller_fresnel_conductor(cos60, 0.27, 3.0)}
+  [StokesSpectrum] goldOut{mueller_mul_stokes(mGold, lin45)}
+  check(goldOut.stokesI.x > 0.0 && goldOut.stokesI.x <= 1.0)
+  check(/std/math/abs(goldOut.stokesV.x) > 0.05)
+  check(stokes_docp(goldOut).x > 0.05)
+}
+
+[test effects(none)]
+meridian_frame_rotation_round_trip() {
+  [Vec3] rayDir{Vec3{0.0, 0.0, 1.0}}
+  [Vec3] ref0{Vec3{1.0, 0.0, 0.0}}
+  [Vec3] ref1{Vec3{0.0, 1.0, 0.0}}
+  [StokesSpectrum] s0{stokes_linear(f32x4_splat(1.0), 0.3, ref0)}
+
+  // Rotate reference basis by 90 deg: Q and U negate, I and V unchanged.
+  [StokesSpectrum] s1{stokes_rotate_basis(s0, rayDir, ref1)}
+  check(near4(s1.stokesI, s0.stokesI.x, 1.0e-5))
+  check(near4(s1.stokesQ, -s0.stokesQ.x, 1.0e-5))
+  check(near4(s1.stokesU, -s0.stokesU.x, 1.0e-5))
+  check(near4(s1.stokesV, s0.stokesV.x, 1.0e-5))
+
+  // Rotate back to ref0: exact round-trip recovery.
+  [StokesSpectrum] sBack{stokes_rotate_basis(s1, rayDir, ref0)}
+  check(near4(sBack.stokesQ, s0.stokesQ.x, 1.0e-5))
+  check(near4(sBack.stokesU, s0.stokesU.x, 1.0e-5))
+}
+
+[test effects(none)]
+bispectral_fluorescence_stokes_shift_and_energy() {
+  [FluorescentPigment] pig{FluorescentPigment{
+    [excitationPeakNm] 400.0,
+    [excitationWidthNm] 25.0,
+    [emissionPeakNm] 520.0,
+    [emissionWidthNm] 30.0,
+    [quantumYield] 0.85
+  }}
+
+  // Strictly zero anti-Stokes energy (lamOut < lamIn).
+  check(eval_fluorescence_reradiation(pig, 550.0, 549.9) == 0.0)
+  check(eval_fluorescence_reradiation(pig, 520.0, 400.0) == 0.0)
+  check(eval_fluorescence_reradiation(pig, 600.0, 450.0) == 0.0)
+
+  // Strictly positive reradiation at Stokes-shifted peak.
+  [f32] peak{eval_fluorescence_reradiation(pig, 400.0, 520.0)}
+  check(peak > 0.0)
+
+  // Total reradiated energy integral over [lamIn, 830] nm <= quantumYield <= 1.0.
+  [f32] lamIn{400.0}
+  [f32 mut] integral{0.0}
+  [f32] step{1.0}
+  for([i32 mut] lam{400}; lam < 830; ++lam) {
+    [f32] lamOut{convert<f32>(lam) + 0.5}
+    integral = integral + eval_fluorescence_reradiation(pig, lamIn, lamOut) * step
+  }
+  check(integral > 0.0)
+  check(integral <= pig.quantumYield + 1.0e-4)
+  check(integral <= 1.0)
+
+  // Sampled fluorescent wavelength always obeys Stokes shift (lamOut >= lamIn).
+  [FluorescentSample] s0{sample_fluorescent_wavelength(pig, 480.0, 0.0)}
+  [FluorescentSample] s1{sample_fluorescent_wavelength(pig, 480.0, 0.5)}
+  [FluorescentSample] s2{sample_fluorescent_wavelength(pig, 480.0, 1.0)}
+  check(s0.lamOutNm >= 480.0)
+  check(s1.lamOutNm >= 480.0)
+  check(s2.lamOutNm >= 480.0)
+  check(s1.pdf > 0.0)
+  check(s1.reradiation >= 0.0)
+}

@@ -1,0 +1,940 @@
+// PRISM Dispersive Multi-Element Physical Cinema Camera & Aperture Diffraction.
+//
+// Implements:
+//   - LensElement & PhysicalLens with real tabulated optical prescriptions:
+//     * lens_double_gauss_50mm()  (6-element / 11-surface Double-Gauss 50mm f/2.0)
+//     * lens_cooke_triplet_50mm() (3-element / 7-surface Cooke Triplet 50mm f/2.8)
+//     * lens_anamorphic_2x()      (cylindrical 2x front anamorphic + spherical relay)
+//   - Exact ray-spherical / ray-cylindrical surface intersection & wavelength-dependent
+//     Snell refraction through the element stack (Cauchy Abbe Vd or Sellmeier preset).
+//   - Polygonal N-blade iris stop with exact N-fold symmetry and nearest-blade edge
+//     queries for Steinberg (SIGGRAPH 2024) Free-Space Edge Diffraction starbursts.
+//   - Paraxial thick-lens cardinal point solver (fEff, pz1, pz2, focus_film_z).
+//   - Exit-pupil spatial bound precomputation and radiometric camera ray sampling
+//     returning a WaveRayPacket with throughput proportional to cos^4(theta) / N^2
+//     and continuous rotary-shutter time in [shutterOpen, shutterClose].
+//
+// Pure domain module (zero /std/ui/* or FFI imports) so primec --test runs on the VM.
+//
+// Coordinate Convention (matches PBRT RealisticCamera):
+//   - Optical axis is Z. Scene / object space is toward -Z; film plane is at +Z.
+//   - Rearmost lens surface vertex sits at z = 0; front surfaces sit at negative z.
+//   - Rays traced from film toward scene travel in -Z (dir.z < 0).
+import /std/math/*
+import /std/simd/*
+import /std/collections/*
+import<"../math/mat4.prime">
+import<"spectrum.prime">
+import<"polarimetry.prime">
+import<"wave_ray.prime">
+
+[private return<f32> effects(none)]
+lens_pi() { return(3.14159265359) }
+
+[private return<f32> effects(none)]
+lens_two_pi() { return(6.28318530718) }
+
+// ---------------------------------------------------------------------------
+// Lens Element & Physical Lens Prescription Structs
+// ---------------------------------------------------------------------------
+
+// A single optical surface ordered from front (scene, -Z) to rear (film, +Z).
+//   curvatureRadiusMm > 0: center toward +Z (convex toward scene / -Z)
+//   curvatureRadiusMm < 0: center toward -Z (convex toward film / +Z)
+//   curvatureRadiusMm == 0: planar surface (e.g. aperture iris stop)
+//   thicknessMm: axial distance to the next surface toward +Z (or BFD for last)
+//   iorAt550: refractive index on the +Z side of this surface (1.0 for air)
+//   abbeNumber: V_d Abbe number for Cauchy dispersion (0.0 = non-dispersive)
+[public struct]
+LensElement() {
+  [public f32] curvatureRadiusMm{0.0}
+  [public f32] thicknessMm{0.0}
+  [public GlassPreset] glassPreset{GlassPreset.bk7}
+  [public bool] useGlassPreset{false}
+  [public f32] iorAt550{1.0}
+  [public f32] abbeNumber{0.0}
+  [public f32] apertureRadiusMm{10.0}
+  [public bool] isApertureStop{false}
+  [public bool] isCylindricalX{false}
+}
+
+[public struct]
+PhysicalLens() {
+  [public vector<LensElement>] elements{vector<LensElement>{}}
+  [public f32] filmDiagonalMm{43.2666} // 36x24 mm full-frame diagonal
+  [public f32] filmWidthMm{36.0}
+  [public f32] filmHeightMm{24.0}
+  [public f32] filmZMm{50.0}
+  [public f32] focusDistanceMm{1.0e9}
+  [public f32] apertureRadiusMm{11.0}
+  [public i32] bladeCount{6}
+  [public f32] shutterOpen{0.0}
+  [public f32] shutterClose{1.0}
+  [public f32] referenceFocalMm{50.0}
+  [public bool] isAnamorphic{false}
+}
+
+[public struct]
+LensTraceResult() {
+  [public bool] hit{false}
+  [public Vec3] origin{Vec3{0.0, 0.0, 0.0}}
+  [public Vec3] dir{Vec3{0.0, 0.0, -1.0}}
+  [public f32] opticalPathMm{0.0}
+  [public f32] exitStopX{0.0}
+  [public f32] exitStopY{0.0}
+  [public bool] hitApertureStop{false}
+}
+
+[public struct]
+CardinalPoints() {
+  [public f32] fEff{50.0}
+  [public f32] pz1{0.0}
+  [public f32] pz2{0.0}
+  [public f32] fz1{-50.0}
+  [public f32] fz2{50.0}
+  [public f32] frontVertexZ{-30.0}
+  [public f32] rearVertexZ{0.0}
+  [public bool] valid{false}
+}
+
+[public struct]
+ExitPupilBound() {
+  [public f32] minX{-10.0}
+  [public f32] maxX{10.0}
+  [public f32] minY{-10.0}
+  [public f32] maxY{10.0}
+  [public bool] valid{false}
+}
+
+[public struct]
+IrisEdgeInfo() {
+  [public f32] signedDistance{0.0}
+  [public Vec3] tangent{Vec3{1.0, 0.0, 0.0}}
+  [public Vec3] normal{Vec3{0.0, 1.0, 0.0}}
+  [public i32] edgeIndex{0}
+}
+
+[public struct]
+CameraRaySample() {
+  [public bool] valid{false}
+  [public WaveRayPacket] ray{WaveRayPacket{}}
+  [public f32] throughput{0.0}
+  [public f32] time{0.0}
+  [public f32] cosTheta{0.0}
+}
+
+// ---------------------------------------------------------------------------
+// Element Construction & Wavelength-Dependent Refractive Index
+// ---------------------------------------------------------------------------
+
+[private return<LensElement> effects(none)]
+make_element(
+  [f32] rMm,
+  [f32] thMm,
+  [f32] ior,
+  [f32] abbe,
+  [f32] apMm,
+  [bool] isStop,
+  [bool] isCylX
+) {
+  return(LensElement{
+    [curvatureRadiusMm] rMm,
+    [thicknessMm] thMm,
+    [glassPreset] GlassPreset.bk7,
+    [useGlassPreset] false,
+    [iorAt550] ior,
+    [abbeNumber] abbe,
+    [apertureRadiusMm] apMm,
+    [isApertureStop] isStop,
+    [isCylindricalX] isCylX
+  })
+}
+
+// Evaluates refractive index n(lambdaNm) on the +Z side of an element.
+// Uses Sellmeier catalog if useGlassPreset is true, else Cauchy fit from (iorAt550, abbeNumber).
+[public return<f32> effects(none)]
+lens_element_ior([LensElement] elem, [f32] lambdaNm) {
+  if(elem.useGlassPreset) {
+    return(glass_ior_at_nm(elem.glassPreset, lambdaNm))
+  }
+  if(elem.iorAt550 <= 1.0001 || elem.abbeNumber <= 0.0) {
+    return(elem.iorAt550)
+  }
+  // Two-term Cauchy dispersion calibrated to Abbe V_d = (n_d - 1) / (n_F - n_C):
+  //   F = 486.13 nm, C = 656.27 nm => 1/lamF^2 - 1/lamC^2 = 1.9096 um^-2
+  [f32] lamUm{/std/math/clamp(lambdaNm, 300.0, 2000.0) * 0.001}
+  [f32] dnFC{(elem.iorAt550 - 1.0) / elem.abbeNumber}
+  [f32] b{dnFC / 1.9096}
+  [f32] refInvL2{1.0 / (0.550 * 0.550)}
+  [f32] a{elem.iorAt550 - b * refInvL2}
+  return(/std/math/max(1.0, a + b / (lamUm * lamUm)))
+}
+
+// Returns the z-coordinate of element vertex idx (rearmost element sits at z = 0).
+[public return<f32> effects(none)]
+lens_element_z([PhysicalLens] lens, [i32] idx) {
+  [i32] count{lens.elements.count()}
+  [f32 mut] z{0.0}
+  for([i32 mut] i{count - 1}; i > idx; --i) {
+    z = z - lens.elements[i - 1].thicknessMm
+  }
+  return(z)
+}
+
+// Returns the index of the aperture stop element, or -1 if none.
+[public return<i32> effects(none)]
+lens_stop_index([PhysicalLens] lens) {
+  [i32] count{lens.elements.count()}
+  for([i32 mut] i{0}; i < count; ++i) {
+    if(lens.elements[i].isApertureStop) {
+      return(i)
+    }
+  }
+  return(-1)
+}
+
+// Returns a copy of lens with aperture stop radius set to newRadiusMm
+// (clamped to the stop element's physical maximum aperture).
+[public return<PhysicalLens> effects(heap_alloc)]
+lens_with_aperture_radius([PhysicalLens] lens, [f32] newRadiusMm) {
+  [PhysicalLens mut] out{lens}
+  [i32] stopIdx{lens_stop_index(lens)}
+  [f32 mut] r{/std/math/max(0.05, newRadiusMm)}
+  if(stopIdx >= 0) {
+    r = /std/math/min(r, lens.elements[stopIdx].apertureRadiusMm)
+  }
+  out.apertureRadiusMm = r
+  return(out)
+}
+
+// Returns effective f-number N = f_eff / D_stop (approximate).
+[public return<f32> effects(none)]
+lens_f_number([PhysicalLens] lens) {
+  [f32] d{/std/math/max(1.0e-3, 2.0 * lens.apertureRadiusMm)}
+  return(lens.referenceFocalMm / d)
+}
+
+// ---------------------------------------------------------------------------
+// Real Optical Lens Prescriptions
+// ---------------------------------------------------------------------------
+
+// Classic 6-element / 11-surface Double-Gauss 50mm f/2.0 cinema prime
+// with central polygonal aperture stop.
+[public return<PhysicalLens> effects(heap_alloc)]
+lens_double_gauss_50mm() {
+  [vector<LensElement> mut] elems{vector<LensElement>{}}
+  elems.push(make_element( 29.475, 3.760, 1.6700, 47.2, 16.0, false, false))
+  elems.push(make_element( 84.830, 0.120, 1.0000,  0.0, 16.0, false, false))
+  elems.push(make_element( 19.275, 4.025, 1.6700, 47.2, 14.5, false, false))
+  elems.push(make_element( 40.770, 3.275, 1.6990, 30.1, 14.5, false, false))
+  elems.push(make_element( 12.750, 5.705, 1.0000,  0.0, 11.5, false, false))
+  elems.push(make_element(  0.000, 4.500, 1.0000,  0.0, 12.5, true,  false)) // stop
+  elems.push(make_element(-14.495, 1.180, 1.6030, 38.0, 11.0, false, false))
+  elems.push(make_element( 40.770, 4.365, 1.6580, 57.3, 12.5, false, false))
+  elems.push(make_element(-20.385, 0.190, 1.0000,  0.0, 13.0, false, false))
+  elems.push(make_element( 93.705, 3.220, 1.7170, 48.0, 14.0, false, false))
+  elems.push(make_element(-39.460, 32.00, 1.0000,  0.0, 14.0, false, false))
+
+  [PhysicalLens mut] lens{PhysicalLens{
+    [elements] elems,
+    [filmDiagonalMm] 43.2666,
+    [filmWidthMm] 36.0,
+    [filmHeightMm] 24.0,
+    [filmZMm] 32.0,
+    [focusDistanceMm] 1.0e9,
+    [apertureRadiusMm] 11.0,
+    [bladeCount] 6,
+    [shutterOpen] 0.0,
+    [shutterClose] 1.0,
+    [referenceFocalMm] 50.0,
+    [isAnamorphic] false
+  }}
+  [CardinalPoints] cp{lens_compute_cardinal_points(lens, 550.0)}
+  if(cp.valid) {
+    lens.filmZMm = cp.fz2
+    lens.referenceFocalMm = cp.fEff
+  }
+  return(lens)
+}
+
+// Classic 3-element / 7-surface Cooke Triplet 50mm f/2.8 (crown + flint + crown)
+// with chromatic correction and central polygonal iris stop.
+[public return<PhysicalLens> effects(heap_alloc)]
+lens_cooke_triplet_50mm() {
+  [vector<LensElement> mut] elems{vector<LensElement>{}}
+  elems.push(make_element(  22.01, 3.26, 1.6204, 60.3, 11.5, false, false)) // crown
+  elems.push(make_element(-435.76, 6.01, 1.0000,  0.0, 11.5, false, false))
+  elems.push(make_element( -22.21, 1.00, 1.6166, 36.6,  9.0, false, false)) // flint
+  elems.push(make_element(  20.29, 2.50, 1.0000,  0.0,  9.0, false, false))
+  elems.push(make_element(   0.00, 2.25, 1.0000,  0.0,  9.0, true,  false)) // stop
+  elems.push(make_element(  79.68, 2.95, 1.6204, 60.3, 10.5, false, false)) // crown
+  elems.push(make_element( -18.39, 40.0, 1.0000,  0.0, 10.5, false, false))
+
+  [PhysicalLens mut] lens{PhysicalLens{
+    [elements] elems,
+    [filmDiagonalMm] 43.2666,
+    [filmWidthMm] 36.0,
+    [filmHeightMm] 24.0,
+    [filmZMm] 40.0,
+    [focusDistanceMm] 1.0e9,
+    [apertureRadiusMm] 8.5,
+    [bladeCount] 6,
+    [shutterOpen] 0.0,
+    [shutterClose] 1.0,
+    [referenceFocalMm] 50.0,
+    [isAnamorphic] false
+  }}
+  [CardinalPoints] cp{lens_compute_cardinal_points(lens, 550.0)}
+  if(cp.valid) {
+    lens.filmZMm = cp.fz2
+    lens.referenceFocalMm = cp.fEff
+  }
+  return(lens)
+}
+
+// 2x Anamorphic Cinema Prime: cylindrical front Galilean squeeze pair
+// (curved in X-Z plane only) followed by the Double-Gauss 50mm spherical relay.
+[public return<PhysicalLens> effects(heap_alloc)]
+lens_anamorphic_2x() {
+  [vector<LensElement> mut] elems{vector<LensElement>{}}
+  // Front negative cylindrical element (diverges X rays -> 2x wider horizontal FOV).
+  elems.push(make_element(-80.00, 3.00, 1.5168, 64.2, 22.0, false, true))
+  elems.push(make_element(  0.00, 14.0, 1.0000,  0.0, 22.0, false, true))
+  // Rear positive cylindrical element (re-collimates X rays in afocal 2x squeeze).
+  elems.push(make_element(160.00, 4.50, 1.6200, 36.4, 22.0, false, true))
+  elems.push(make_element(  0.00, 8.00, 1.0000,  0.0, 20.0, false, true))
+  // Spherical Double-Gauss 50mm relay stack.
+  elems.push(make_element( 29.475, 3.760, 1.6700, 47.2, 16.0, false, false))
+  elems.push(make_element( 84.830, 0.120, 1.0000,  0.0, 16.0, false, false))
+  elems.push(make_element( 19.275, 4.025, 1.6700, 47.2, 14.5, false, false))
+  elems.push(make_element( 40.770, 3.275, 1.6990, 30.1, 14.5, false, false))
+  elems.push(make_element( 12.750, 5.705, 1.0000,  0.0, 11.5, false, false))
+  elems.push(make_element(  0.000, 4.500, 1.0000,  0.0, 12.5, true,  false)) // stop
+  elems.push(make_element(-14.495, 1.180, 1.6030, 38.0, 11.0, false, false))
+  elems.push(make_element( 40.770, 4.365, 1.6580, 57.3, 12.5, false, false))
+  elems.push(make_element(-20.385, 0.190, 1.0000,  0.0, 13.0, false, false))
+  elems.push(make_element( 93.705, 3.220, 1.7170, 48.0, 14.0, false, false))
+  elems.push(make_element(-39.460, 32.00, 1.0000,  0.0, 14.0, false, false))
+
+  [PhysicalLens mut] lens{PhysicalLens{
+    [elements] elems,
+    [filmDiagonalMm] 43.2666,
+    [filmWidthMm] 36.0,
+    [filmHeightMm] 24.0,
+    [filmZMm] 32.0,
+    [focusDistanceMm] 1.0e9,
+    [apertureRadiusMm] 11.0,
+    [bladeCount] 6,
+    [shutterOpen] 0.0,
+    [shutterClose] 1.0,
+    [referenceFocalMm] 50.0,
+    [isAnamorphic] true
+  }}
+  [CardinalPoints] cp{lens_compute_cardinal_points(lens, 550.0)}
+  if(cp.valid) {
+    lens.filmZMm = cp.fz2
+    lens.referenceFocalMm = cp.fEff
+  }
+  return(lens)
+}
+
+// ---------------------------------------------------------------------------
+// Polygonal N-Blade Iris Stop & Edge Diffraction Queries
+// ---------------------------------------------------------------------------
+
+// Returns true if point (x, y) lies inside a regular N-blade polygonal iris
+// inscribed in a circle of the given radius (in mm). For bladeCount < 3, falls
+// back to a circular aperture.
+[public return<bool> effects(none)]
+is_inside_polygonal_iris([f32] x, [f32] y, [f32] radius, [i32] bladeCount) {
+  if(radius <= 0.0) {
+    return(false)
+  }
+  if(bladeCount < 3) {
+    return(x * x + y * y <= radius * radius)
+  }
+  [f32] step{lens_two_pi() / convert<f32>(bladeCount)}
+  [f32] apothem{radius * polar_cos(lens_pi() / convert<f32>(bladeCount))}
+  for([i32 mut] k{0}; k < bladeCount; ++k) {
+    [f32] theta{(convert<f32>(k) + 0.5) * step}
+    [f32] nx{polar_cos(theta)}
+    [f32] ny{polar_sin(theta)}
+    if(x * nx + y * ny > apothem) {
+      return(false)
+    }
+  }
+  return(true)
+}
+
+// Computes signed distance, unit edge tangent, and outward unit normal to the
+// nearest blade edge of an N-blade polygonal iris.
+//   signedDistance > 0 inside, == 0 on blade boundary, < 0 outside.
+[public return<IrisEdgeInfo> effects(none)]
+iris_nearest_blade_edge([f32] x, [f32] y, [f32] radius, [i32] bladeCount) {
+  if(bladeCount < 3) {
+    [f32] r{math_sqrt(x * x + y * y)}
+    [Vec3 mut] n{Vec3{1.0, 0.0, 0.0}}
+    if(r > 1.0e-6) {
+      n = Vec3{x / r, y / r, 0.0}
+    }
+    return(IrisEdgeInfo{
+      [signedDistance] radius - r,
+      [tangent] Vec3{-n.y, n.x, 0.0},
+      [normal] n,
+      [edgeIndex] 0
+    })
+  }
+  [f32] step{lens_two_pi() / convert<f32>(bladeCount)}
+  [f32] apothem{radius * polar_cos(lens_pi() / convert<f32>(bladeCount))}
+  [f32 mut] bestDist{1.0e20}
+  [i32 mut] bestIdx{0}
+  [Vec3 mut] bestN{Vec3{1.0, 0.0, 0.0}}
+  for([i32 mut] k{0}; k < bladeCount; ++k) {
+    [f32] theta{(convert<f32>(k) + 0.5) * step}
+    [f32] nx{polar_cos(theta)}
+    [f32] ny{polar_sin(theta)}
+    [f32] d{apothem - (x * nx + y * ny)}
+    if(d < bestDist) {
+      bestDist = d
+      bestIdx = k
+      bestN = Vec3{nx, ny, 0.0}
+    }
+  }
+  return(IrisEdgeInfo{
+    [signedDistance] bestDist,
+    [tangent] Vec3{-bestN.y, bestN.x, 0.0},
+    [normal] bestN,
+    [edgeIndex] bestIdx
+  })
+}
+
+// Samples Steinberg (SIGGRAPH 2024) Free-Space Edge Diffraction at the nearest
+// polygonal iris blade edge, deflecting rays perpendicular to blade edges to
+// produce N-blade starburst diffraction spikes.
+[public return<FsdEdgeSample> effects(none)]
+sample_iris_edge_diffraction(
+  [Vec3] wi,
+  [f32] x,
+  [f32] y,
+  [f32] radiusMm,
+  [i32] bladeCount,
+  [f32] lambdaNm,
+  [f32] coherenceRadiusUm,
+  [f32] u0,
+  [f32] u1
+) {
+  [IrisEdgeInfo] info{iris_nearest_blade_edge(x, y, radiusMm, bladeCount)}
+  [f32] clearanceUm{/std/math/max(0.0, info.signedDistance) * 1000.0}
+  return(sample_fsd_edge_diffraction(
+    wi, info.tangent, clearanceUm, lambdaNm, coherenceRadiusUm, u0, u1
+  ))
+}
+
+// ---------------------------------------------------------------------------
+// Exact Surface Intersection, Snell Refraction & Element-Stack Tracing
+// ---------------------------------------------------------------------------
+
+[private struct]
+SurfaceHit() {
+  [public bool] hit{false}
+  [public f32] t{0.0}
+  [public Vec3] pos{Vec3{0.0, 0.0, 0.0}}
+  [public Vec3] normal{Vec3{0.0, 0.0, 1.0}}
+}
+
+[private return<SurfaceHit> effects(none)]
+intersect_spherical_surface(
+  [Vec3] o,
+  [Vec3] d,
+  [f32] elementZ,
+  [f32] radius,
+  [bool] cylindricalX
+) {
+  if(/std/math/abs(radius) < 1.0e-5) {
+    // Planar surface at z = elementZ.
+    if(/std/math/abs(d.z) < 1.0e-7) {
+      return(SurfaceHit{})
+    }
+    [f32] t{(elementZ - o.z) / d.z}
+    if(t < 0.0) {
+      return(SurfaceHit{})
+    }
+    [Vec3] p{o.add(d.mulScalar(t))}
+    [Vec3] n{if(d.z < 0.0) { Vec3{0.0, 0.0, 1.0} } else { Vec3{0.0, 0.0, -1.0} }}
+    return(SurfaceHit{[hit] true, [t] t, [pos] p, [normal] n})
+  }
+
+  [f32] cz{elementZ + radius}
+  [f32] rAbs{/std/math/abs(radius)}
+  [f32] r2{rAbs * rAbs}
+
+  [f32 mut] a{1.0}
+  [f32 mut] b{0.0}
+  [f32 mut] c{0.0}
+  if(cylindricalX) {
+    // Cylinder axis along Y: (x^2 + (z - cz)^2 = R^2).
+    a = d.x * d.x + d.z * d.z
+    if(a < 1.0e-9) {
+      return(SurfaceHit{})
+    }
+    [f32] ocz{o.z - cz}
+    b = o.x * d.x + ocz * d.z
+    c = o.x * o.x + ocz * ocz - r2
+  } else {
+    // Sphere centered at (0, 0, cz).
+    [Vec3] oc{Vec3{o.x, o.y, o.z - cz}}
+    a = d.dot(d)
+    b = oc.dot(d)
+    c = oc.dot(oc) - r2
+  }
+
+  [f32] disc{b * b - a * c}
+  if(disc < 0.0) {
+    return(SurfaceHit{})
+  }
+  [f32] root{math_sqrt(disc)}
+  [f32] invA{1.0 / a}
+  [f32] t0{(-b - root) * invA}
+  [f32] t1{(-b + root) * invA}
+
+  // Select the spherical cap closest to vertex elementZ.
+  [bool] useCloser{(d.z > 0.0) != (radius < 0.0)}
+  [f32] t{if(useCloser) { /std/math/min(t0, t1) } else { /std/math/max(t0, t1) }}
+  if(t < 0.0) {
+    return(SurfaceHit{})
+  }
+
+  [Vec3] p{o.add(d.mulScalar(t))}
+  [Vec3 mut] n{Vec3{0.0, 0.0, 1.0}}
+  if(cylindricalX) {
+    n = vec3_normalize(Vec3{p.x, 0.0, p.z - cz})
+  } else {
+    n = vec3_normalize(Vec3{p.x, p.y, p.z - cz})
+  }
+  // Face-forward normal against incoming ray direction d.
+  if(n.dot(d.mulScalar(-1.0)) < 0.0) {
+    n = n.mulScalar(-1.0)
+  }
+  return(SurfaceHit{[hit] true, [t] t, [pos] p, [normal] n})
+}
+
+[private struct]
+RefractResult() {
+  [public bool] valid{false}
+  [public Vec3] dir{Vec3{0.0, 0.0, -1.0}}
+}
+
+[private return<RefractResult> effects(none)]
+snell_refract([Vec3] d, [Vec3] nFace, [f32] etaI, [f32] etaT) {
+  [f32] eta{etaI / /std/math/max(1.0e-5, etaT)}
+  [f32] cosI{/std/math/clamp(-d.dot(nFace), 0.0, 1.0)}
+  [f32] sin2T{eta * eta * /std/math/max(0.0, 1.0 - cosI * cosI)}
+  if(sin2T >= 1.0) {
+    return(RefractResult{[valid] false, [dir] d})
+  }
+  [f32] cosT{math_sqrt(/std/math/max(0.0, 1.0 - sin2T))}
+  [Vec3] wt{d.mulScalar(eta).add(nFace.mulScalar(eta * cosI - cosT))}
+  return(RefractResult{[valid] true, [dir] vec3_normalize(wt)})
+}
+
+// Traces a ray from the film plane (+Z) through the entire element stack toward
+// the scene (-Z) at wavelength lambdaNm, checking circular element apertures,
+// polygonal N-blade iris stop, and wavelength-dependent Snell refraction.
+[public return<LensTraceResult> effects(none)]
+trace_lens_from_film(
+  [PhysicalLens] lens,
+  [Vec3] filmOrigin,
+  [Vec3] filmDir,
+  [f32] lambdaNm
+) {
+  [i32] count{lens.elements.count()}
+  if(count == 0) {
+    return(LensTraceResult{[hit] true, [origin] filmOrigin, [dir] vec3_normalize(filmDir)})
+  }
+
+  [Vec3 mut] o{filmOrigin}
+  [Vec3 mut] d{vec3_normalize(filmDir)}
+  [f32 mut] opl{0.0}
+  [f32 mut] stopX{0.0}
+  [f32 mut] stopY{0.0}
+  [bool mut] hitStop{false}
+
+  // Rearmost surface vertex is at z = 0; walk rear -> front (count - 1 down to 0).
+  [f32 mut] elemZ{0.0}
+  for([i32 mut] i{count - 1}; i >= 0; --i) {
+    [LensElement] elem{lens.elements[i]}
+    [SurfaceHit] sh{intersect_spherical_surface(o, d, elemZ, elem.curvatureRadiusMm, elem.isCylindricalX)}
+    if(!sh.hit) {
+      return(LensTraceResult{})
+    }
+
+    // Medium on the +Z side of element i (incoming side when tracing from film).
+    [f32] etaI{lens_element_ior(elem, lambdaNm)}
+    // Medium on the -Z side of element i (transmitted side when tracing from film).
+    [f32] etaT{if(i > 0) { lens_element_ior(lens.elements[i - 1], lambdaNm) } else { 1.0 }}
+
+    opl = opl + sh.t * etaI
+
+    if(elem.isApertureStop) {
+      [f32] stopR{/std/math/min(lens.apertureRadiusMm, elem.apertureRadiusMm)}
+      if(!is_inside_polygonal_iris(sh.pos.x, sh.pos.y, stopR, lens.bladeCount)) {
+        return(LensTraceResult{})
+      }
+      stopX = sh.pos.x
+      stopY = sh.pos.y
+      hitStop = true
+      o = sh.pos
+    } else {
+      [f32] r2{sh.pos.x * sh.pos.x + sh.pos.y * sh.pos.y}
+      if(r2 > elem.apertureRadiusMm * elem.apertureRadiusMm) {
+        return(LensTraceResult{})
+      }
+      o = sh.pos
+      if(/std/math/abs(etaI - etaT) > 1.0e-5) {
+        [RefractResult] rr{snell_refract(d, sh.normal, etaI, etaT)}
+        if(!rr.valid) {
+          return(LensTraceResult{})
+        }
+        d = rr.dir
+      }
+    }
+
+    if(i > 0) {
+      elemZ = elemZ - lens.elements[i - 1].thicknessMm
+    }
+  }
+
+  return(LensTraceResult{
+    [hit] true,
+    [origin] o,
+    [dir] d,
+    [opticalPathMm] opl,
+    [exitStopX] stopX,
+    [exitStopY] stopY,
+    [hitApertureStop] hitStop
+  })
+}
+
+// Traces a ray from the scene (-Z) toward the film plane (+Z) at wavelength
+// lambdaNm without aperture clamping (used for paraxial cardinal point solving).
+[private return<LensTraceResult> effects(none)]
+trace_lens_from_scene_unclipped(
+  [PhysicalLens] lens,
+  [Vec3] sceneOrigin,
+  [Vec3] sceneDir,
+  [f32] lambdaNm
+) {
+  [i32] count{lens.elements.count()}
+  if(count == 0) {
+    return(LensTraceResult{[hit] true, [origin] sceneOrigin, [dir] vec3_normalize(sceneDir)})
+  }
+
+  [Vec3 mut] o{sceneOrigin}
+  [Vec3 mut] d{vec3_normalize(sceneDir)}
+  [f32 mut] opl{0.0}
+
+  [f32 mut] elemZ{lens_element_z(lens, 0)}
+  for([i32 mut] i{0}; i < count; ++i) {
+    [LensElement] elem{lens.elements[i]}
+    [SurfaceHit] sh{intersect_spherical_surface(o, d, elemZ, elem.curvatureRadiusMm, elem.isCylindricalX)}
+    if(!sh.hit) {
+      return(LensTraceResult{})
+    }
+
+    [f32] etaI{if(i > 0) { lens_element_ior(lens.elements[i - 1], lambdaNm) } else { 1.0 }}
+    [f32] etaT{lens_element_ior(elem, lambdaNm)}
+    opl = opl + sh.t * etaI
+    o = sh.pos
+
+    if(!elem.isApertureStop && /std/math/abs(etaI - etaT) > 1.0e-5) {
+      [RefractResult] rr{snell_refract(d, sh.normal, etaI, etaT)}
+      if(!rr.valid) {
+        return(LensTraceResult{})
+      }
+      d = rr.dir
+    }
+
+    if(i < count - 1) {
+      elemZ = elemZ + elem.thicknessMm
+    }
+  }
+
+  return(LensTraceResult{
+    [hit] true,
+    [origin] o,
+    [dir] d,
+    [opticalPathMm] opl
+  })
+}
+
+// Traces a ray from the film plane (+Z) toward the scene (-Z) without aperture
+// clamping (used for paraxial cardinal point solving).
+[private return<LensTraceResult> effects(none)]
+trace_lens_from_film_unclipped(
+  [PhysicalLens] lens,
+  [Vec3] filmOrigin,
+  [Vec3] filmDir,
+  [f32] lambdaNm
+) {
+  [i32] count{lens.elements.count()}
+  if(count == 0) {
+    return(LensTraceResult{[hit] true, [origin] filmOrigin, [dir] vec3_normalize(filmDir)})
+  }
+
+  [Vec3 mut] o{filmOrigin}
+  [Vec3 mut] d{vec3_normalize(filmDir)}
+  [f32 mut] elemZ{0.0}
+  for([i32 mut] i{count - 1}; i >= 0; --i) {
+    [LensElement] elem{lens.elements[i]}
+    [SurfaceHit] sh{intersect_spherical_surface(o, d, elemZ, elem.curvatureRadiusMm, elem.isCylindricalX)}
+    if(!sh.hit) {
+      return(LensTraceResult{})
+    }
+
+    [f32] etaI{lens_element_ior(elem, lambdaNm)}
+    [f32] etaT{if(i > 0) { lens_element_ior(lens.elements[i - 1], lambdaNm) } else { 1.0 }}
+    o = sh.pos
+
+    if(!elem.isApertureStop && /std/math/abs(etaI - etaT) > 1.0e-5) {
+      [RefractResult] rr{snell_refract(d, sh.normal, etaI, etaT)}
+      if(!rr.valid) {
+        return(LensTraceResult{})
+      }
+      d = rr.dir
+    }
+
+    if(i > 0) {
+      elemZ = elemZ - lens.elements[i - 1].thicknessMm
+    }
+  }
+
+  return(LensTraceResult{[hit] true, [origin] o, [dir] d})
+}
+
+// ---------------------------------------------------------------------------
+// Paraxial Focal Length & Thick-Lens Cardinal Point Solver
+// ---------------------------------------------------------------------------
+
+// Computes exact thick-lens cardinal points (fEff, pz1, pz2, fz1, fz2) along
+// the meridional Y-Z plane at wavelength lambdaNm via paraxial ray tracing.
+[public return<CardinalPoints> effects(none)]
+lens_compute_cardinal_points([PhysicalLens] lens, [f32] lambdaNm) {
+  [i32] count{lens.elements.count()}
+  if(count == 0) {
+    return(CardinalPoints{})
+  }
+  [f32] zFront{lens_element_z(lens, 0)}
+  [f32] h{0.01}
+
+  // Forward trace (scene -> film): collimated ray parallel to optical axis in Y-Z plane.
+  [LensTraceResult] fwd{trace_lens_from_scene_unclipped(
+    lens,
+    Vec3{0.0, h, zFront - 10.0},
+    Vec3{0.0, 0.0, 1.0},
+    lambdaNm
+  )}
+  if(!fwd.hit || /std/math/abs(fwd.dir.y) < 1.0e-9 || /std/math/abs(fwd.dir.z) < 1.0e-7) {
+    return(CardinalPoints{})
+  }
+  [f32] mFwd{fwd.dir.y / fwd.dir.z}
+  [f32] fz2{fwd.origin.z - fwd.origin.y / mFwd}
+  [f32] fEff{-h / mFwd}
+  [f32] pz2{fz2 - fEff}
+
+  // Backward trace (film -> scene): collimated ray parallel to optical axis in Y-Z plane.
+  [LensTraceResult] bwd{trace_lens_from_film_unclipped(
+    lens,
+    Vec3{0.0, h, 10.0},
+    Vec3{0.0, 0.0, -1.0},
+    lambdaNm
+  )}
+  if(!bwd.hit || /std/math/abs(bwd.dir.y) < 1.0e-9 || /std/math/abs(bwd.dir.z) < 1.0e-7) {
+    return(CardinalPoints{})
+  }
+  [f32] mBwd{bwd.dir.y / bwd.dir.z}
+  [f32] fz1{bwd.origin.z - bwd.origin.y / mBwd}
+  [f32] pz1{fz1 + fEff}
+
+  return(CardinalPoints{
+    [fEff] fEff,
+    [pz1] pz1,
+    [pz2] pz2,
+    [fz1] fz1,
+    [fz2] fz2,
+    [frontVertexZ] zFront,
+    [rearVertexZ] 0.0,
+    [valid] true
+  })
+}
+
+// Computes the film plane axial coordinate zFilm (in mm) focused at focusDistMm
+// in front of the lens vertex. Focusing closer moves the film plane backward (+Z):
+//   zFilm(2m) > zFilm(inf).
+[public return<f32> effects(none)]
+focus_film_z([CardinalPoints] cp, [f32] focusDistMm) {
+  if(focusDistMm <= 0.0 || focusDistMm >= 1.0e8) {
+    return(cp.fz2)
+  }
+  [f32] zObj{cp.frontVertexZ - focusDistMm}
+  [f32] o{zObj - cp.pz1}
+  [f32] den{cp.fEff + o}
+  if(/std/math/abs(den) < 1.0e-3) {
+    return(cp.fz2)
+  }
+  [f32] iDist{(cp.fEff * o) / den}
+  return(cp.pz2 + iDist)
+}
+
+// Convenience helper: returns a copy of lens focused at focusDistMm at 550 nm.
+[public return<PhysicalLens> effects(heap_alloc)]
+lens_focus_at([PhysicalLens] lens, [f32] focusDistMm) {
+  [PhysicalLens mut] out{lens}
+  out.focusDistanceMm = focusDistMm
+  [CardinalPoints] cp{lens_compute_cardinal_points(lens, 550.0)}
+  if(cp.valid) {
+    out.filmZMm = focus_film_z(cp, focusDistMm)
+  }
+  return(out)
+}
+
+// ---------------------------------------------------------------------------
+// Exit-Pupil Spatial Bound Precomputation & Camera Ray Sampling
+// ---------------------------------------------------------------------------
+
+// Precomputes a tight axis-aligned bounding box on the rear element plane (z = 0)
+// containing rays from film point (filmDiagFrac * filmRadius, 0, filmZ) that
+// successfully clear all lens elements and the polygonal iris stop.
+[public return<ExitPupilBound> effects(none)]
+lens_compute_exit_pupil_bound([PhysicalLens] lens, [f32] filmDiagFrac) {
+  [i32] count{lens.elements.count()}
+  if(count == 0) {
+    return(ExitPupilBound{})
+  }
+  [f32] rearR{lens.elements[count - 1].apertureRadiusMm}
+  [f32] filmR{filmDiagFrac * 0.5 * lens.filmDiagonalMm}
+  [Vec3] pFilm{Vec3{filmR, 0.0, lens.filmZMm}}
+
+  [f32 mut] minX{1.0e9}
+  [f32 mut] maxX{-1.0e9}
+  [f32 mut] minY{1.0e9}
+  [f32 mut] maxY{-1.0e9}
+  [bool mut] anyHit{false}
+
+  [i32] grid{24}
+  [f32] invGrid{1.0 / convert<f32>(grid)}
+  for([i32 mut] iy{0}; iy < grid; ++iy) {
+    [f32] py{-rearR + (convert<f32>(iy) + 0.5) * 2.0 * rearR * invGrid}
+    for([i32 mut] ix{0}; ix < grid; ++ix) {
+      [f32] px{-rearR + (convert<f32>(ix) + 0.5) * 2.0 * rearR * invGrid}
+      if(px * px + py * py <= rearR * rearR) {
+        [Vec3] dir{vec3_normalize(Vec3{px - pFilm.x, py - pFilm.y, 0.0 - pFilm.z})}
+        [LensTraceResult] tr{trace_lens_from_film(lens, pFilm, dir, 550.0)}
+        if(tr.hit) {
+          anyHit = true
+          if(px < minX) { minX = px }
+          if(px > maxX) { maxX = px }
+          if(py < minY) { minY = py }
+          if(py > maxY) { maxY = py }
+        }
+      }
+    }
+  }
+
+  if(!anyHit) {
+    return(ExitPupilBound{
+      [minX] -rearR, [maxX] rearR,
+      [minY] -rearR, [maxY] rearR,
+      [valid] false
+    })
+  }
+  // Pad slightly to cover dispersion across visible wavelengths.
+  [f32] dx{(maxX - minX) * 0.04}
+  [f32] dy{(maxY - minY) * 0.04}
+  return(ExitPupilBound{
+    [minX] minX - dx,
+    [maxX] maxX + dx,
+    [minY] minY - dy,
+    [maxY] maxY + dy,
+    [valid] true
+  })
+}
+
+// Samples a dispersive WaveRayPacket through the physical lens stack from a
+// normalized film coordinate filmUv in [0, 1]^2, lens sample (lensU, lensV) in
+// [0, 1]^2, rotary shutter sample shutterU in [0, 1], and wavelength lambdaNm.
+//
+// Returns throughput proportional to cos^4(theta) / N^2 (solid angle of the
+// exit pupil subtended at the film point).
+[public return<CameraRaySample> effects(none)]
+sample_camera_lens_ray_with_bound(
+  [PhysicalLens] lens,
+  [ExitPupilBound] bound,
+  [Vec2] filmUv,
+  [f32] lensU,
+  [f32] lensV,
+  [f32] shutterU,
+  [f32] lambdaNm
+) {
+  [f32] time{lens.shutterOpen + /std/math/clamp(shutterU, 0.0, 1.0) * (lens.shutterClose - lens.shutterOpen)}
+  [f32] fx{(filmUv.x - 0.5) * lens.filmWidthMm}
+  [f32] fy{(filmUv.y - 0.5) * lens.filmHeightMm}
+  [Vec3] pFilm{Vec3{fx, fy, lens.filmZMm}}
+
+  [f32] px{bound.minX + lensU * (bound.maxX - bound.minX)}
+  [f32] py{bound.minY + lensV * (bound.maxY - bound.minY)}
+  [Vec3] pPupil{Vec3{px, py, 0.0}}
+  [Vec3] dirToPupil{vec3_normalize(pPupil.sub(pFilm))}
+
+  [LensTraceResult] tr{trace_lens_from_film(lens, pFilm, dirToPupil, lambdaNm)}
+  if(!tr.hit) {
+    return(CameraRaySample{[valid] false, [time] time})
+  }
+
+  // Radiometric throughput weight ~ cos^4(theta) * A_pupil / z_film^2.
+  [f32] cosTheta{/std/math/abs(dirToPupil.z)}
+  [f32] cos2{cosTheta * cosTheta}
+  [f32] cos4{cos2 * cos2}
+  [f32] areaPupil{/std/math/max(0.0, (bound.maxX - bound.minX) * (bound.maxY - bound.minY))}
+  [f32] z2{/std/math/max(1.0e-3, lens.filmZMm * lens.filmZMm)}
+  [f32] throughput{(cos4 * areaPupil) / z2}
+
+  [f32] coherenceM{/std/math/max(1.0e-6, lens.apertureRadiusMm * 0.001)}
+  [WaveRayPacket] ray{wave_ray_make(
+    tr.origin,
+    tr.dir,
+    0.0,
+    1.0e20,
+    time,
+    coherenceM,
+    0.0
+  )}
+
+  return(CameraRaySample{
+    [valid] true,
+    [ray] ray,
+    [throughput] throughput,
+    [time] time,
+    [cosTheta] cosTheta
+  })
+}
+
+// Convenience wrapper sampling against the rear element's full aperture disk
+// bounding square so aperture stop-down scales irradiance naturally as 1/N^2.
+[public return<CameraRaySample> effects(none)]
+sample_camera_lens_ray(
+  [PhysicalLens] lens,
+  [Vec2] filmUv,
+  [f32] lensU,
+  [f32] lensV,
+  [f32] shutterU,
+  [f32] lambdaNm
+) {
+  [i32] count{lens.elements.count()}
+  [f32] rearR{if(count > 0) { lens.elements[count - 1].apertureRadiusMm } else { lens.apertureRadiusMm }}
+  [ExitPupilBound] fullBound{ExitPupilBound{
+    [minX] -rearR, [maxX] rearR,
+    [minY] -rearR, [maxY] rearR,
+    [valid] true
+  }}
+  return(sample_camera_lens_ray_with_bound(lens, fullBound, filmUv, lensU, lensV, shutterU, lambdaNm))
+}

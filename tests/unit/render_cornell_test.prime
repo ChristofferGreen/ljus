@@ -1,0 +1,147 @@
+// Unit tests for PRISM SOA Wavefront Path Tracer & Spectral Scene Engine.
+// Runs directly on the PrimeStruct VM via primec --test.
+import /std/math/*
+import<"../../src/render/integrator_wavefront.prime">
+import<"../../src/render/film_color.prime">
+import<"../../src/math/mat4.prime">
+
+[private return<bool> effects(none)]
+is_finite_f32([f32] x) {
+  return(x == x && x > -1.0e20 && x < 1.0e20)
+}
+
+[private return<bool> effects(none)]
+is_finite_vec3([Vec3] v) {
+  return(is_finite_f32(v.x) && is_finite_f32(v.y) && is_finite_f32(v.z))
+}
+
+[test effects(heap_alloc)]
+cornell_box_radiometry_color_bleed_and_determinism() {
+  [RenderScene] sc{build_cornell_box_scene()}
+  [RenderConfig] cfg{RenderConfig{
+    [width] 16, [height] 16, [spp] 8, [maxBounces] 8,
+    [baseSeed] 4242u64, [useRegion] false
+  }}
+
+  [RenderFilm] filmA{render_scene_to_film(sc, cfg)}
+  [RenderFilm] filmB{render_scene_to_film(sc, cfg)}
+
+  [i32 mut] nonFinite{0}
+  [f32 mut] totalLum{0.0}
+  [f32 mut] lightLum{0.0}
+  [i32 mut] lightCount{0}
+  [f32 mut] leftR{0.0}
+  [f32 mut] leftG{0.0}
+  [f32 mut] rightR{0.0}
+  [f32 mut] rightG{0.0}
+
+  for([i32 mut] y{0}; y < 16; ++y) {
+    for([i32 mut] x{0}; x < 16; ++x) {
+      [Vec3] rgb{film_pixel_rgb(filmA, x, y)}
+      [Vec3] rgbB{film_pixel_rgb(filmB, x, y)}
+      if(!is_finite_vec3(rgb)) { nonFinite = nonFinite + 1 }
+      // Bit-exact deterministic repeatability for identical baseSeed.
+      assert(rgb.x == rgbB.x)
+      assert(rgb.y == rgbB.y)
+      assert(rgb.z == rgbB.z)
+      assert(filmA.sampleCount[y * 16 + x] == 8.0)
+
+      [f32] lum{acescg_luminance(rgb)}
+      totalLum = totalLum + lum
+      // Ceiling area light region is near top-center (y in [1..3], x in [6..9]).
+      if(y >= 1 && y <= 3 && x >= 6 && x <= 9) {
+        lightLum = lightLum + lum
+        lightCount = lightCount + 1
+      }
+      // Left side color bleed (including wall & left box facing red wall).
+      if(y >= 5 && y <= 11 && x >= 2 && x <= 6) {
+        leftR = leftR + rgb.x
+        leftG = leftG + rgb.y
+      }
+      // Right side color bleed (facing green wall).
+      if(y >= 5 && y <= 11 && x >= 9 && x <= 13) {
+        rightR = rightR + rgb.x
+        rightG = rightG + rgb.y
+      }
+    }
+  }
+
+  assert(nonFinite == 0)
+  assert(totalLum > 0.0)
+  [f32] avgLum{totalLum / 256.0}
+  [f32] avgLightLum{lightLum / convert<f32>(/std/math/max(1, lightCount))}
+  // Ceiling light must be substantially brighter than the room average.
+  assert(avgLightLum > avgLum)
+  // Red wall bleeds red on the left; green wall bleeds green on the right.
+  assert(leftR > leftG)
+  assert(rightG > rightR)
+}
+
+[test effects(heap_alloc)]
+glass_sphere_checkerboard_refraction_and_tiles() {
+  [RenderScene] sc{build_glass_sphere_checkerboard_scene()}
+  [RenderConfig] cfg{RenderConfig{
+    [width] 16, [height] 16, [spp] 4, [maxBounces] 10,
+    [baseSeed] 7777u64, [useRegion] false
+  }}
+
+  [RenderFilm] film{render_scene_to_film(sc, cfg)}
+
+  [i32 mut] nonFinite{0}
+  [f32 mut] centerLum{0.0}
+  [i32 mut] centerCount{0}
+  [f32 mut] floorMinLum{1.0e20}
+  [f32 mut] floorMaxLum{0.0}
+
+  for([i32 mut] y{0}; y < 16; ++y) {
+    for([i32 mut] x{0}; x < 16; ++x) {
+      [Vec3] rgb{film_pixel_rgb(film, x, y)}
+      if(!is_finite_vec3(rgb)) { nonFinite = nonFinite + 1 }
+      [f32] lum{acescg_luminance(rgb)}
+      // Glass sphere center occupies approximately x in [6..9], y in [6..9].
+      if(x >= 6 && x <= 9 && y >= 6 && y <= 9) {
+        centerLum = centerLum + lum
+        centerCount = centerCount + 1
+      }
+      // Foreground checkerboard floor occupies bottom rows (y in [13..15]).
+      if(y >= 13 && y <= 15) {
+        if(lum < floorMinLum) { floorMinLum = lum }
+        if(lum > floorMaxLum) { floorMaxLum = lum }
+      }
+    }
+  }
+
+  assert(nonFinite == 0)
+  [f32] avgCenterLum{centerLum / convert<f32>(/std/math/max(1, centerCount))}
+  // Rays must enter, refract, and exit the solid glass sphere cleanly (non-black center).
+  assert(avgCenterLum > 0.05)
+  // High-contrast checkerboard floor must exhibit distinct bright and dark tiles.
+  assert(floorMaxLum > floorMinLum * 1.5)
+}
+
+[test effects(heap_alloc)]
+scissor_render_region_isolates_pixels() {
+  [RenderScene] sc{build_cornell_box_scene()}
+  [RenderConfig] cfg{RenderConfig{
+    [width] 16, [height] 16, [spp] 2, [maxBounces] 6,
+    [baseSeed] 9001u64,
+    [useRegion] true,
+    [regX0] 4, [regY0] 5, [regX1] 10, [regY1] 9
+  }}
+
+  [RenderFilm] film{render_scene_to_film(sc, cfg)}
+
+  for([i32 mut] y{0}; y < 16; ++y) {
+    for([i32 mut] x{0}; x < 16; ++x) {
+      [i32] idx{y * 16 + x}
+      [bool] inside{x >= 4 && x <= 10 && y >= 5 && y <= 9}
+      if(inside) {
+        assert(film.sampleCount[idx] == 2.0)
+        assert(film.weightSum[idx] > 0.0)
+      } else {
+        assert(film.sampleCount[idx] == 0.0)
+        assert(film.weightSum[idx] == 0.0)
+      }
+    }
+  }
+}

@@ -1,0 +1,134 @@
+// PRISM GPU SOA Wavefront Path Tracer parity & sanity tests.
+// Runs directly on the PrimeStruct VM via: primec --test tests/unit/render_gpu_parity_test.prime
+import /std/test/*
+import /std/math/*
+import /std/collections/*
+import<"../../src/math/mat4.prime">
+import<"../../src/render/film_color.prime">
+import<"../../src/render/integrator_wavefront.prime">
+import<"../../src/render/gpu_scene.prime">
+import<"../../src/render/gpu_wavefront.prime">
+
+[private return<bool> effects(none)]
+is_finite_f32([f32] x) {
+  return(x == x && x > -1.0e20 && x < 1.0e20)
+}
+
+[private return<f32> effects(none)]
+mean_film_luminance([RenderFilm] film) {
+  [f32 mut] sum{0.0}
+  [i32 mut] count{0}
+  for([i32 mut] y{0}; y < film.height; ++y) {
+    for([i32 mut] x{0}; x < film.width; ++x) {
+      [Vec3] rgb{film_pixel_rgb(film, x, y)}
+      sum = sum + acescg_luminance(rgb)
+      count = count + 1
+    }
+  }
+  if(count == 0) { return(0.0) }
+  return(sum / convert<f32>(count))
+}
+
+[test effects(heap_alloc, gpu_dispatch) return<void>]
+test_gpu_cornell_box_wavefront() {
+  [RenderScene] sc{build_cornell_box_scene()}
+  [RenderConfig] cfg{RenderConfig{[width] 24, [height] 24, [spp] 4, [maxBounces] 6, [baseSeed] 1337u64}}
+  [RenderFilm] film{render_scene_to_film_gpu(sc, cfg)}
+
+  [f32 mut] maxLum{0.0}
+  [f32 mut] leftRedRatio{0.0}
+  [f32 mut] rightGreenRatio{0.0}
+  [i32 mut] finiteCount{0}
+  [i32 mut] validVarCount{0}
+  [i32 mut] validNormalCount{0}
+  [i32 mut] validAlbedoCount{0}
+
+  for([i32 mut] y{0}; y < 24; ++y) {
+    for([i32 mut] x{0}; x < 24; ++x) {
+      [i32] idx{y * 24 + x}
+      [Vec3] rgb{film_pixel_rgb(film, x, y)}
+      [f32] lum{acescg_luminance(rgb)}
+      assert(is_finite_f32(rgb.x) && is_finite_f32(rgb.y) && is_finite_f32(rgb.z))
+      assert(rgb.x >= 0.0 && rgb.y >= 0.0 && rgb.z >= 0.0)
+      if(lum > maxLum) { maxLum = lum }
+      finiteCount = finiteCount + 1
+      if(film.variance[idx] > 0.0 && is_finite_f32(film.variance[idx])) {
+        validVarCount = validVarCount + 1
+      }
+      [f32] ws{film.weightSum[idx]}
+      if(ws > 0.0) {
+        [f32] nx{film.normalX[idx] / ws}
+        [f32] ny{film.normalY[idx] / ws}
+        [f32] nz{film.normalZ[idx] / ws}
+        [f32] nLen{math_sqrt(nx * nx + ny * ny + nz * nz)}
+        if(nLen > 0.1 && is_finite_f32(nLen)) { validNormalCount = validNormalCount + 1 }
+        [f32] ar{film.albedoR[idx] / ws}
+        [f32] ag{film.albedoG[idx] / ws}
+        [f32] ab{film.albedoB[idx] / ws}
+        if(ar + ag + ab > 0.1) { validAlbedoCount = validAlbedoCount + 1 }
+      }
+    }
+  }
+
+  // Left wall (red) vs right wall (green) color bleeding check.
+  for([i32 mut] y{8}; y < 16; ++y) {
+    [Vec3] lRgb{film_pixel_rgb(film, 2, y)}
+    [Vec3] rRgb{film_pixel_rgb(film, 21, y)}
+    leftRedRatio = leftRedRatio + (lRgb.x - lRgb.y)
+    rightGreenRatio = rightGreenRatio + (rRgb.y - rRgb.x)
+  }
+
+  assert(finiteCount == 24 * 24)
+  assert(maxLum > 0.05)
+  assert(leftRedRatio > 0.0)
+  assert(rightGreenRatio > 0.0)
+  assert(validNormalCount > 200)
+  assert(validAlbedoCount > 200)
+  assert(validVarCount > 50)
+}
+
+[test effects(heap_alloc, gpu_dispatch) return<void>]
+test_gpu_glass_sphere_checkerboard() {
+  [RenderScene] sc{build_glass_sphere_checkerboard_scene()}
+  [RenderConfig] cfg{RenderConfig{[width] 24, [height] 18, [spp] 4, [maxBounces] 6, [baseSeed] 2026u64}}
+  [RenderFilm] film{render_scene_to_film_gpu(sc, cfg)}
+
+  [f32 mut] maxLum{0.0}
+  [f32 mut] minFloorLum{1.0e9}
+  [f32 mut] maxFloorLum{0.0}
+
+  for([i32 mut] y{0}; y < 18; ++y) {
+    for([i32 mut] x{0}; x < 24; ++x) {
+      [Vec3] rgb{film_pixel_rgb(film, x, y)}
+      [f32] lum{acescg_luminance(rgb)}
+      assert(is_finite_f32(rgb.x) && is_finite_f32(rgb.y) && is_finite_f32(rgb.z))
+      assert(rgb.x >= 0.0 && rgb.y >= 0.0 && rgb.z >= 0.0)
+      if(lum > maxLum) { maxLum = lum }
+      if(y >= 13 && y < 17) {
+        if(lum < minFloorLum) { minFloorLum = lum }
+        if(lum > maxFloorLum) { maxFloorLum = lum }
+      }
+    }
+  }
+
+  assert(maxLum > 0.05)
+  // Checkerboard variation on the floor.
+  assert(maxFloorLum > minFloorLum * 1.15)
+}
+
+[test effects(heap_alloc, gpu_dispatch) return<void>]
+test_gpu_vs_cpu_cornell_luminance_parity() {
+  [RenderScene] sc{build_cornell_box_scene()}
+  [RenderConfig] cfg{RenderConfig{[width] 16, [height] 16, [spp] 4, [maxBounces] 6, [baseSeed] 4242u64}}
+  [RenderFilm] gpuFilm{render_scene_to_film_gpu(sc, cfg)}
+  [RenderFilm] cpuFilm{render_scene_to_film(sc, cfg)}
+
+  [f32] gpuMean{mean_film_luminance(gpuFilm)}
+  [f32] cpuMean{mean_film_luminance(cpuFilm)}
+  assert(gpuMean > 0.01)
+  assert(cpuMean > 0.01)
+
+  // Monte Carlo parity tolerance (different RNG sequence, same physical integrator).
+  [f32] ratio{gpuMean / cpuMean}
+  assert(ratio > 0.45 && ratio < 2.2)
+}

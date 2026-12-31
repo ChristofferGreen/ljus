@@ -1,0 +1,484 @@
+// PRISM RenderFilm with Blackman-Harris pixel filter, exact Welford online
+// per-pixel variance, multi-AOV OpenEXR export, and AgX / ACES 2.0 tonemapping.
+// Pure domain module: zero /std/ui/* or FFI imports (runs directly on VM).
+import /std/collections/*
+import /std/math/*
+import /std/text/*
+import<"../io/exr.prime">
+
+[public struct]
+RenderFilm() {
+  [public i32] width{0}
+  [public i32] height{0}
+  [public vector<f32>] rgbR{vector<f32>()}
+  [public vector<f32>] rgbG{vector<f32>()}
+  [public vector<f32>] rgbB{vector<f32>()}
+  [public vector<f32>] weightSum{vector<f32>()}
+  [public vector<f32>] xyzX{vector<f32>()}
+  [public vector<f32>] xyzY{vector<f32>()}
+  [public vector<f32>] xyzZ{vector<f32>()}
+  [public vector<f32>] albedoR{vector<f32>()}
+  [public vector<f32>] albedoG{vector<f32>()}
+  [public vector<f32>] albedoB{vector<f32>()}
+  [public vector<f32>] normalX{vector<f32>()}
+  [public vector<f32>] normalY{vector<f32>()}
+  [public vector<f32>] normalZ{vector<f32>()}
+  [public vector<f32>] polarDoLP{vector<f32>()}
+  [public vector<f32>] polarAoLP{vector<f32>()}
+  [public vector<f32>] polarDoCP{vector<f32>()}
+  [public vector<f32>] causticR{vector<f32>()}
+  [public vector<f32>] causticG{vector<f32>()}
+  [public vector<f32>] causticB{vector<f32>()}
+  // Welford online per-pixel luminance mean, sum-of-squares, count, and variance.
+  [public vector<f32>] sampleCount{vector<f32>()}
+  [public vector<f32>] mean{vector<f32>()}
+  [public vector<f32>] m2{vector<f32>()}
+  [public vector<f32>] variance{vector<f32>()}
+  [public vector<f32>] primaryDepth{vector<f32>()}
+}
+
+[public return<RenderFilm> effects(heap_alloc)]
+film_new([i32] width, [i32] height) {
+  [RenderFilm mut] f{RenderFilm{}}
+  f.width = width
+  f.height = height
+  [i32] n{width * height}
+  if(n <= 0) {
+    return(f)
+  }
+  for([i32 mut] i{0}; i < n; ++i) {
+    f.rgbR.push(0.0)
+    f.rgbG.push(0.0)
+    f.rgbB.push(0.0)
+    f.weightSum.push(0.0)
+    f.xyzX.push(0.0)
+    f.xyzY.push(0.0)
+    f.xyzZ.push(0.0)
+    f.albedoR.push(0.0)
+    f.albedoG.push(0.0)
+    f.albedoB.push(0.0)
+    f.normalX.push(0.0)
+    f.normalY.push(0.0)
+    f.normalZ.push(0.0)
+    f.polarDoLP.push(0.0)
+    f.polarAoLP.push(0.0)
+    f.polarDoCP.push(0.0)
+    f.causticR.push(0.0)
+    f.causticG.push(0.0)
+    f.causticB.push(0.0)
+    f.sampleCount.push(0.0)
+    f.mean.push(0.0)
+    f.m2.push(0.0)
+    f.variance.push(0.0)
+    f.primaryDepth.push(1.0e20f32)
+  }
+  return(f)
+}
+
+// Separable 4-term Blackman-Harris pixel reconstruction filter (radius = 2.0).
+// Returns 1.0 at (0, 0) and 0.0 outside [-2, 2] x [-2, 2].
+[private return<f32> effects(none)]
+blackman_harris_1d([f32] d, [f32] radius) {
+  [f32] ad{/std/math/abs(d)}
+  if(ad >= radius) { return(0.0) }
+  [f32] pi{3.14159265359}
+  [f32] t{ad / radius}
+  return(
+    0.35875f32 +
+    0.48829f32 * /std/math/cos(pi * t) +
+    0.14128f32 * /std/math/cos(2.0f32 * pi * t) +
+    0.01168f32 * /std/math/cos(3.0f32 * pi * t)
+  )
+}
+
+[public return<f32> effects(none)]
+blackman_harris_weight([f32] dx, [f32] dy) {
+  [f32] r{2.0}
+  return(blackman_harris_1d(dx, r) * blackman_harris_1d(dy, r))
+}
+
+// Exact ACEScg (AP1) -> CIE XYZ (D65) linear transformation.
+[private return<Vec3> effects(none)]
+film_acescg_to_xyz([Vec3] acg) {
+  return(Vec3{
+     0.6624541811 * acg.x + 0.1340042065 * acg.y + 0.1561876870 * acg.z,
+     0.2722287168 * acg.x + 0.6740817658 * acg.y + 0.0536895174 * acg.z,
+    -0.0055746495 * acg.x + 0.0040607335 * acg.y + 1.0103391003 * acg.z
+  })
+}
+
+// Exact ACEScg (AP1) -> linear sRGB/Rec.709 (D65).
+[public return<Vec3> effects(none)]
+acescg_to_srgb_linear([Vec3] acg) {
+  return(Vec3{
+     1.7050509927 * acg.x - 0.6217921207 * acg.y - 0.0832588720 * acg.z,
+    -0.1302564175 * acg.x + 1.1408047366 * acg.y - 0.0105483191 * acg.z,
+    -0.0240033568 * acg.x - 0.1289689761 * acg.y + 1.1529723329 * acg.z
+  })
+}
+
+[public return<f32> effects(none)]
+acescg_luminance([Vec3] acg) {
+  return(0.2722287168 * acg.x + 0.6740817658 * acg.y + 0.0536895174 * acg.z)
+}
+
+// Accumulates a single sample with Blackman-Harris weighting and Welford online variance.
+[public return<void> effects(heap_alloc)]
+film_add_sample(
+  [RenderFilm mut] film,
+  [i32] x,
+  [i32] y,
+  [Vec3] linearAcesCg,
+  [Vec3] albedo,
+  [Vec3] normal,
+  [Vec3] polar,
+  [Vec3] caustic,
+  [f32] dx,
+  [f32] dy
+) {
+  if(x < 0 || x >= film.width || y < 0 || y >= film.height) {
+    return()
+  }
+  [f32] w{blackman_harris_weight(dx, dy)}
+  if(w <= 0.0) {
+    return()
+  }
+  [i32] idx{y * film.width + x}
+  [Vec3] xyz{film_acescg_to_xyz(linearAcesCg)}
+
+  film.rgbR[idx] = film.rgbR[idx] + linearAcesCg.x * w
+  film.rgbG[idx] = film.rgbG[idx] + linearAcesCg.y * w
+  film.rgbB[idx] = film.rgbB[idx] + linearAcesCg.z * w
+  film.weightSum[idx] = film.weightSum[idx] + w
+
+  film.xyzX[idx] = film.xyzX[idx] + xyz.x * w
+  film.xyzY[idx] = film.xyzY[idx] + xyz.y * w
+  film.xyzZ[idx] = film.xyzZ[idx] + xyz.z * w
+
+  film.albedoR[idx] = film.albedoR[idx] + albedo.x * w
+  film.albedoG[idx] = film.albedoG[idx] + albedo.y * w
+  film.albedoB[idx] = film.albedoB[idx] + albedo.z * w
+
+  film.normalX[idx] = film.normalX[idx] + normal.x * w
+  film.normalY[idx] = film.normalY[idx] + normal.y * w
+  film.normalZ[idx] = film.normalZ[idx] + normal.z * w
+
+  film.polarDoLP[idx] = film.polarDoLP[idx] + polar.x * w
+  film.polarAoLP[idx] = film.polarAoLP[idx] + polar.y * w
+  film.polarDoCP[idx] = film.polarDoCP[idx] + polar.z * w
+
+  film.causticR[idx] = film.causticR[idx] + caustic.x * w
+  film.causticG[idx] = film.causticG[idx] + caustic.y * w
+  film.causticB[idx] = film.causticB[idx] + caustic.z * w
+
+  // Welford online update on unweighted sample luminance.
+  [f32] lum{acescg_luminance(linearAcesCg)}
+  [f32] n{film.sampleCount[idx] + 1.0}
+  [f32] oldMean{film.mean[idx]}
+  [f32] delta{lum - oldMean}
+  [f32] newMean{oldMean + delta / n}
+  [f32] delta2{lum - newMean}
+  [f32] newM2{film.m2[idx] + delta * delta2}
+
+  film.sampleCount[idx] = n
+  film.mean[idx] = newMean
+  film.m2[idx] = newM2
+  if(n > 1.0) {
+    film.variance[idx] = newM2 / (n - 1.0)
+  } else {
+    film.variance[idx] = 0.0
+  }
+}
+
+[public return<f32> effects(none)]
+film_pixel_variance([RenderFilm] film, [i32] x, [i32] y) {
+  if(x < 0 || x >= film.width || y < 0 || y >= film.height) {
+    return(0.0)
+  }
+  return(film.variance[y * film.width + x])
+}
+
+// Merges a worker RenderFilm into `dst` (all AOVs + Chan's parallel Welford variance merge).
+// Pixels untouched in `src` (weightSum == 0 and sampleCount == 0) are skipped in O(1).
+[public return<void> effects(none)]
+film_merge([RenderFilm mut] dst, [RenderFilm] src) {
+  [i32] n{dst.width * dst.height}
+  if(src.width != dst.width || src.height != dst.height || n <= 0) {
+    return()
+  }
+  for([i32 mut] i{0}; i < n; ++i) {
+    [f32] wB{src.weightSum[i]}
+    [f32] nB{src.sampleCount[i]}
+    if(wB > 0.0 || nB > 0.0) {
+      dst.rgbR[i] = dst.rgbR[i] + src.rgbR[i]
+      dst.rgbG[i] = dst.rgbG[i] + src.rgbG[i]
+      dst.rgbB[i] = dst.rgbB[i] + src.rgbB[i]
+      dst.weightSum[i] = dst.weightSum[i] + wB
+      dst.xyzX[i] = dst.xyzX[i] + src.xyzX[i]
+      dst.xyzY[i] = dst.xyzY[i] + src.xyzY[i]
+      dst.xyzZ[i] = dst.xyzZ[i] + src.xyzZ[i]
+      dst.albedoR[i] = dst.albedoR[i] + src.albedoR[i]
+      dst.albedoG[i] = dst.albedoG[i] + src.albedoG[i]
+      dst.albedoB[i] = dst.albedoB[i] + src.albedoB[i]
+      dst.normalX[i] = dst.normalX[i] + src.normalX[i]
+      dst.normalY[i] = dst.normalY[i] + src.normalY[i]
+      dst.normalZ[i] = dst.normalZ[i] + src.normalZ[i]
+      dst.polarDoLP[i] = dst.polarDoLP[i] + src.polarDoLP[i]
+      dst.polarAoLP[i] = dst.polarAoLP[i] + src.polarAoLP[i]
+      dst.polarDoCP[i] = dst.polarDoCP[i] + src.polarDoCP[i]
+      dst.causticR[i] = dst.causticR[i] + src.causticR[i]
+      dst.causticG[i] = dst.causticG[i] + src.causticG[i]
+      dst.causticB[i] = dst.causticB[i] + src.causticB[i]
+      if(src.primaryDepth.count() == n && dst.primaryDepth.count() == n) {
+        [f32] srcD{src.primaryDepth[i]}
+        if(srcD > 0.0f32) {
+          dst.primaryDepth[i] = /std/math/min(dst.primaryDepth[i], srcD)
+        }
+      }
+      if(nB > 0.0) {
+        [f32] nA{dst.sampleCount[i]}
+        [f32] nAB{nA + nB}
+        if(nA <= 0.0) {
+          dst.sampleCount[i] = nB
+          dst.mean[i] = src.mean[i]
+          dst.m2[i] = src.m2[i]
+          dst.variance[i] = src.variance[i]
+        } else {
+          [f32] delta{src.mean[i] - dst.mean[i]}
+          [f32] newMean{dst.mean[i] + delta * (nB / nAB)}
+          [f32] newM2{dst.m2[i] + src.m2[i] + delta * delta * (nA * nB / nAB)}
+          dst.sampleCount[i] = nAB
+          dst.mean[i] = newMean
+          dst.m2[i] = newM2
+          if(nAB > 1.0) {
+            dst.variance[i] = newM2 / (nAB - 1.0)
+          } else {
+            dst.variance[i] = 0.0
+          }
+        }
+      }
+    }
+  }
+}
+
+[public return<Vec3> effects(none)]
+film_pixel_rgb([RenderFilm] film, [i32] x, [i32] y) {
+  if(x < 0 || x >= film.width || y < 0 || y >= film.height) {
+    return(Vec3{0.0, 0.0, 0.0})
+  }
+  [i32] idx{y * film.width + x}
+  [f32] ws{film.weightSum[idx]}
+  if(ws <= 0.0) {
+    return(Vec3{0.0, 0.0, 0.0})
+  }
+  [f32] inv{1.0 / ws}
+  return(Vec3{film.rgbR[idx] * inv, film.rgbG[idx] * inv, film.rgbB[idx] * inv})
+}
+
+[private return<vector<f32>> effects(heap_alloc)]
+film_normalize_buf([vector<f32>] src, [vector<f32>] weightSum) {
+  [i32] n{src.count()}
+  [vector<f32> mut] out{vector<f32>()}
+  for([i32 mut] i{0}; i < n; ++i) {
+    [f32] ws{weightSum[i]}
+    if(ws > 0.0) {
+      out.push(src[i] / ws)
+    } else {
+      out.push(0.0)
+    }
+  }
+  return(out)
+}
+
+// Exports all PRISM AOV channels into a multi-layer OpenEXR image.
+[public return<ExrImage> effects(heap_alloc)]
+film_to_exr([RenderFilm] film) {
+  [ExrImage mut] img{exr_image_new(film.width, film.height)}
+  [i32] n{film.width * film.height}
+  [vector<f32> mut] alpha{vector<f32>()}
+  for([i32 mut] i{0}; i < n; ++i) {
+    if(film.weightSum[i] > 0.0) {
+      alpha.push(1.0)
+    } else {
+      alpha.push(0.0)
+    }
+  }
+
+  exr_add_channel(img, "A", alpha)
+  exr_add_channel(img, "R", film_normalize_buf(film.rgbR, film.weightSum))
+  exr_add_channel(img, "G", film_normalize_buf(film.rgbG, film.weightSum))
+  exr_add_channel(img, "B", film_normalize_buf(film.rgbB, film.weightSum))
+
+  exr_add_channel(img, "Albedo.R", film_normalize_buf(film.albedoR, film.weightSum))
+  exr_add_channel(img, "Albedo.G", film_normalize_buf(film.albedoG, film.weightSum))
+  exr_add_channel(img, "Albedo.B", film_normalize_buf(film.albedoB, film.weightSum))
+
+  exr_add_channel(img, "Caustic.R", film_normalize_buf(film.causticR, film.weightSum))
+  exr_add_channel(img, "Caustic.G", film_normalize_buf(film.causticG, film.weightSum))
+  exr_add_channel(img, "Caustic.B", film_normalize_buf(film.causticB, film.weightSum))
+
+  exr_add_channel(img, "Normal.X", film_normalize_buf(film.normalX, film.weightSum))
+  exr_add_channel(img, "Normal.Y", film_normalize_buf(film.normalY, film.weightSum))
+  exr_add_channel(img, "Normal.Z", film_normalize_buf(film.normalZ, film.weightSum))
+
+  exr_add_channel(img, "Polar.DoLP", film_normalize_buf(film.polarDoLP, film.weightSum))
+  exr_add_channel(img, "Polar.AoLP", film_normalize_buf(film.polarAoLP, film.weightSum))
+  exr_add_channel(img, "Polar.DoCP", film_normalize_buf(film.polarDoCP, film.weightSum))
+
+  exr_add_channel(img, "SampleCount", film.sampleCount)
+  exr_add_channel(img, "Variance", film.variance)
+
+  exr_add_channel(img, "XYZ.X", film_normalize_buf(film.xyzX, film.weightSum))
+  exr_add_channel(img, "XYZ.Y", film_normalize_buf(film.xyzY, film.weightSum))
+  exr_add_channel(img, "XYZ.Z", film_normalize_buf(film.xyzZ, film.weightSum))
+  return(img)
+}
+
+[private return<f32> effects(none)]
+agx_default_contrast_approx([f32] x) {
+  [f32] x2{x * x}
+  [f32] x4{x2 * x2}
+  return(
+    15.5 * x4 * x2
+    - 40.14 * x4 * x
+    + 31.96 * x4
+    - 6.868 * x2 * x
+    + 0.4298 * x2
+    + 0.1191 * x
+    - 0.00232
+  )
+}
+
+[private return<f32> effects(none)]
+agx_log2_encode([f32] v) {
+  // Clamp to AgX log domain [-12.47393, 4.026069] -> [0, 1].
+  [f32] minEv{-12.47393}
+  [f32] maxEv{4.026069}
+  [f32] safeV{/std/math/max(v, 0.000176)} // 2^-12.47393
+  [f32] l2{/std/math/log(safeV) / 0.69314718056}
+  return(/std/math/clamp((l2 - minEv) / (maxEv - minEv), 0.0, 1.0))
+}
+
+[private return<f32> effects(none)]
+srgb_oetf([f32] c) {
+  [f32] v{/std/math/clamp(c, 0.0, 1.0)}
+  if(v <= 0.0031308) {
+    return(v * 12.92)
+  }
+  return(1.055f32 * /std/math/pow(v, 1.0f32 / 2.4f32) - 0.055f32)
+}
+
+// Troy Sobotka AgX display transform (inset -> log2 -> sigmoid -> optional punchy look -> outset).
+// Maps pure black to (0, 0, 0), stays strictly in [0, 1], and smoothly rolls off HDR highlights.
+[public return<Vec3> effects(none)]
+tonemap_agx([Vec3] linearRgb, [bool] punchy) {
+  [f32] r0{/std/math/max(linearRgb.x, 0.0)}
+  [f32] g0{/std/math/max(linearRgb.y, 0.0)}
+  [f32] b0{/std/math/max(linearRgb.z, 0.0)}
+  if(r0 == 0.0 && g0 == 0.0 && b0 == 0.0) {
+    return(Vec3{0.0, 0.0, 0.0})
+  }
+
+  // AgX inset matrix (sRGB linear -> AgX inset working space).
+  [f32] ir{0.842479062253094 * r0 + 0.0784335999999992 * g0 + 0.0792237451477643 * b0}
+  [f32] ig{0.0423282422610123 * r0 + 0.878468636469772 * g0 + 0.0791661274605434 * b0}
+  [f32] ib{0.0423756549057051 * r0 + 0.0784336 * g0 + 0.879142973793104 * b0}
+
+  // Log2 encoding and AgX default contrast sigmoid approximation.
+  [f32 mut] cr{/std/math/clamp(agx_default_contrast_approx(agx_log2_encode(ir)), 0.0, 1.0)}
+  [f32 mut] cg{/std/math/clamp(agx_default_contrast_approx(agx_log2_encode(ig)), 0.0, 1.0)}
+  [f32 mut] cb{/std/math/clamp(agx_default_contrast_approx(agx_log2_encode(ib)), 0.0, 1.0)}
+
+  // Optional "Punchy" CDL look (power + saturation).
+  if(punchy) {
+    [f32] pwr{1.35}
+    cr = /std/math/pow(/std/math/max(cr, 0.0), pwr)
+    cg = /std/math/pow(/std/math/max(cg, 0.0), pwr)
+    cb = /std/math/pow(/std/math/max(cb, 0.0), pwr)
+    [f32] lum{0.2126 * cr + 0.7152 * cg + 0.0722 * cb}
+    [f32] sat{1.4}
+    cr = lum + sat * (cr - lum)
+    cg = lum + sat * (cg - lum)
+    cb = lum + sat * (cb - lum)
+  }
+
+  // AgX outset matrix (inverse of AgX inset).
+  [f32] or_{ 1.19687900512017 * cr - 0.0980208811401368 * cg - 0.0990297440797205 * cb}
+  [f32] og{-0.0528968517574562 * cr + 1.15190312990417 * cg - 0.0989611768448433 * cb}
+  [f32] ob{-0.0529716355144438 * cr - 0.0980434501171241 * cg + 1.15107367264116 * cb}
+
+  // Decode from AgX display gamma (~2.2) into linear, clamp, and output display-ready [0, 1].
+  [f32] linR{/std/math/pow(/std/math/max(or_, 0.0), 2.2)}
+  [f32] linG{/std/math/pow(/std/math/max(og, 0.0), 2.2)}
+  [f32] linB{/std/math/pow(/std/math/max(ob, 0.0), 2.2)}
+  return(Vec3{
+    srgb_oetf(linR),
+    srgb_oetf(linG),
+    srgb_oetf(linB)
+  })
+}
+
+[private return<f32> effects(none)]
+aces2_curve([f32] x) {
+  // Smooth high-dynamic-range filmic S-curve (Narkowicz/ACES RRT+ODT rational fit).
+  [f32] v{/std/math/max(x, 0.0)}
+  [f32] num{v * (2.51 * v + 0.03)}
+  [f32] den{v * (2.43 * v + 0.59) + 0.14}
+  return(/std/math/clamp(num / den, 0.0, 1.0))
+}
+
+// ACES 2.0-inspired display transform from linear ACEScg (AP1) to sRGB [0, 1].
+// Smoothly compresses HDR highlights with gamut-preserving AP1->sRGB conversion and sRGB OETF.
+[public return<Vec3> effects(none)]
+tonemap_aces2([Vec3] linearAcesCg) {
+  [Vec3] rgb{acescg_to_srgb_linear(Vec3{
+    /std/math/max(linearAcesCg.x, 0.0),
+    /std/math/max(linearAcesCg.y, 0.0),
+    /std/math/max(linearAcesCg.z, 0.0)
+  })}
+  [f32] r0{/std/math/max(rgb.x, 0.0)}
+  [f32] g0{/std/math/max(rgb.y, 0.0)}
+  [f32] b0{/std/math/max(rgb.z, 0.0)}
+  if(r0 == 0.0 && g0 == 0.0 && b0 == 0.0) {
+    return(Vec3{0.0, 0.0, 0.0})
+  }
+  return(Vec3{
+    srgb_oetf(aces2_curve(r0)),
+    srgb_oetf(aces2_curve(g0)),
+    srgb_oetf(aces2_curve(b0))
+  })
+}
+
+[private return<i32> effects(none)]
+f32_to_u8_byte([f32] v) {
+  return(/std/math/clamp(convert<i32>(v * 255.0 + 0.5), 0, 255))
+}
+
+// Tonemaps a RenderFilm at the given EV exposure into 0..255 RGBA byte values.
+[public return<vector<i32>> effects(heap_alloc)]
+film_to_rgba8_bytes([RenderFilm] film, [f32] exposure, [bool] useAgx) {
+  [vector<i32> mut] out{vector<i32>()}
+  [f32] scale{/std/math/pow(2.0, exposure)}
+  [i32] h{film.height}
+  [i32] w{film.width}
+  for([i32 mut] y{0}; y < h; ++y) {
+    for([i32 mut] x{0}; x < w; ++x) {
+      [i32] idx{y * w + x}
+      [f32] ws{film.weightSum[idx]}
+      if(ws <= 0.0) {
+        out.push(0)
+        out.push(0)
+        out.push(0)
+        out.push(0)
+      } else {
+        [Vec3] lin{film_pixel_rgb(film, x, y).mulScalar(scale)}
+        [Vec3] disp{if(useAgx) { tonemap_agx(lin, false) } else { tonemap_aces2(lin) }}
+        out.push(f32_to_u8_byte(disp.x))
+        out.push(f32_to_u8_byte(disp.y))
+        out.push(f32_to_u8_byte(disp.z))
+        out.push(255)
+      }
+    }
+  }
+  return(out)
+}
