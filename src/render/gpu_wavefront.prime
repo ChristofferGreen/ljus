@@ -19,6 +19,7 @@ import<"shader_eval.prime">
 import<"gpu_shader_eval.prime">
 import<"gpu_volumes.prime">
 import<"gpu_caustics.prime">
+import<"gpu_sms.prime">
 
 // Kernel 1: Initialize GPU Film Accumulation Buffer
 [compute workgroup_size(64, 1, 1)]
@@ -991,5 +992,6 @@ render_scene_to_film_gpu([RenderScene] sc, [RenderConfig] cfg) {
   [bool] fwdC{cfg.enableCaustics && (sc.hasCollimatedBeam || (gpuSc.hasGlassBounds && gpuSc.lightCount > 0))}
   render_scene_gpu_spp_batch_ex(sc, gpuSc, cfg, film, 0, /std/math/max(1, cfg.spp), fwdC)
   if(fwdC) { apply_scene_caustics_gpu(sc, gpuSc, cfg, film) }
+  if(cfg.enableSms) { apply_sms_caustics_gpu(sc, gpuSc, cfg, film) }
   return(film)
 }

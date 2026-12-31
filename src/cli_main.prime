@@ -26,6 +26,7 @@ import<"./render/showcases.prime">
 import<"./render/gpu_scene.prime">
 import<"./render/gpu_wavefront.prime">
 import<"./render/gpu_caustics.prime">
+import<"./render/gpu_sms.prime">
 import<"./render/gpu_denoiser.prime">
 import<"./render/gpu_tonemap.prime">
 import<"./render/postfx.prime">
@@ -116,7 +117,7 @@ cli_print_usage() {
   print_line("       [--tonemap <agx|aces|pbr-neutral>] [--white-balance <K>]")
   print_line("       [--bloom <0..1>] [--bloom-threshold <val>] [--denoise-strength <0..1>]")
   print_line("       [--aperture <R>] [--focus <D>] [--blades <N>] [--anamorphic <ratio>]")
-  print_line("       [--no-denoise] [--no-caustics]")
+  print_line("       [--no-denoise] [--no-caustics] [--sms]")
 }
 
 [return<i32> effects(heap_alloc, gpu_dispatch, file_read, file_write, io_out, io_err)]
@@ -144,6 +145,7 @@ main([array<string>] args) {
   [bool mut] hasAnamorphicOverride{false}
   [bool mut] doDenoise{true}
   [bool mut] doCaustics{true}
+  [bool mut] doSms{false}
   [String mut] presetName{stringFrom("atelier")}
   [String mut] scenePath{stringFrom("")}
   [String mut] hdriArg{stringFrom("")}
@@ -173,6 +175,10 @@ main([array<string>] args) {
     }
     if(!matched && ljus_str_eq(av, "--no-caustics")) {
       doCaustics = false
+      matched = true
+    }
+    if(!matched && ljus_str_eq(av, "--sms")) {
+      doSms = true
       matched = true
     }
     if(!matched && i + 1 < argc) {
@@ -300,7 +306,7 @@ main([array<string>] args) {
   [bool] hasAreaCaustics{doCaustics && gpuSc.hasGlassBounds && gpuSc.lightCount > 0}
   [RenderConfig] cfg{RenderConfig{
     [width] width, [height] height, [spp] spp, [maxBounces] maxBounces,
-    [baseSeed] 2026u64, [useAgx] true, [exposure] exposure
+    [baseSeed] 2026u64, [useAgx] true, [exposure] exposure, [enableSms] doSms
   }}
 
   [RenderFilm mut] film{film_new(width, height)}
@@ -337,6 +343,11 @@ main([array<string>] args) {
     gpu_smooth_arealight_caustic_accum(film, areaAcc, 4)
     caustic_accum_merge_into_film(film, areaAcc)
     if(hasDenoisedPair) { caustic_accum_merge_into_film(rawFilm, areaAcc) }
+  }
+  if(doSms) {
+    [CausticAccum] smsAcc{trace_sms_caustics_to_accum_gpu(sc, gpuSc, cfg, film)}
+    caustic_accum_merge_into_film(film, smsAcc)
+    if(hasDenoisedPair) { caustic_accum_merge_into_film(rawFilm, smsAcc) }
   }
 
   [i32 mut] writeRc{1}

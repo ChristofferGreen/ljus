@@ -1,0 +1,107 @@
+// Ljus GPU Specular Manifold Sampling (SMS, Zeltner et al. 2020) tests.
+// Runs directly on the PrimeStruct VM & Metal GPU via: primec --test tests/unit/render_gpu_sms_test.prime
+import /std/test/*
+import /std/math/*
+import /std/collections/*
+import<"../../src/math/mat4.prime">
+import<"../../src/render/film_color.prime">
+import<"../../src/render/integrator_wavefront.prime">
+import<"../../src/render/gpu_scene.prime">
+import<"../../src/render/gpu_wavefront_math.prime">
+import<"../../src/render/gpu_wavefront.prime">
+import<"../../src/render/gpu_sms.prime">
+import<"../../src/render/showcases.prime">
+
+[private return<bool> effects(none)]
+sms_test_is_finite([f32] x) {
+  return(x == x && x > -1.0e20f32 && x < 1.0e20f32)
+}
+
+[test effects(none) return<void>]
+test_sms_reflective_sphere_manifold_walk_converges() {
+  [Vec3] center{Vec3{0.0f32, 0.0f32, 0.0f32}}
+  [f32] radius{1.0f32}
+  [Vec3] x0{Vec3{-1.8f32, 1.4f32, 0.25f32}}
+  [Vec3] x2{Vec3{1.5f32, 2.2f32, -0.30f32}}
+  [Vec3] seedDir{Vec3{0.35f32, 0.90f32, 0.20f32}}
+
+  [GpuSmsWalkResult] res{sms_manifold_walk_sphere(x0, x2, center, radius, seedDir, 1.0f32, false, 16)}
+  assert(res.converged)
+  assert(res.residual < 1.0e-3f32)
+  assert(res.iterations >= 1 && res.iterations <= 16)
+  assert(sms_test_is_finite(res.jacobianDet))
+  assert(/std/math/abs(res.jacobianDet) > 1.0e-5f32)
+  // Converged point must lie on the sphere surface.
+  [f32] dist{vec3_length(res.x1.sub(center))}
+  assert(/std/math/abs(dist - radius) < 1.0e-3f32)
+}
+
+[test effects(none) return<void>]
+test_sms_refractive_dispersive_sphere_red_vs_blue() {
+  [Vec3] center{Vec3{0.0f32, 0.72f32, 0.0f32}}
+  [f32] radius{0.72f32}
+  // Receiver on diffuse floor below-right, light above-left (opposite sides of interface).
+  [Vec3] x0{Vec3{0.45f32, 0.0f32, 0.12f32}}
+  [Vec3] x2{Vec3{-0.85f32, 2.15f32, -0.18f32}}
+  [Vec3] seedDir{Vec3{0.35f32, -0.92f32, 0.10f32}}
+
+  // SF11 flint glass preset id = 1 (high chromatic dispersion).
+  [f32] etaRed{gwf_glass_ior(1, 650.0f32, 1.78f32)}
+  [f32] etaBlue{gwf_glass_ior(1, 450.0f32, 1.78f32)}
+  assert(etaBlue > etaRed + 0.03f32)
+
+  [GpuSmsWalkResult] resRed{sms_manifold_walk_sphere(x0, x2, center, radius, seedDir, etaRed, true, 16)}
+  [GpuSmsWalkResult] resBlue{sms_manifold_walk_sphere(x0, x2, center, radius, seedDir, etaBlue, true, 16)}
+  assert(resRed.converged)
+  assert(resBlue.converged)
+  assert(resRed.residual < 1.0e-3f32)
+  assert(resBlue.residual < 1.0e-3f32)
+
+  // Red (650 nm) and blue (450 nm) must converge to distinct points/normals on the sphere.
+  [f32] posSep{vec3_length(resRed.x1.sub(resBlue.x1))}
+  [f32] nrmDot{resRed.n1.dot(resBlue.n1)}
+  assert(posSep > 1.0e-3f32)
+  assert(nrmDot < 0.99999f32)
+}
+
+[test effects(heap_alloc, gpu_dispatch) return<void>]
+test_gpu_sms_increases_caustic_energy_on_receiver() {
+  [i32] w{48}
+  [i32] h{30}
+  [RenderScene] sc{build_caustic_glass_scene(convert<f32>(w) / convert<f32>(h))}
+  [GpuScene] gpuSc{upload_gpu_scene(sc)}
+  assert(gpuSc.lightCount > 0)
+  [vector<f32>] casters{sms_extract_casters(sc)}
+  assert(casters.count() >= 8)
+
+  [RenderConfig] cfgOff{RenderConfig{
+    [width] w, [height] h, [spp] 2, [maxBounces] 6, [baseSeed] 2026u64,
+    [enableCaustics] false, [enableSms] false, [smsMaxIterations] 12
+  }}
+  [RenderConfig] cfgOn{RenderConfig{
+    [width] w, [height] h, [spp] 2, [maxBounces] 6, [baseSeed] 2026u64,
+    [enableCaustics] false, [enableSms] true, [smsMaxIterations] 12
+  }}
+
+  [RenderFilm] filmOff{render_scene_to_film_gpu(sc, cfgOff)}
+  [RenderFilm] filmOn{render_scene_to_film_gpu(sc, cfgOn)}
+
+  [f32 mut] caustOff{0.0f32}
+  [f32 mut] caustOn{0.0f32}
+  [f32 mut] rgbDiff{0.0f32}
+  [i32] numPixels{w * h}
+  for([i32 mut] i{0}; i < numPixels; ++i) {
+    [f32] rOn{filmOn.rgbR[i]}; [f32] gOn{filmOn.rgbG[i]}; [f32] bOn{filmOn.rgbB[i]}
+    assert(sms_test_is_finite(rOn) && sms_test_is_finite(gOn) && sms_test_is_finite(bOn))
+    assert(rOn >= 0.0f32 && gOn >= 0.0f32 && bOn >= 0.0f32)
+    [f32] cR{filmOn.causticR[i]}; [f32] cG{filmOn.causticG[i]}; [f32] cB{filmOn.causticB[i]}
+    assert(sms_test_is_finite(cR) && sms_test_is_finite(cG) && sms_test_is_finite(cB))
+    assert(cR >= 0.0f32 && cG >= 0.0f32 && cB >= 0.0f32)
+    caustOff = caustOff + filmOff.causticR[i] + filmOff.causticG[i] + filmOff.causticB[i]
+    caustOn = caustOn + cR + cG + cB
+    rgbDiff = rgbDiff + (rOn + gOn + bOn) - (filmOff.rgbR[i] + filmOff.rgbG[i] + filmOff.rgbB[i])
+  }
+  assert(caustOn > 0.01f32)
+  assert(caustOn > caustOff)
+  assert(rgbDiff > 0.01f32)
+}

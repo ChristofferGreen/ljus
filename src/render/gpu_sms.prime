@@ -1,0 +1,738 @@
+// Ljus GPU Specular Manifold Sampling (SMS, Zeltner et al. 2020)
+// Pure-PrimeStruct Newton-Raphson specular/refractive manifold solver running on
+// Metal 3.0 [compute] with cpu_fallbacks=0 to resolve crisp chromatic caustic glints
+// through curved glass lenses, spheres, and specular reflectors without photon-splat blur.
+//
+// Pure domain module (zero /std/ui/* or FFI imports) so primec --test runs on the VM.
+import /std/collections/*
+import /std/math/*
+import<"../math/mat4.prime">
+import<"spectrum.prime">
+import<"film_color.prime">
+import<"integrator_wavefront.prime">
+import<"prism_caustics.prime">
+import<"gpu_scene.prime">
+import<"gpu_wavefront_math.prime">
+
+// ---------------------------------------------------------------------------
+// Pure-Scalar Tangent Frame, Half-Vector Constraint & Jacobian Solver
+// (Zero structs, zero vectors, zero Buffer ops -> Metal [compute] & VM safe)
+// ---------------------------------------------------------------------------
+
+[private return<f32> effects(none)] sms_dot3([f32] ax, [f32] ay, [f32] az, [f32] bx, [f32] by, [f32] bz) { return(ax * bx + ay * by + az * bz) }
+[private return<f32> effects(none)] sms_len3([f32] x, [f32] y, [f32] z) { return(gwf_sqrt(x * x + y * y + z * z)) }
+[private return<f32> effects(none)] sms_onb_ux([f32] nx, [f32] ny, [f32] nz) { [f32] s{if(nz < 0.0f32) { -1.0f32 } else { 1.0f32 }}; return(1.0f32 + s * nx * nx * (-1.0f32 / (s + nz))) }
+[private return<f32> effects(none)] sms_onb_uy([f32] nx, [f32] ny, [f32] nz) { [f32] s{if(nz < 0.0f32) { -1.0f32 } else { 1.0f32 }}; return(s * nx * ny * (-1.0f32 / (s + nz))) }
+[private return<f32> effects(none)] sms_onb_uz([f32] nx, [f32] ny, [f32] nz) { return(-(if(nz < 0.0f32) { -1.0f32 } else { 1.0f32 }) * nx) }
+[private return<f32> effects(none)] sms_onb_vx([f32] nx, [f32] ny, [f32] nz) { [f32] s{if(nz < 0.0f32) { -1.0f32 } else { 1.0f32 }}; return(nx * ny * (-1.0f32 / (s + nz))) }
+[private return<f32> effects(none)] sms_onb_vy([f32] nx, [f32] ny, [f32] nz) { [f32] s{if(nz < 0.0f32) { -1.0f32 } else { 1.0f32 }}; return(s + ny * ny * (-1.0f32 / (s + nz))) }
+[private return<f32> effects(none)] sms_onb_vz([f32] nx, [f32] ny, [f32] nz) { return(-ny) }
+
+// Half-vector constraint C(x1) = (h . tu, h . tv).
+// For reflection: h = normalize(wi + wo).
+// For refraction: h = normalize(wi + eta * wo), oriented so h . n >= 0.
+[private return<f32> effects(none)]
+sms_constraint_comp(
+  [f32] x1x, [f32] x1y, [f32] x1z,
+  [f32] n1x, [f32] n1y, [f32] n1z,
+  [f32] x0x, [f32] x0y, [f32] x0z,
+  [f32] x2x, [f32] x2y, [f32] x2z,
+  [f32] eta, [i32] isRefraction, [i32] comp
+) {
+  [f32] vox{x0x - x1x}; [f32] voy{x0y - x1y}; [f32] voz{x0z - x1z}
+  [f32] invO{1.0f32 / /std/gpu/max(1.0e-8f32, sms_len3(vox, voy, voz))}
+  [f32] wox{vox * invO}; [f32] woy{voy * invO}; [f32] woz{voz * invO}
+
+  [f32] vix{x2x - x1x}; [f32] viy{x2y - x1y}; [f32] viz{x2z - x1z}
+  [f32] invI{1.0f32 / /std/gpu/max(1.0e-8f32, sms_len3(vix, viy, viz))}
+  [f32] wix{vix * invI}; [f32] wiy{viy * invI}; [f32] wiz{viz * invI}
+
+  [f32] wScale{if(isRefraction != 0) { eta } else { 1.0f32 }}
+  [f32] hrx{wix + wox * wScale}; [f32] hry{wiy + woy * wScale}; [f32] hrz{wiz + woz * wScale}
+  [f32] hLen{sms_len3(hrx, hry, hrz)}
+  if(hLen < 1.0e-7f32) { return(1.0f32) }
+  [f32] invH{1.0f32 / hLen}
+  [f32] sH{if(sms_dot3(hrx, hry, hrz, n1x, n1y, n1z) < 0.0f32) { -invH } else { invH }}
+  [f32] hx{hrx * sH}; [f32] hy{hry * sH}; [f32] hz{hrz * sH}
+
+  if(comp == 0) {
+    return(sms_dot3(hx, hy, hz, sms_onb_ux(n1x, n1y, n1z), sms_onb_uy(n1x, n1y, n1z), sms_onb_uz(n1x, n1y, n1z)))
+  }
+  return(sms_dot3(hx, hy, hz, sms_onb_vx(n1x, n1y, n1z), sms_onb_vy(n1x, n1y, n1z), sms_onb_vz(n1x, n1y, n1z)))
+}
+
+// ---------------------------------------------------------------------------
+// Public Pure-VM / Host Types & Manifold Walk Entry Point
+// ---------------------------------------------------------------------------
+
+[public struct]
+GpuSmsWalkResult() {
+  [public bool] converged{false}
+  [public i32] iterations{0}
+  [public f32] residual{1.0e30f32}
+  [public f32] jacobianDet{0.0f32}
+  [public Vec3] x1{Vec3{0.0f32, 0.0f32, 0.0f32}}
+  [public Vec3] n1{Vec3{0.0f32, 1.0f32, 0.0f32}}
+}
+
+// Pure-VM / CPU Newton-Raphson specular/refractive manifold walk on a sphere caster.
+// Evaluates C(x1) = (h . tu, h . tv), estimates the 2x2 Jacobian J by local tangent-plane
+// perturbations re-projected onto the smooth sphere, solves dp = -J^-1 C(x1) with step
+// clamping/damping, and stops when ||C(x1)|| < 1e-3.
+[public return<GpuSmsWalkResult> effects(none)]
+sms_manifold_walk_sphere(
+  [Vec3] x0, [Vec3] x2,
+  [Vec3] center, [f32] radius,
+  [Vec3] seedDir, [f32] eta, [bool] isRefraction, [i32] maxIterations
+) {
+  [f32] r{/std/math/max(1.0e-4f32, radius)}
+  [Vec3] d0{vec3_normalize(seedDir)}
+  [f32 mut] n1x{d0.x}; [f32 mut] n1y{d0.y}; [f32 mut] n1z{d0.z}
+  [f32 mut] x1x{center.x + n1x * r}
+  [f32 mut] x1y{center.y + n1y * r}
+  [f32 mut] x1z{center.z + n1z * r}
+  [i32] isRef{if(isRefraction) { 1 } else { 0 }}
+  [i32] maxIt{/std/math/max(1, maxIterations)}
+  [f32] epsD{r * 1.0e-3f32}
+  [f32] invEps{1.0f32 / epsD}
+  [f32] maxStep{r * 0.45f32}
+  [f32 mut] resNorm{1.0e30f32}
+  [f32 mut] lastDet{0.0f32}
+  [bool mut] ok{false}
+  [i32 mut] itUsed{0}
+
+  for([i32 mut] it{0}; it < maxIt; ++it) {
+    if(!ok) {
+      [f32] c0{sms_constraint_comp(x1x, x1y, x1z, n1x, n1y, n1z, x0.x, x0.y, x0.z, x2.x, x2.y, x2.z, eta, isRef, 0)}
+      [f32] c1{sms_constraint_comp(x1x, x1y, x1z, n1x, n1y, n1z, x0.x, x0.y, x0.z, x2.x, x2.y, x2.z, eta, isRef, 1)}
+      resNorm = sms_len3(c0, c1, 0.0f32)
+      itUsed = it + 1
+      if(resNorm < 1.0e-3f32) {
+        ok = true
+      } else {
+        [f32] tux{sms_onb_ux(n1x, n1y, n1z)}; [f32] tuy{sms_onb_uy(n1x, n1y, n1z)}; [f32] tuz{sms_onb_uz(n1x, n1y, n1z)}
+        [f32] tvx{sms_onb_vx(n1x, n1y, n1z)}; [f32] tvy{sms_onb_vy(n1x, n1y, n1z)}; [f32] tvz{sms_onb_vz(n1x, n1y, n1z)}
+
+        // Perturb along tu and re-project onto the smooth sphere.
+        [f32] pux{x1x + tux * epsD - center.x}; [f32] puy{x1y + tuy * epsD - center.y}; [f32] puz{x1z + tuz * epsD - center.z}
+        [f32] invPu{1.0f32 / /std/math/max(1.0e-8f32, sms_len3(pux, puy, puz))}
+        [f32] nux{pux * invPu}; [f32] nuy{puy * invPu}; [f32] nuz{puz * invPu}
+        [f32] cu0{sms_constraint_comp(center.x + nux * r, center.y + nuy * r, center.z + nuz * r, nux, nuy, nuz, x0.x, x0.y, x0.z, x2.x, x2.y, x2.z, eta, isRef, 0)}
+        [f32] cu1{sms_constraint_comp(center.x + nux * r, center.y + nuy * r, center.z + nuz * r, nux, nuy, nuz, x0.x, x0.y, x0.z, x2.x, x2.y, x2.z, eta, isRef, 1)}
+
+        // Perturb along tv and re-project onto the smooth sphere.
+        [f32] pvx{x1x + tvx * epsD - center.x}; [f32] pvy{x1y + tvy * epsD - center.y}; [f32] pvz{x1z + tvz * epsD - center.z}
+        [f32] invPv{1.0f32 / /std/math/max(1.0e-8f32, sms_len3(pvx, pvy, pvz))}
+        [f32] nvx{pvx * invPv}; [f32] nvy{pvy * invPv}; [f32] nvz{pvz * invPv}
+        [f32] cv0{sms_constraint_comp(center.x + nvx * r, center.y + nvy * r, center.z + nvz * r, nvx, nvy, nvz, x0.x, x0.y, x0.z, x2.x, x2.y, x2.z, eta, isRef, 0)}
+        [f32] cv1{sms_constraint_comp(center.x + nvx * r, center.y + nvy * r, center.z + nvz * r, nvx, nvy, nvz, x0.x, x0.y, x0.z, x2.x, x2.y, x2.z, eta, isRef, 1)}
+
+        [f32] j00{(cu0 - c0) * invEps}; [f32] j01{(cv0 - c0) * invEps}
+        [f32] j10{(cu1 - c1) * invEps}; [f32] j11{(cv1 - c1) * invEps}
+        [f32] det{j00 * j11 - j01 * j10}
+        lastDet = det
+        if(/std/math/abs(det) < 1.0e-8f32) {
+          it = maxIt
+        } else {
+          [f32] invDet{1.0f32 / det}
+          [f32 mut] du{-(j11 * c0 - j01 * c1) * invDet}
+          [f32 mut] dv{-(-j10 * c0 + j00 * c1) * invDet}
+          [f32] sLen{sms_len3(du, dv, 0.0f32)}
+          if(sLen > maxStep) {
+            [f32] sc{maxStep / sLen}
+            du = du * sc; dv = dv * sc
+          }
+          // Backtracking damping line search (accept first alpha that reduces ||C||).
+          [f32 mut] alpha{1.0f32}
+          [bool mut] accepted{false}
+          for([i32 mut] ls{0}; ls < 4; ++ls) {
+            if(!accepted) {
+              [f32] tx{x1x + (tux * du + tvx * dv) * alpha - center.x}
+              [f32] ty{x1y + (tuy * du + tvy * dv) * alpha - center.y}
+              [f32] tz{x1z + (tuz * du + tvz * dv) * alpha - center.z}
+              [f32] invT{1.0f32 / /std/math/max(1.0e-8f32, sms_len3(tx, ty, tz))}
+              [f32] tnx{tx * invT}; [f32] tny{ty * invT}; [f32] tnz{tz * invT}
+              [f32] nxx{center.x + tnx * r}; [f32] nxy{center.y + tny * r}; [f32] nxz{center.z + tnz * r}
+              [f32] tc0{sms_constraint_comp(nxx, nxy, nxz, tnx, tny, tnz, x0.x, x0.y, x0.z, x2.x, x2.y, x2.z, eta, isRef, 0)}
+              [f32] tc1{sms_constraint_comp(nxx, nxy, nxz, tnx, tny, tnz, x0.x, x0.y, x0.z, x2.x, x2.y, x2.z, eta, isRef, 1)}
+              [f32] tRes{sms_len3(tc0, tc1, 0.0f32)}
+              if(tRes < resNorm || ls == 3) {
+                x1x = nxx; x1y = nxy; x1z = nxz
+                n1x = tnx; n1y = tny; n1z = tnz
+                resNorm = tRes
+                accepted = true
+                if(tRes < 1.0e-3f32) { ok = true }
+              } else {
+                alpha = alpha * 0.5f32
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return(GpuSmsWalkResult{
+    [converged] ok, [iterations] itUsed, [residual] resNorm, [jacobianDet] lastDet,
+    [x1] Vec3{x1x, x1y, x1z}, [n1] Vec3{n1x, n1y, n1z}
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Metal [compute] Kernel: /gpu_sms_pass (cpu_fallbacks=0)
+// ---------------------------------------------------------------------------
+// Buffer layouts:
+//   casterF32 (stride 8): 0..2=center, 3=radius, 4=fallbackIor, 5=glassPreset, 6=isRefractive, 7=matId
+//   outHitF32 (stride 6): 0..2=hitP, 3=hitT, 4=instIdx, 5=primIdx
+//   bvhStackIdx / bvhStackT: (32 * numPixels)
+
+[compute workgroup_size(64, 1, 1)]
+/gpu_sms_cwbvh_closest(
+  [Buffer<f32>] nodeF32, [Buffer<i32>] nodeI32, [Buffer<i32>] bvhIndexI32,
+  [Buffer<f32>] instF32, [Buffer<i32>] instI32, [Buffer<f32>] triF32,
+  [Buffer<f32>] rayF32, [Buffer<f32>] outHitF32,
+  [Buffer<i32>] bvhStackIdx, [Buffer<f32>] bvhStackT,
+  [i32] numPixels, [i32] tlasNodeCount
+) {
+  [i32] gid{/std/gpu/global_id_x()}
+  if(gid >= numPixels) { return() }
+  [f32] rox{/std/gpu/buffer_load(rayF32, 0 * numPixels + gid)}; [f32] roy{/std/gpu/buffer_load(rayF32, 1 * numPixels + gid)}; [f32] roz{/std/gpu/buffer_load(rayF32, 2 * numPixels + gid)}
+  [f32] rdx{/std/gpu/buffer_load(rayF32, 3 * numPixels + gid)}; [f32] rdy{/std/gpu/buffer_load(rayF32, 4 * numPixels + gid)}; [f32] rdz{/std/gpu/buffer_load(rayF32, 5 * numPixels + gid)}
+  [f32] tMax{/std/gpu/buffer_load(rayF32, 6 * numPixels + gid)}
+  [f32 mut] bestT{tMax}; [i32 mut] bestInst{-1}; [i32 mut] bestPrim{-1}
+  if(tlasNodeCount > 0 && tMax > 1.0e-4f32) {
+    [f32] idx{gwf_safe_inv(rdx)}; [f32] idy{gwf_safe_inv(rdy)}; [f32] idz{gwf_safe_inv(rdz)}; [f32] tMin{1.0e-4f32}
+    /std/gpu/buffer_store(bvhStackIdx, gid, 0); /std/gpu/buffer_store(bvhStackT, gid, tMin)
+    [i32 mut] tlasSp{1}
+    while(tlasSp > 0) {
+      tlasSp = tlasSp - 1
+      [i32] tn{/std/gpu/buffer_load(bvhStackIdx, tlasSp * numPixels + gid)}
+      if(/std/gpu/buffer_load(bvhStackT, tlasSp * numPixels + gid) <= bestT) {
+        [i32] tnf{tn * 54}; [i32] tni{tn * 16}
+        [f32] tox{/std/gpu/buffer_load(nodeF32, tnf)}; [f32] toy{/std/gpu/buffer_load(nodeF32, tnf + 1)}; [f32] toz{/std/gpu/buffer_load(nodeF32, tnf + 2)}
+        [f32] tsx{/std/gpu/buffer_load(nodeF32, tnf + 3)}; [f32] tsy{/std/gpu/buffer_load(nodeF32, tnf + 4)}; [f32] tsz{/std/gpu/buffer_load(nodeF32, tnf + 5)}
+        for([i32 mut] lane{0}; lane < 8; ++lane) {
+          [i32] tCnt{/std/gpu/buffer_load(nodeI32, tni + 8 + lane)}
+          if(tCnt >= 0) {
+            [f32] tH{gwf_slab_t_scalar(
+              /std/gpu/buffer_load(nodeF32, tnf + 6 + lane) * tsx + tox, /std/gpu/buffer_load(nodeF32, tnf + 14 + lane) * tsx + tox,
+              /std/gpu/buffer_load(nodeF32, tnf + 22 + lane) * tsy + toy, /std/gpu/buffer_load(nodeF32, tnf + 30 + lane) * tsy + toy,
+              /std/gpu/buffer_load(nodeF32, tnf + 38 + lane) * tsz + toz, /std/gpu/buffer_load(nodeF32, tnf + 46 + lane) * tsz + toz,
+              rox, roy, roz, idx, idy, idz, tMin, bestT)}
+            if(tH >= 0.0f32 && tH <= bestT) {
+              [i32] tI{/std/gpu/buffer_load(nodeI32, tni + lane)}
+              if(tCnt > 0) {
+                for([i32 mut] k{0}; k < tCnt; ++k) {
+                  [i32] ii{/std/gpu/buffer_load(bvhIndexI32, tI + k)}
+                  if(/std/gpu/buffer_load(instI32, ii * 4 + 1) != 0) {
+                    [i32] ifB{ii * 48 + 16}
+                    [f32] lox{/std/gpu/buffer_load(instF32, ifB) * rox + /std/gpu/buffer_load(instF32, ifB + 1) * roy + /std/gpu/buffer_load(instF32, ifB + 2) * roz + /std/gpu/buffer_load(instF32, ifB + 3)}
+                    [f32] loy{/std/gpu/buffer_load(instF32, ifB + 4) * rox + /std/gpu/buffer_load(instF32, ifB + 5) * roy + /std/gpu/buffer_load(instF32, ifB + 6) * roz + /std/gpu/buffer_load(instF32, ifB + 7)}
+                    [f32] loz{/std/gpu/buffer_load(instF32, ifB + 8) * rox + /std/gpu/buffer_load(instF32, ifB + 9) * roy + /std/gpu/buffer_load(instF32, ifB + 10) * roz + /std/gpu/buffer_load(instF32, ifB + 11)}
+                    [f32] ldx{/std/gpu/buffer_load(instF32, ifB) * rdx + /std/gpu/buffer_load(instF32, ifB + 1) * rdy + /std/gpu/buffer_load(instF32, ifB + 2) * rdz}
+                    [f32] ldy{/std/gpu/buffer_load(instF32, ifB + 4) * rdx + /std/gpu/buffer_load(instF32, ifB + 5) * rdy + /std/gpu/buffer_load(instF32, ifB + 6) * rdz}
+                    [f32] ldz{/std/gpu/buffer_load(instF32, ifB + 8) * rdx + /std/gpu/buffer_load(instF32, ifB + 9) * rdy + /std/gpu/buffer_load(instF32, ifB + 10) * rdz}
+                    [f32] ix{gwf_safe_inv(ldx)}; [f32] iy{gwf_safe_inv(ldy)}; [f32] iz{gwf_safe_inv(ldz)}
+                    /std/gpu/buffer_store(bvhStackIdx, 8 * numPixels + gid, /std/gpu/buffer_load(instI32, ii * 4))
+                    /std/gpu/buffer_store(bvhStackT, 8 * numPixels + gid, tMin)
+                    [i32 mut] bSp{9}
+                    while(bSp > 8) {
+                      bSp = bSp - 1
+                      [i32] bn{/std/gpu/buffer_load(bvhStackIdx, bSp * numPixels + gid)}
+                      if(/std/gpu/buffer_load(bvhStackT, bSp * numPixels + gid) <= bestT) {
+                        [i32] bnf{bn * 54}; [i32] bni{bn * 16}
+                        [f32] box{/std/gpu/buffer_load(nodeF32, bnf)}; [f32] boy{/std/gpu/buffer_load(nodeF32, bnf + 1)}; [f32] boz{/std/gpu/buffer_load(nodeF32, bnf + 2)}
+                        [f32] bsx{/std/gpu/buffer_load(nodeF32, bnf + 3)}; [f32] bsy{/std/gpu/buffer_load(nodeF32, bnf + 4)}; [f32] bsz{/std/gpu/buffer_load(nodeF32, bnf + 5)}
+                        for([i32 mut] bl{0}; bl < 8; ++bl) {
+                          [i32] bCnt{/std/gpu/buffer_load(nodeI32, bni + 8 + bl)}
+                          if(bCnt >= 0) {
+                            [f32] bH{gwf_slab_t_scalar(
+                              /std/gpu/buffer_load(nodeF32, bnf + 6 + bl) * bsx + box, /std/gpu/buffer_load(nodeF32, bnf + 14 + bl) * bsx + box,
+                              /std/gpu/buffer_load(nodeF32, bnf + 22 + bl) * bsy + boy, /std/gpu/buffer_load(nodeF32, bnf + 30 + bl) * bsy + boy,
+                              /std/gpu/buffer_load(nodeF32, bnf + 38 + bl) * bsz + boz, /std/gpu/buffer_load(nodeF32, bnf + 46 + bl) * bsz + boz,
+                              lox, loy, loz, ix, iy, iz, tMin, bestT)}
+                            if(bH >= 0.0f32 && bH <= bestT) {
+                              [i32] bIdx{/std/gpu/buffer_load(nodeI32, bni + bl)}
+                              if(bCnt > 0) {
+                                for([i32 mut] pk{0}; pk < bCnt; ++pk) {
+                                  [i32] ti{/std/gpu/buffer_load(bvhIndexI32, bIdx + pk)}; [i32] tb{ti * 24}
+                                  [f32] th{gwf_tri_t_scalar(lox, loy, loz, ldx, ldy, ldz, tMin, bestT,
+                                    /std/gpu/buffer_load(triF32, tb), /std/gpu/buffer_load(triF32, tb + 1), /std/gpu/buffer_load(triF32, tb + 2),
+                                    /std/gpu/buffer_load(triF32, tb + 3), /std/gpu/buffer_load(triF32, tb + 4), /std/gpu/buffer_load(triF32, tb + 5),
+                                    /std/gpu/buffer_load(triF32, tb + 6), /std/gpu/buffer_load(triF32, tb + 7), /std/gpu/buffer_load(triF32, tb + 8))}
+                                  if(th >= 0.0f32 && th <= bestT) { bestT = th; bestInst = ii; bestPrim = ti }
+                                }
+                              } else {
+                                if(bSp < 32) { /std/gpu/buffer_store(bvhStackIdx, bSp * numPixels + gid, bIdx); /std/gpu/buffer_store(bvhStackT, bSp * numPixels + gid, bH); bSp = bSp + 1 }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              } else {
+                if(tlasSp < 8) { /std/gpu/buffer_store(bvhStackIdx, tlasSp * numPixels + gid, tI); /std/gpu/buffer_store(bvhStackT, tlasSp * numPixels + gid, tH); tlasSp = tlasSp + 1 }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  /std/gpu/buffer_store(outHitF32, 0 * numPixels + gid, rox + rdx * bestT)
+  /std/gpu/buffer_store(outHitF32, 1 * numPixels + gid, roy + rdy * bestT)
+  /std/gpu/buffer_store(outHitF32, 2 * numPixels + gid, roz + rdz * bestT)
+  /std/gpu/buffer_store(outHitF32, 3 * numPixels + gid, bestT)
+  /std/gpu/buffer_store(outHitF32, 4 * numPixels + gid, convert<f32>(bestInst))
+  /std/gpu/buffer_store(outHitF32, 5 * numPixels + gid, convert<f32>(bestPrim))
+}
+
+// Primary camera ray generation for SMS receiver discovery.
+[compute workgroup_size(64, 1, 1)]
+/gpu_sms_gen_primary(
+  [Buffer<f32>] cbF32, [Buffer<f32>] rayF32, [i32] width, [i32] height
+) {
+  [i32] gid{/std/gpu/global_id_x()}
+  [i32] numPixels{width * height}
+  if(gid >= numPixels) { return() }
+  [i32] py{gid / width}; [i32] px{gid - py * width}
+  [f32] u{(convert<f32>(px) + 0.5f32) / convert<f32>(width)}
+  [f32] v{(convert<f32>(py) + 0.5f32) / convert<f32>(height)}
+  [f32] sx{(2.0f32 * u - 1.0f32) * /std/gpu/buffer_load(cbF32, 12)}
+  [f32] sy{(1.0f32 - 2.0f32 * v) * /std/gpu/buffer_load(cbF32, 13)}
+  [f32] dx{/std/gpu/buffer_load(cbF32, 3) + /std/gpu/buffer_load(cbF32, 6) * sx + /std/gpu/buffer_load(cbF32, 9) * sy}
+  [f32] dy{/std/gpu/buffer_load(cbF32, 4) + /std/gpu/buffer_load(cbF32, 7) * sx + /std/gpu/buffer_load(cbF32, 10) * sy}
+  [f32] dz{/std/gpu/buffer_load(cbF32, 5) + /std/gpu/buffer_load(cbF32, 8) * sx + /std/gpu/buffer_load(cbF32, 11) * sy}
+  [f32] invL{1.0f32 / /std/gpu/max(1.0e-8f32, sms_len3(dx, dy, dz))}
+  /std/gpu/buffer_store(rayF32, 0 * numPixels + gid, /std/gpu/buffer_load(cbF32, 0)); /std/gpu/buffer_store(rayF32, 1 * numPixels + gid, /std/gpu/buffer_load(cbF32, 1)); /std/gpu/buffer_store(rayF32, 2 * numPixels + gid, /std/gpu/buffer_load(cbF32, 2))
+  /std/gpu/buffer_store(rayF32, 3 * numPixels + gid, dx * invL); /std/gpu/buffer_store(rayF32, 4 * numPixels + gid, dy * invL); /std/gpu/buffer_store(rayF32, 5 * numPixels + gid, dz * invL)
+  /std/gpu/buffer_store(rayF32, 6 * numPixels + gid, 1.0e6f32)
+}
+
+// Main GPU Specular Manifold Sampling Newton-Raphson kernel (Zeltner et al. 2020).
+// Operates on receiver primary hits x0: samples emitter point x2 and hero wavelength lam,
+// solves the half-vector constraint C(x1) = (h.tu, h.tv) via 2x2 Jacobian Newton steps,
+// stores visibility shadow queries (x0 <-> x1 and x1 <-> x2) and spectral contribution
+// into candF32 for CWBVH visibility verification & CIE CMF accumulation.
+[compute workgroup_size(64, 1, 1)]
+/gpu_sms_pass(
+  [Buffer<f32>] globalsF32, [Buffer<f32>] cbF32,
+  [Buffer<f32>] instF32, [Buffer<f32>] triF32, [Buffer<i32>] triI32,
+  [Buffer<f32>] matF32, [Buffer<i32>] matI32,
+  [Buffer<f32>] lightF32, [Buffer<f32>] casterF32,
+  [Buffer<f32>] primHitF32,
+  [Buffer<f32>] rayAF32, [Buffer<f32>] rayBF32,
+  [Buffer<f32>] candF32,
+  [i32] numPixels, [i32] width, [i32] matCount, [i32] lightCount, [i32] casterCount,
+  [i32] smsMaxIterations, [i32] sampleIdx, [i32] baseSeed
+) {
+  [i32] gid{/std/gpu/global_id_x()}
+  if(gid >= numPixels) { return() }
+  /std/gpu/buffer_store(candF32, 0 * numPixels + gid, 0.0f32) // valid=0
+  /std/gpu/buffer_store(rayAF32, 6 * numPixels + gid, 0.0f32)
+  /std/gpu/buffer_store(rayBF32, 6 * numPixels + gid, 0.0f32)
+
+  [i32] pInst{convert<i32>(/std/gpu/buffer_load(primHitF32, 4 * numPixels + gid))}
+  [i32] pPrim{convert<i32>(/std/gpu/buffer_load(primHitF32, 5 * numPixels + gid))}
+  if(pInst < 0 || pPrim < 0 || lightCount <= 0 || casterCount <= 0) { return() }
+
+  [i32] rawMat{/std/gpu/buffer_load(triI32, pPrim * 2 + 1)}
+  [i32] mId{if(rawMat >= 0 && rawMat < matCount) { rawMat } else { 0 }}
+  [i32] mfb{mId * 48}; [i32] mib{mId * 12}
+  // Skip glass, pure mirrors, and emitters: caustics land on diffuse/rough receivers.
+  if(/std/gpu/buffer_load(matI32, mib + 2) != 0) { return() }
+  if(/std/gpu/buffer_load(matF32, mfb + 13) >= 0.5f32) { return() }
+  if(/std/gpu/buffer_load(matF32, mfb + 43) > 0.0f32) { return() }
+  if(/std/gpu/buffer_load(matF32, mfb + 4) >= 0.9f32 && /std/gpu/buffer_load(matF32, mfb + 10) < 0.2f32) { return() }
+
+  [f32] x0x{/std/gpu/buffer_load(primHitF32, 0 * numPixels + gid)}
+  [f32] x0y{/std/gpu/buffer_load(primHitF32, 1 * numPixels + gid)}
+  [f32] x0z{/std/gpu/buffer_load(primHitF32, 2 * numPixels + gid)}
+
+  // Compute receiver world normal (oriented toward camera).
+  [i32] tb{pPrim * 24}
+  [f32] e1x{/std/gpu/buffer_load(triF32, tb + 3) - /std/gpu/buffer_load(triF32, tb)}
+  [f32] e1y{/std/gpu/buffer_load(triF32, tb + 4) - /std/gpu/buffer_load(triF32, tb + 1)}
+  [f32] e1z{/std/gpu/buffer_load(triF32, tb + 5) - /std/gpu/buffer_load(triF32, tb + 2)}
+  [f32] e2x{/std/gpu/buffer_load(triF32, tb + 6) - /std/gpu/buffer_load(triF32, tb)}
+  [f32] e2y{/std/gpu/buffer_load(triF32, tb + 7) - /std/gpu/buffer_load(triF32, tb + 1)}
+  [f32] e2z{/std/gpu/buffer_load(triF32, tb + 8) - /std/gpu/buffer_load(triF32, tb + 2)}
+  [f32] lngx{e1y * e2z - e1z * e2y}; [f32] lngy{e1z * e2x - e1x * e2z}; [f32] lngz{e1x * e2y - e1y * e2x}
+  [i32] nb{pInst * 48 + 32}
+  [f32] wnx{/std/gpu/buffer_load(instF32, nb) * lngx + /std/gpu/buffer_load(instF32, nb + 1) * lngy + /std/gpu/buffer_load(instF32, nb + 2) * lngz}
+  [f32] wny{/std/gpu/buffer_load(instF32, nb + 4) * lngx + /std/gpu/buffer_load(instF32, nb + 5) * lngy + /std/gpu/buffer_load(instF32, nb + 6) * lngz}
+  [f32] wnz{/std/gpu/buffer_load(instF32, nb + 8) * lngx + /std/gpu/buffer_load(instF32, nb + 9) * lngy + /std/gpu/buffer_load(instF32, nb + 10) * lngz}
+  [f32] nInv{1.0f32 / /std/gpu/max(1.0e-10f32, sms_len3(wnx, wny, wnz))}
+  [f32 mut] n0x{wnx * nInv}; [f32 mut] n0y{wny * nInv}; [f32 mut] n0z{wnz * nInv}
+  [f32] toCamX{/std/gpu/buffer_load(cbF32, 0) - x0x}; [f32] toCamY{/std/gpu/buffer_load(cbF32, 1) - x0y}; [f32] toCamZ{/std/gpu/buffer_load(cbF32, 2) - x0z}
+  if(sms_dot3(n0x, n0y, n0z, toCamX, toCamY, toCamZ) < 0.0f32) { n0x = -n0x; n0y = -n0y; n0z = -n0z }
+
+  // RNG seeded per pixel & sample index.
+  [i32] py{gid / width}; [i32] px{gid - py * width}
+  [i32 mut] rng{gwf_seed_pixel(px, py, sampleIdx + 1, baseSeed + 5113)}
+  rng = gwf_rng_next(rng); [f32] uLam{gwf_rng_f32(rng)}
+  rng = gwf_rng_next(rng); [f32] uLt{gwf_rng_f32(rng)}
+  rng = gwf_rng_next(rng); [f32] uLu{gwf_rng_f32(rng)}
+  rng = gwf_rng_next(rng); [f32] uLv{gwf_rng_f32(rng)}
+  rng = gwf_rng_next(rng); [f32] uCa{gwf_rng_f32(rng)}
+  rng = gwf_rng_next(rng); [f32] uJ1{gwf_rng_f32(rng)}
+  rng = gwf_rng_next(rng); [f32] uJ2{gwf_rng_f32(rng)}
+
+  // Stratified hero wavelength in [380, 700] nm.
+  [f32] lam{380.0f32 + uLam * 320.0f32}
+
+  // Sample active area light point x2.
+  [i32] lIdx{/std/math/clamp(convert<i32>(uLt * convert<f32>(lightCount)), 0, lightCount - 1)}
+  [i32] lfb{lIdx * 20}
+  [f32] x2x{/std/gpu/buffer_load(lightF32, lfb) + /std/gpu/buffer_load(lightF32, lfb + 3) * uLu + /std/gpu/buffer_load(lightF32, lfb + 6) * uLv}
+  [f32] x2y{/std/gpu/buffer_load(lightF32, lfb + 1) + /std/gpu/buffer_load(lightF32, lfb + 4) * uLu + /std/gpu/buffer_load(lightF32, lfb + 7) * uLv}
+  [f32] x2z{/std/gpu/buffer_load(lightF32, lfb + 2) + /std/gpu/buffer_load(lightF32, lfb + 5) * uLu + /std/gpu/buffer_load(lightF32, lfb + 8) * uLv}
+  [f32] lnx{/std/gpu/buffer_load(lightF32, lfb + 9)}; [f32] lny{/std/gpu/buffer_load(lightF32, lfb + 10)}; [f32] lnz{/std/gpu/buffer_load(lightF32, lfb + 11)}
+  [f32] lArea{/std/gpu/buffer_load(lightF32, lfb + 12)}
+  [f32] lScale{/std/gpu/buffer_load(lightF32, lfb + 16)}
+
+  // Sample caster sphere proxy.
+  [i32] cIdx{/std/math/clamp(convert<i32>(uCa * convert<f32>(casterCount)), 0, casterCount - 1)}
+  [i32] cfb{cIdx * 8}
+  [f32] cx{/std/gpu/buffer_load(casterF32, cfb)}; [f32] cy{/std/gpu/buffer_load(casterF32, cfb + 1)}; [f32] cz{/std/gpu/buffer_load(casterF32, cfb + 2)}
+  [f32] cRad{/std/gpu/max(1.0e-3f32, /std/gpu/buffer_load(casterF32, cfb + 3))}
+  [f32] cIor{/std/gpu/buffer_load(casterF32, cfb + 4)}
+  [i32] cPre{convert<i32>(/std/gpu/buffer_load(casterF32, cfb + 5))}
+  [i32] isRef{if(/std/gpu/buffer_load(casterF32, cfb + 6) > 0.5f32) { 1 } else { 0 }}
+  [f32] etaLam{gwf_glass_ior(cPre, lam, cIor)}
+
+  // Seed initial x1 on the caster surface facing midpoint of x0 and x2 (with mild jitter).
+  [f32] mx{0.5f32 * (x0x + x2x) - cx}; [f32] my{0.5f32 * (x0y + x2y) - cy}; [f32] mz{0.5f32 * (x0z + x2z) - cz}
+  [f32] jx{(uJ1 - 0.5f32) * cRad * 0.6f32}; [f32] jz{(uJ2 - 0.5f32) * cRad * 0.6f32}
+  [f32 mut] sx{mx + jx}; [f32 mut] sy{my}; [f32 mut] sz{mz + jz}
+  if(isRef != 0) {
+    // Seed toward receiver x0 on exit hemisphere for refractive transmission.
+    sx = (x0x - cx) + jx; sy = (x0y - cy); sz = (x0z - cz) + jz
+  }
+  [f32] sInv{1.0f32 / /std/gpu/max(1.0e-8f32, sms_len3(sx, sy, sz))}
+  [f32 mut] n1x{sx * sInv}; [f32 mut] n1y{sy * sInv}; [f32 mut] n1z{sz * sInv}
+  [f32 mut] x1x{cx + n1x * cRad}; [f32 mut] x1y{cy + n1y * cRad}; [f32 mut] x1z{cz + n1z * cRad}
+
+  // Newton-Raphson manifold walk on tangent plane (tu, tv).
+  [f32] epsD{cRad * 1.0e-3f32}; [f32] invEps{1.0f32 / epsD}; [f32] maxStep{cRad * 0.45f32}
+  [f32 mut] resNorm{1.0e30f32}; [f32 mut] lastDet{0.0f32}; [i32 mut] ok{0}
+  [i32] maxIt{/std/math/max(1, smsMaxIterations)}
+  for([i32 mut] it{0}; it < maxIt; ++it) {
+    if(ok == 0) {
+      [f32] c0{sms_constraint_comp(x1x, x1y, x1z, n1x, n1y, n1z, x0x, x0y, x0z, x2x, x2y, x2z, etaLam, isRef, 0)}
+      [f32] c1{sms_constraint_comp(x1x, x1y, x1z, n1x, n1y, n1z, x0x, x0y, x0z, x2x, x2y, x2z, etaLam, isRef, 1)}
+      resNorm = sms_len3(c0, c1, 0.0f32)
+      if(resNorm < 1.0e-3f32) {
+        ok = 1
+      } else {
+        [f32] tux{sms_onb_ux(n1x, n1y, n1z)}; [f32] tuy{sms_onb_uy(n1x, n1y, n1z)}; [f32] tuz{sms_onb_uz(n1x, n1y, n1z)}
+        [f32] tvx{sms_onb_vx(n1x, n1y, n1z)}; [f32] tvy{sms_onb_vy(n1x, n1y, n1z)}; [f32] tvz{sms_onb_vz(n1x, n1y, n1z)}
+        [f32] pux{x1x + tux * epsD - cx}; [f32] puy{x1y + tuy * epsD - cy}; [f32] puz{x1z + tuz * epsD - cz}
+        [f32] ipu{1.0f32 / /std/gpu/max(1.0e-8f32, sms_len3(pux, puy, puz))}
+        [f32] nux{pux * ipu}; [f32] nuy{puy * ipu}; [f32] nuz{puz * ipu}
+        [f32] cu0{sms_constraint_comp(cx + nux * cRad, cy + nuy * cRad, cz + nuz * cRad, nux, nuy, nuz, x0x, x0y, x0z, x2x, x2y, x2z, etaLam, isRef, 0)}
+        [f32] cu1{sms_constraint_comp(cx + nux * cRad, cy + nuy * cRad, cz + nuz * cRad, nux, nuy, nuz, x0x, x0y, x0z, x2x, x2y, x2z, etaLam, isRef, 1)}
+        [f32] pvx{x1x + tvx * epsD - cx}; [f32] pvy{x1y + tvy * epsD - cy}; [f32] pvz{x1z + tvz * epsD - cz}
+        [f32] ipv{1.0f32 / /std/gpu/max(1.0e-8f32, sms_len3(pvx, pvy, pvz))}
+        [f32] nvx{pvx * ipv}; [f32] nvy{pvy * ipv}; [f32] nvz{pvz * ipv}
+        [f32] cv0{sms_constraint_comp(cx + nvx * cRad, cy + nvy * cRad, cz + nvz * cRad, nvx, nvy, nvz, x0x, x0y, x0z, x2x, x2y, x2z, etaLam, isRef, 0)}
+        [f32] cv1{sms_constraint_comp(cx + nvx * cRad, cy + nvy * cRad, cz + nvz * cRad, nvx, nvy, nvz, x0x, x0y, x0z, x2x, x2y, x2z, etaLam, isRef, 1)}
+        [f32] j00{(cu0 - c0) * invEps}; [f32] j01{(cv0 - c0) * invEps}
+        [f32] j10{(cu1 - c1) * invEps}; [f32] j11{(cv1 - c1) * invEps}
+        [f32] det{j00 * j11 - j01 * j10}
+        lastDet = det
+        if(/std/gpu/abs(det) < 1.0e-8f32) {
+          it = maxIt
+        } else {
+          [f32] invDet{1.0f32 / det}
+          [f32 mut] du{-(j11 * c0 - j01 * c1) * invDet}
+          [f32 mut] dv{-(-j10 * c0 + j00 * c1) * invDet}
+          [f32] sLen{sms_len3(du, dv, 0.0f32)}
+          if(sLen > maxStep) { [f32] sc{maxStep / sLen}; du = du * sc; dv = dv * sc }
+          [f32 mut] alpha{1.0f32}; [i32 mut] acc{0}
+          for([i32 mut] ls{0}; ls < 4; ++ls) {
+            if(acc == 0) {
+              [f32] tx{x1x + (tux * du + tvx * dv) * alpha - cx}
+              [f32] ty{x1y + (tuy * du + tvy * dv) * alpha - cy}
+              [f32] tz{x1z + (tuz * du + tvz * dv) * alpha - cz}
+              [f32] invT{1.0f32 / /std/gpu/max(1.0e-8f32, sms_len3(tx, ty, tz))}
+              [f32] tnx{tx * invT}; [f32] tny{ty * invT}; [f32] tnz{tz * invT}
+              [f32] nxx{cx + tnx * cRad}; [f32] nxy{cy + tny * cRad}; [f32] nxz{cz + tnz * cRad}
+              [f32] tc0{sms_constraint_comp(nxx, nxy, nxz, tnx, tny, tnz, x0x, x0y, x0z, x2x, x2y, x2z, etaLam, isRef, 0)}
+              [f32] tc1{sms_constraint_comp(nxx, nxy, nxz, tnx, tny, tnz, x0x, x0y, x0z, x2x, x2y, x2z, etaLam, isRef, 1)}
+              [f32] tRes{sms_len3(tc0, tc1, 0.0f32)}
+              if(tRes < resNorm || ls == 3) {
+                x1x = nxx; x1y = nxy; x1z = nxz
+                n1x = tnx; n1y = tny; n1z = tnz
+                resNorm = tRes; acc = 1
+                if(tRes < 1.0e-3f32) { ok = 1 }
+              } else {
+                alpha = alpha * 0.5f32
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  if(ok == 0 || /std/gpu/abs(lastDet) < 1.0e-6f32) { return() }
+
+  // Geometric terms & Fresnel evaluation.
+  [f32] d01x{x1x - x0x}; [f32] d01y{x1y - x0y}; [f32] d01z{x1z - x0z}
+  [f32] d01{sms_len3(d01x, d01y, d01z)}
+  [f32] d12x{x2x - x1x}; [f32] d12y{x2y - x1y}; [f32] d12z{x2z - x1z}
+  [f32] d12{sms_len3(d12x, d12y, d12z)}
+  if(d01 < 1.0e-3f32 || d12 < 1.0e-3f32) { return() }
+  [f32] w01x{d01x / d01}; [f32] w01y{d01y / d01}; [f32] w01z{d01z / d01}
+  [f32] w12x{d12x / d12}; [f32] w12y{d12y / d12}; [f32] w12z{d12z / d12}
+
+  [f32] cos0{sms_dot3(n0x, n0y, n0z, w01x, w01y, w01z)}
+  if(cos0 <= 1.0e-3f32) { return() }
+  [f32] cos2{/std/gpu/abs(sms_dot3(lnx, lny, lnz, -w12x, -w12y, -w12z))}
+  if(cos2 <= 1.0e-3f32) { return() }
+
+  [f32] cosI{/std/gpu/abs(sms_dot3(n1x, n1y, n1z, w12x, w12y, w12z))}
+  [f32] fr{if(isRef != 0) { 1.0f32 - gwf_fresnel_diel(cosI, etaLam) } else { gwf_fresnel_diel(cosI, etaLam) }}
+  if(fr <= 1.0e-4f32) { return() }
+
+  // Receiver diffuse albedo at hero wavelength lam.
+  [f32] baseW{/std/gpu/buffer_load(matF32, mfb)}
+  [f32 mut] alb{gwf_jh(/std/gpu/buffer_load(matF32, mfb + 31), /std/gpu/buffer_load(matF32, mfb + 32), /std/gpu/buffer_load(matF32, mfb + 33), lam) * baseW}
+  [f32] tType{convert<f32>(/std/gpu/buffer_load(matI32, mib))}
+  if(tType > 0.5f32) {
+    [f32] chk{gwf_checker(x0x, x0z, 0.0f32, 0.0f32, /std/gpu/buffer_load(matF32, mfb + 24), /std/gpu/buffer_load(matI32, mib + 1))}
+    if(chk > 0.5f32) {
+      alb = gwf_jh(/std/gpu/buffer_load(matF32, mfb + 34), /std/gpu/buffer_load(matF32, mfb + 35), /std/gpu/buffer_load(matF32, mfb + 36), lam) * baseW
+    }
+  }
+
+  // Emitter spectral radiance at lam.
+  [f32] dPos{(lam - 360.0f32) * 0.2f32}; [i32] di0{/std/math/clamp(convert<i32>(dPos), 0, 93)}; [f32] dt{dPos - convert<f32>(di0)}
+  [f32] d65{if(lam >= 360.0f32 && lam <= 830.0f32) { /std/gpu/buffer_load(globalsF32, 30 + di0) * (1.0f32 - dt) + /std/gpu/buffer_load(globalsF32, 31 + di0) * dt } else { 0.0f32 }}
+  [f32] emitL{gwf_jh(/std/gpu/buffer_load(lightF32, lfb + 13), /std/gpu/buffer_load(lightF32, lfb + 14), /std/gpu/buffer_load(lightF32, lfb + 15), lam) * d65 * lScale}
+
+  // Clamped inverse Jacobian / generalized geometric factor for caustic cusp stability.
+  [f32] invJac{1.0f32 / /std/gpu/max(0.08f32, /std/gpu/abs(lastDet))}
+  [f32] geom{cos0 * cos2 / /std/gpu/max(0.05f32, d01 * d01 + d12 * d12)}
+  // Multiply by pdf^-1 = lightCount * casterCount * 320 nm * lArea (scaled conservatively).
+  [f32] specVal{gwf_clamp_spec(emitL * (alb * gwf_inv_pi()) * fr * geom * invJac * lArea * convert<f32>(lightCount * casterCount) * 0.12f32, 6.0f32)}
+  if(specVal <= 1.0e-5f32) { return() }
+
+  // Store visibility shadow rays: A = x0 -> x1, B = x1 -> x2.
+  /std/gpu/buffer_store(rayAF32, 0 * numPixels + gid, x0x + n0x * 2.0e-3f32); /std/gpu/buffer_store(rayAF32, 1 * numPixels + gid, x0y + n0y * 2.0e-3f32); /std/gpu/buffer_store(rayAF32, 2 * numPixels + gid, x0z + n0z * 2.0e-3f32)
+  /std/gpu/buffer_store(rayAF32, 3 * numPixels + gid, w01x); /std/gpu/buffer_store(rayAF32, 4 * numPixels + gid, w01y); /std/gpu/buffer_store(rayAF32, 5 * numPixels + gid, w01z)
+  /std/gpu/buffer_store(rayAF32, 6 * numPixels + gid, /std/gpu/max(0.0f32, d01 - 2.0e-2f32))
+
+  [f32] offB{if(isRef != 0) { cRad * 0.03f32 } else { 2.0e-3f32 }}
+  /std/gpu/buffer_store(rayBF32, 0 * numPixels + gid, x1x + w12x * offB); /std/gpu/buffer_store(rayBF32, 1 * numPixels + gid, x1y + w12y * offB); /std/gpu/buffer_store(rayBF32, 2 * numPixels + gid, x1z + w12z * offB)
+  /std/gpu/buffer_store(rayBF32, 3 * numPixels + gid, w12x); /std/gpu/buffer_store(rayBF32, 4 * numPixels + gid, w12y); /std/gpu/buffer_store(rayBF32, 5 * numPixels + gid, w12z)
+  /std/gpu/buffer_store(rayBF32, 6 * numPixels + gid, /std/gpu/max(0.0f32, d12 - offB - 2.0e-2f32))
+
+  /std/gpu/buffer_store(candF32, 0 * numPixels + gid, 1.0f32)
+  /std/gpu/buffer_store(candF32, 1 * numPixels + gid, lam)
+  /std/gpu/buffer_store(candF32, 2 * numPixels + gid, specVal)
+  /std/gpu/buffer_store(candF32, 3 * numPixels + gid, convert<f32>(isRef))
+}
+
+// Verify CWBVH visibility for candidate SMS paths & accumulate linear ACEScg into film.
+[compute workgroup_size(64, 1, 1)]
+/gpu_sms_accumulate(
+  [Buffer<f32>] globalsF32, [Buffer<f32>] cbF32,
+  [Buffer<f32>] candF32, [Buffer<f32>] hitAF32, [Buffer<f32>] hitBF32,
+  [Buffer<f32>] outR, [Buffer<f32>] outG, [Buffer<f32>] outB, [Buffer<i32>] outHits,
+  [i32] numPixels, [f32] invSamples
+) {
+  [i32] gid{/std/gpu/global_id_x()}
+  if(gid >= numPixels) { return() }
+  if(/std/gpu/buffer_load(candF32, 0 * numPixels + gid) < 0.5f32) { return() }
+
+  // Require unoccluded x0 <-> x1 segment.
+  [i32] instA{convert<i32>(/std/gpu/buffer_load(hitAF32, 4 * numPixels + gid))}
+  if(instA >= 0) { return() }
+  // For reflective casters require unoccluded x1 <-> x2 segment.
+  [f32] isRef{/std/gpu/buffer_load(candF32, 3 * numPixels + gid)}
+  [i32] instB{convert<i32>(/std/gpu/buffer_load(hitBF32, 4 * numPixels + gid))}
+  if(isRef < 0.5f32 && instB >= 0) { return() }
+
+  [f32] lam{/std/gpu/buffer_load(candF32, 1 * numPixels + gid)}
+  [f32] sc{/std/gpu/buffer_load(candF32, 2 * numPixels + gid) * /std/gpu/buffer_load(cbF32, 15) * invSamples}
+  [f32] p{(lam - 360.0f32) * 0.2f32}; [i32] i0{/std/math/clamp(convert<i32>(p), 0, 93)}; [f32] t{p - convert<f32>(i0)}
+  [f32] xV{(/std/gpu/buffer_load(globalsF32, 125 + i0 * 3) * (1.0f32 - t) + /std/gpu/buffer_load(globalsF32, 128 + i0 * 3) * t) * sc}
+  [f32] yV{(/std/gpu/buffer_load(globalsF32, 126 + i0 * 3) * (1.0f32 - t) + /std/gpu/buffer_load(globalsF32, 129 + i0 * 3) * t) * sc}
+  [f32] zV{(/std/gpu/buffer_load(globalsF32, 127 + i0 * 3) * (1.0f32 - t) + /std/gpu/buffer_load(globalsF32, 130 + i0 * 3) * t) * sc}
+  [f32] acR{/std/gpu/max(0.0f32,  1.6410234f32 * xV - 0.3248033f32 * yV - 0.2364247f32 * zV)}
+  [f32] acG{/std/gpu/max(0.0f32, -0.6636629f32 * xV + 1.6153316f32 * yV + 0.0167563f32 * zV)}
+  [f32] acB{/std/gpu/max(0.0f32,  0.0117219f32 * xV - 0.0082844f32 * yV + 0.9883949f32 * zV)}
+
+  /std/gpu/buffer_store(outR, gid, /std/gpu/buffer_load(outR, gid) + acR)
+  /std/gpu/buffer_store(outG, gid, /std/gpu/buffer_load(outG, gid) + acG)
+  /std/gpu/buffer_store(outB, gid, /std/gpu/buffer_load(outB, gid) + acB)
+  /std/gpu/atomic_add_i32(outHits, 0, 1)
+}
+
+// ---------------------------------------------------------------------------
+// Host Caster Extraction & GPU Dispatch
+// ---------------------------------------------------------------------------
+
+// Extracts bounding spheres for refractive glass and smooth specular metal casters.
+// Flat stride 8: cx, cy, cz, radius, fallbackIor, glassPreset, isRefractive, matId.
+[public return<vector<f32>> effects(heap_alloc)]
+sms_extract_casters([RenderScene] sc) {
+  [vector<f32> mut] out{vector<f32>()}
+  [i32] blasCount{sc.tlas.blases.count()}
+  [i32] matCount{sc.materials.count()}
+  if(blasCount <= 0 || matCount <= 0) { return(out) }
+
+  for([i32 mut] mId{0}; mId < matCount; ++mId) {
+    [OpenPbrMaterial] mat{sc.materials[mId]}
+    [bool] isMetaGlass{if(mId < sc.matMeta.count()) { sc.matMeta[mId].isGlass } else { false }}
+    [bool] isRefr{isMetaGlass || mat.transmissionWeight >= 0.5f32}
+    [bool] isSpec{mat.baseMetalness >= 0.75f32 && mat.specularRoughness <= 0.18f32}
+    if(isRefr || isSpec) {
+      [f32 mut] mnX{1.0e20f32}; [f32 mut] mnY{1.0e20f32}; [f32 mut] mnZ{1.0e20f32}
+      [f32 mut] mxX{-1.0e20f32}; [f32 mut] mxY{-1.0e20f32}; [f32 mut] mxZ{-1.0e20f32}
+      [bool mut] found{false}
+      for([i32 mut] i{0}; i < sc.tlas.instances.count(); ++i) {
+        [TlasInstance] inst{sc.tlas.instances[i]}
+        [i32] bi{if(inst.blasIndex >= 0 && inst.blasIndex < blasCount) { inst.blasIndex } else { 0 }}
+        [CwbvhBlas] blas{sc.tlas.blases[bi]}
+        [Mat4] o2w{inst.objectToWorld}
+        for([i32 mut] ti{0}; ti < blas.tris.count(); ++ti) {
+          [RenderTri] tri{blas.tris[ti]}
+          if(tri.materialId == mId) {
+            found = true
+            [f32] x0{o2w.m00 * tri.v0.x + o2w.m01 * tri.v0.y + o2w.m02 * tri.v0.z + o2w.m03}
+            [f32] y0{o2w.m10 * tri.v0.x + o2w.m11 * tri.v0.y + o2w.m12 * tri.v0.z + o2w.m13}
+            [f32] z0{o2w.m20 * tri.v0.x + o2w.m21 * tri.v0.y + o2w.m22 * tri.v0.z + o2w.m23}
+            [f32] x1{o2w.m00 * tri.v1.x + o2w.m01 * tri.v1.y + o2w.m02 * tri.v1.z + o2w.m03}
+            [f32] y1{o2w.m10 * tri.v1.x + o2w.m11 * tri.v1.y + o2w.m12 * tri.v1.z + o2w.m13}
+            [f32] z1{o2w.m20 * tri.v1.x + o2w.m21 * tri.v1.y + o2w.m22 * tri.v1.z + o2w.m23}
+            [f32] x2{o2w.m00 * tri.v2.x + o2w.m01 * tri.v2.y + o2w.m02 * tri.v2.z + o2w.m03}
+            [f32] y2{o2w.m10 * tri.v2.x + o2w.m11 * tri.v2.y + o2w.m12 * tri.v2.z + o2w.m23}
+            [f32] z2{o2w.m20 * tri.v2.x + o2w.m21 * tri.v2.y + o2w.m22 * tri.v2.z + o2w.m23}
+            mnX = /std/math/min(mnX, /std/math/min(x0, /std/math/min(x1, x2)))
+            mnY = /std/math/min(mnY, /std/math/min(y0, /std/math/min(y1, y2)))
+            mnZ = /std/math/min(mnZ, /std/math/min(z0, /std/math/min(z1, z2)))
+            mxX = /std/math/max(mxX, /std/math/max(x0, /std/math/max(x1, x2)))
+            mxY = /std/math/max(mxY, /std/math/max(y0, /std/math/max(y1, y2)))
+            mxZ = /std/math/max(mxZ, /std/math/max(z0, /std/math/max(z1, z2)))
+          }
+        }
+      }
+      if(found) {
+        [f32] dx{mxX - mnX}; [f32] dy{mxY - mnY}; [f32] dz{mxZ - mnZ}
+        [f32] rad{/std/math/max(0.05f32, 0.5f32 * /std/math/max(dx, /std/math/max(dy, dz)))}
+        [i32] preId{if(mId < sc.matMeta.count() && sc.matMeta[mId].useGlassPreset) { gpu_glass_preset_id(sc.matMeta[mId].glassPreset) } else { -1 }}
+        out.push(0.5f32 * (mnX + mxX)); out.push(0.5f32 * (mnY + mxY)); out.push(0.5f32 * (mnZ + mxZ)); out.push(rad)
+        out.push(/std/math/max(1.0f32, mat.specularIor)); out.push(convert<f32>(preId)); out.push(if(isRefr) { 1.0f32 } else { 0.0f32 }); out.push(convert<f32>(mId))
+      }
+    }
+  }
+  return(out)
+}
+
+[public return<CausticAccum> effects(heap_alloc, gpu_dispatch)]
+trace_sms_caustics_to_accum_gpu(
+  [RenderScene] sc, [GpuScene] gpuSc, [RenderConfig] cfg, [RenderFilm] film
+) {
+  [i32] w{film.width}; [i32] h{film.height}; [i32] numPixels{w * h}
+  [CausticAccum mut] acc{caustic_accum_new(w, h)}
+  if(numPixels <= 0 || gpuSc.lightCount <= 0 || gpuSc.tlasNodeCount <= 0) { return(acc) }
+
+  [vector<f32>] castersV{sms_extract_casters(sc)}
+  [i32] casterCount{castersV.count() / 8}
+  if(casterCount <= 0) { return(acc) }
+
+  [i32] seedI32{convert<i32>(cfg.baseSeed - (cfg.baseSeed / 2147483646u64) * 2147483646u64)}
+  [i32] smsSamples{/std/math/clamp(cfg.spp, 1, 16)}
+  [f32] invSamples{1.0f32 / convert<f32>(smsSamples)}
+  [i32] maxIt{/std/math/clamp(cfg.smsMaxIterations, 1, 32)}
+
+  [Vec3] fwd{vec3_normalize(sc.camera.target.sub(sc.camera.eye))}
+  [Vec3] right{vec3_normalize(fwd.cross(sc.camera.up))}
+  [Vec3] up{vec3_normalize(right.cross(fwd))}
+  [f32] halfH{/std/math/tan(sc.camera.fovYDeg * 0.5f32 * 0.0174532925f32)}
+  [f32] halfW{halfH * sc.camera.aspect}
+  [f32] invSA{convert<f32>(numPixels) / (4.0f32 * halfW * halfH)}
+
+  [vector<f32> mut] cbV{vector<f32>()}
+  cbV.push(sc.camera.eye.x); cbV.push(sc.camera.eye.y); cbV.push(sc.camera.eye.z)
+  cbV.push(fwd.x); cbV.push(fwd.y); cbV.push(fwd.z)
+  cbV.push(right.x); cbV.push(right.y); cbV.push(right.z)
+  cbV.push(up.x); cbV.push(up.y); cbV.push(up.z)
+  cbV.push(halfW); cbV.push(halfH); cbV.push(invSA); cbV.push(sc.invD65NormY)
+
+  [vector<f32>] nfV{gpuSc.nodeF32}; [vector<i32>] niV{gpuSc.nodeI32}; [vector<i32>] biV{gpuSc.bvhIndexI32}
+  [vector<f32>] ifV{gpuSc.instF32}; [vector<i32>] iiV{gpuSc.instI32}
+  [vector<f32>] tfV{gpuSc.triF32}; [vector<i32>] tiV{gpuSc.triI32}
+  [vector<f32>] mfV{gpuSc.matF32}; [vector<i32>] miV{gpuSc.matI32}
+  [vector<f32>] lfV{gpuSc.lightF32}; [vector<f32>] gfV{gpuSc.globalsF32}
+
+  [Buffer<f32>] nodeF32{/std/gpu/upload(nfV)}; [Buffer<i32>] nodeI32{/std/gpu/upload(niV)}; [Buffer<i32>] bvhIndexI32{/std/gpu/upload(biV)}
+  [Buffer<f32>] instF32{/std/gpu/upload(ifV)}; [Buffer<i32>] instI32{/std/gpu/upload(iiV)}
+  [Buffer<f32>] triF32{/std/gpu/upload(tfV)}; [Buffer<i32>] triI32{/std/gpu/upload(tiV)}
+  [Buffer<f32>] matF32{/std/gpu/upload(mfV)}; [Buffer<i32>] matI32{/std/gpu/upload(miV)}
+  [Buffer<f32>] lightF32{/std/gpu/upload(lfV)}; [Buffer<f32>] globalsF32{/std/gpu/upload(gfV)}
+  [Buffer<f32>] cbF32{/std/gpu/upload(cbV)}; [Buffer<f32>] casterF32{/std/gpu/upload(castersV)}
+
+  [Buffer<f32>] rayF32{/std/gpu/buffer<f32>(7 * numPixels)}
+  [Buffer<f32>] primHitF32{/std/gpu/buffer<f32>(6 * numPixels)}
+  [Buffer<f32>] rayAF32{/std/gpu/buffer<f32>(7 * numPixels)}
+  [Buffer<f32>] rayBF32{/std/gpu/buffer<f32>(7 * numPixels)}
+  [Buffer<f32>] hitAF32{/std/gpu/buffer<f32>(6 * numPixels)}
+  [Buffer<f32>] hitBF32{/std/gpu/buffer<f32>(6 * numPixels)}
+  [Buffer<f32>] candF32{/std/gpu/buffer<f32>(4 * numPixels)}
+  [Buffer<i32>] bvhStackIdx{/std/gpu/buffer<i32>(32 * numPixels)}
+  [Buffer<f32>] bvhStackT{/std/gpu/buffer<f32>(32 * numPixels)}
+  [Buffer<f32>] outR{/std/gpu/buffer<f32>(numPixels)}
+  [Buffer<f32>] outG{/std/gpu/buffer<f32>(numPixels)}
+  [Buffer<f32>] outB{/std/gpu/buffer<f32>(numPixels)}
+  [Buffer<i32>] outHits{/std/gpu/buffer<i32>(1)}
+
+  // 1. Primary camera ray hit discovery through CWBVH.
+  /std/gpu/dispatch(/gpu_sms_gen_primary, numPixels, 1, 1, cbF32, rayF32, w, h)
+  /std/gpu/dispatch(/gpu_sms_cwbvh_closest, numPixels, 1, 1,
+    nodeF32, nodeI32, bvhIndexI32, instF32, instI32, triF32,
+    rayF32, primHitF32, bvhStackIdx, bvhStackT, numPixels, gpuSc.tlasNodeCount)
+
+  // 2. Stratified SMS Newton-Raphson manifold walk + CWBVH visibility + accumulation.
+  for([i32 mut] s{0}; s < smsSamples; ++s) {
+    /std/gpu/dispatch(/gpu_sms_pass, numPixels, 1, 1,
+      globalsF32, cbF32, instF32, triF32, triI32, matF32, matI32,
+      lightF32, casterF32, primHitF32, rayAF32, rayBF32, candF32,
+      numPixels, w, gpuSc.matCount, gpuSc.lightCount, casterCount,
+      maxIt, s, seedI32)
+    /std/gpu/dispatch(/gpu_sms_cwbvh_closest, numPixels, 1, 1,
+      nodeF32, nodeI32, bvhIndexI32, instF32, instI32, triF32,
+      rayAF32, hitAF32, bvhStackIdx, bvhStackT, numPixels, gpuSc.tlasNodeCount)
+    /std/gpu/dispatch(/gpu_sms_cwbvh_closest, numPixels, 1, 1,
+      nodeF32, nodeI32, bvhIndexI32, instF32, instI32, triF32,
+      rayBF32, hitBF32, bvhStackIdx, bvhStackT, numPixels, gpuSc.tlasNodeCount)
+    /std/gpu/dispatch(/gpu_sms_accumulate, numPixels, 1, 1,
+      globalsF32, cbF32, candF32, hitAF32, hitBF32,
+      outR, outG, outB, outHits, numPixels, invSamples)
+  }
+
+  [vector<f32>] rV{/std/gpu/readback_vector(outR)}
+  [vector<f32>] gV{/std/gpu/readback_vector(outG)}
+  [vector<f32>] bV{/std/gpu/readback_vector(outB)}
+  [vector<i32>] hV{/std/gpu/readback_vector(outHits)}
+  for([i32 mut] i{0}; i < numPixels; ++i) {
+    acc.r[i] = rV[i]
+    acc.g[i] = gV[i]
+    acc.b[i] = bV[i]
+  }
+  acc.hits = hV[0]
+  return(acc)
+}
+
+[public return<i32> effects(heap_alloc, gpu_dispatch)]
+apply_sms_caustics_gpu(
+  [RenderScene] sc, [GpuScene] gpuSc, [RenderConfig] cfg, [RenderFilm mut] film
+) {
+  if(!cfg.enableSms) { return(0) }
+  [CausticAccum] acc{trace_sms_caustics_to_accum_gpu(sc, gpuSc, cfg, film)}
+  caustic_accum_merge_into_film(film, acc)
+  return(acc.hits)
+}
