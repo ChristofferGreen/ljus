@@ -19,6 +19,7 @@ import<"../render/gpu_wavefront.prime">
 import<"../render/gpu_caustics.prime">
 import<"../render/gpu_denoiser.prime">
 import<"../render/gpu_tonemap.prime">
+import<"../render/postfx.prime">
 import<"./studio_state.prime">
 
 [public struct]
@@ -174,7 +175,16 @@ studio_render_hq_to_path([RenderScene] sc, [StudioPrefs] prefs, [i32] width, [i3
     for([i32 mut] i{0}; i < exrI32.count(); ++i) { exrBytes.push(convert<u8>(exrI32[i])) }
     rc = sio_write_u8_file(outPath, exrBytes)
   } else {
-    [vector<i32>] rgba{film_to_rgba8_bytes_gpu(film, prefs.exposure, true)}
+    [PostFxConfig] pfx{PostFxConfig{
+      [tonemapper] prefs.tonemapper,
+      [exposureEv] prefs.exposure,
+      [whiteBalanceK] prefs.whiteBalanceK,
+      [bloomStrength] prefs.bloomStrength,
+      [bloomThreshold] prefs.bloomThreshold,
+      [bloomRadius] 6,
+      [denoiseStrength] if(prefs.denoise) { prefs.denoiseStrength } else { 0.0f32 }
+    }}
+    [vector<i32>] rgba{postfx_resolve_film_pair_rgba8_i32(film, film, false, 0, pfx)}
     [vector<u8>] pngBytes{encode_png_rgba_as_rgb(rgba, w, h)}
     rc = sio_write_u8_file(outPath, pngBytes)
   }

@@ -90,7 +90,15 @@ StudioAction() {
   matThinFilmDec,
   matThinFilmInc,
   matEmitDec,
-  matEmitInc
+  matEmitInc,
+
+  tonemapCycle,
+  wbDec,
+  wbInc,
+  bloomDec,
+  bloomInc,
+  denoiseStrDec,
+  denoiseStrInc
 }
 
 [public return<i32> effects(none)]
@@ -163,6 +171,13 @@ studio_action_code([StudioAction] a) {
   if(a == StudioAction.matThinFilmInc) { return(94) }
   if(a == StudioAction.matEmitDec) { return(95) }
   if(a == StudioAction.matEmitInc) { return(96) }
+  if(a == StudioAction.tonemapCycle) { return(100) }
+  if(a == StudioAction.wbDec) { return(101) }
+  if(a == StudioAction.wbInc) { return(102) }
+  if(a == StudioAction.bloomDec) { return(103) }
+  if(a == StudioAction.bloomInc) { return(104) }
+  if(a == StudioAction.denoiseStrDec) { return(105) }
+  if(a == StudioAction.denoiseStrInc) { return(106) }
   return(0)
 }
 
@@ -236,6 +251,13 @@ studio_action_from_code([i32] code) {
   if(code == 94) { return(StudioAction.matThinFilmInc) }
   if(code == 95) { return(StudioAction.matEmitDec) }
   if(code == 96) { return(StudioAction.matEmitInc) }
+  if(code == 100) { return(StudioAction.tonemapCycle) }
+  if(code == 101) { return(StudioAction.wbDec) }
+  if(code == 102) { return(StudioAction.wbInc) }
+  if(code == 103) { return(StudioAction.bloomDec) }
+  if(code == 104) { return(StudioAction.bloomInc) }
+  if(code == 105) { return(StudioAction.denoiseStrDec) }
+  if(code == 106) { return(StudioAction.denoiseStrInc) }
   return(StudioAction.none)
 }
 
@@ -263,6 +285,11 @@ StudioPrefs() {
   [public bool mut] caustics{true}
   [public bool mut] useStudioHdri{false}
   [public i32 mut] aovMode{0}
+  [public i32 mut] tonemapper{1}
+  [public f32 mut] whiteBalanceK{6500.0f32}
+  [public f32 mut] bloomStrength{0.08f32}
+  [public f32 mut] bloomThreshold{1.2f32}
+  [public f32 mut] denoiseStrength{1.0f32}
 }
 
 [public struct]

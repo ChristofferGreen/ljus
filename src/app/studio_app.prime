@@ -13,6 +13,7 @@ import<"../io/scene_helpers.prime">
 import<"../render/bvh_cwbvh.prime">
 import<"../render/gpu_env_dof.prime">
 import<"../render/integrator_wavefront.prime">
+import<"../render/postfx.prime">
 import<"../render/region_state.prime">
 import<"../render/showcases.prime">
 import<"./studio_state.prime">
@@ -395,6 +396,23 @@ LjusApp() {
     if(act == StudioAction.bouncesInc) { this.prefs.maxBounces = /std/math/min(16, this.prefs.maxBounces + 1); ljus_render_reset(this.renderCtrl, this.renderBuf); return() }
     if(act == StudioAction.toggleDenoise) { this.prefs.denoise = !this.prefs.denoise; ljus_render_retonemap(this.renderCtrl, this.renderBuf, this.prefs); return() }
     if(act == StudioAction.toggleCaustics) { this.prefs.caustics = !this.prefs.caustics; ljus_render_reset(this.renderCtrl, this.renderBuf); return() }
+
+    // Post-FX & Tone-Mapping Stack (instant re-resolve, never resets SPP accumulation!)
+    if(act == StudioAction.tonemapCycle) {
+      [i32] nextTm{this.prefs.tonemapper + 1}
+      if(nextTm >= 3) { this.prefs.tonemapper = 0 } else { this.prefs.tonemapper = nextTm }
+      ljus_render_retonemap(this.renderCtrl, this.renderBuf, this.prefs)
+      [String mut] tmMsg{stringFrom("Tonemapper: ")}
+      tmMsg.appendString(postfx_tonemapper_name(this.prefs.tonemapper))
+      this.statusMsg = tmMsg
+      return()
+    }
+    if(act == StudioAction.wbDec) { this.prefs.whiteBalanceK = /std/math/max(2500.0f32, this.prefs.whiteBalanceK - 500.0f32); ljus_render_retonemap(this.renderCtrl, this.renderBuf, this.prefs); return() }
+    if(act == StudioAction.wbInc) { this.prefs.whiteBalanceK = /std/math/min(12000.0f32, this.prefs.whiteBalanceK + 500.0f32); ljus_render_retonemap(this.renderCtrl, this.renderBuf, this.prefs); return() }
+    if(act == StudioAction.bloomDec) { this.prefs.bloomStrength = /std/math/max(0.0f32, this.prefs.bloomStrength - 0.05f32); ljus_render_retonemap(this.renderCtrl, this.renderBuf, this.prefs); return() }
+    if(act == StudioAction.bloomInc) { this.prefs.bloomStrength = /std/math/min(1.0f32, this.prefs.bloomStrength + 0.05f32); ljus_render_retonemap(this.renderCtrl, this.renderBuf, this.prefs); return() }
+    if(act == StudioAction.denoiseStrDec) { this.prefs.denoiseStrength = /std/math/max(0.0f32, this.prefs.denoiseStrength - 0.10f32); ljus_render_retonemap(this.renderCtrl, this.renderBuf, this.prefs); return() }
+    if(act == StudioAction.denoiseStrInc) { this.prefs.denoiseStrength = /std/math/min(1.0f32, this.prefs.denoiseStrength + 0.10f32); ljus_render_retonemap(this.renderCtrl, this.renderBuf, this.prefs); return() }
 
     // Live File-Watch Sync
     if(act == StudioAction.reloadWatchedScene) { this.reloadWatchedScene(); return() }

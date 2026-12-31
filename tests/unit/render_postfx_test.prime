@@ -1,0 +1,199 @@
+// Unit tests for pure-domain HDR Post-FX & Tone-Mapping Stack (src/render/postfx.prime).
+import /std/collections/*
+import /std/math/*
+import /std/text/*
+import<"../../src/math/mat4.prime">
+import<"../../src/io/scene_helpers.prime">
+import<"../../src/render/film_color.prime">
+import<"../../src/render/postfx.prime">
+
+[private return<bool> effects(none)]
+in_unit([f32] v) {
+  return(v >= 0.0f32 && v <= 1.0f32)
+}
+
+[test return<i32> effects(heap_alloc)]
+postfx_tonemappers_monotonic_and_bounded() {
+  [f32 mut] prevAces{-1.0f32}
+  [f32 mut] prevAgx{-1.0f32}
+  [f32 mut] prevNeutral{-1.0f32}
+
+  [vector<f32> mut] vals{vector<f32>()}
+  vals.push(0.0f32)
+  vals.push(0.02f32)
+  vals.push(0.18f32)
+  vals.push(0.5f32)
+  vals.push(1.0f32)
+  vals.push(2.0f32)
+  vals.push(8.0f32)
+  vals.push(32.0f32)
+
+  for([i32 mut] i{0}; i < vals.count(); ++i) {
+    [f32] x{vals[i]}
+    [Vec3] c{Vec3{x, x, x}}
+    [Vec3] a{postfx_tonemap_aces(c)}
+    [Vec3] g{postfx_tonemap_agx(c, false)}
+    [Vec3] n{postfx_tonemap_pbr_neutral(c)}
+
+    if(!(in_unit(a.x) && in_unit(a.y) && in_unit(a.z))) { return(1) }
+    if(!(in_unit(g.x) && in_unit(g.y) && in_unit(g.z))) { return(2) }
+    if(!(in_unit(n.x) && in_unit(n.y) && in_unit(n.z))) { return(3) }
+
+    if(a.x < prevAces) { return(4) }
+    if(g.x < prevAgx) { return(5) }
+    if(n.x < prevNeutral) { return(6) }
+
+    prevAces = a.x
+    prevAgx = g.x
+    prevNeutral = n.x
+  }
+
+  // Black maps strictly to (0, 0, 0) for all 3 tone mappers.
+  [Vec3] zA{postfx_tonemap_aces(Vec3{0.0f32, 0.0f32, 0.0f32})}
+  [Vec3] zG{postfx_tonemap_agx(Vec3{0.0f32, 0.0f32, 0.0f32}, false)}
+  [Vec3] zN{postfx_tonemap_pbr_neutral(Vec3{0.0f32, 0.0f32, 0.0f32})}
+  if(!(zA.x == 0.0f32 && zA.y == 0.0f32 && zA.z == 0.0f32)) { return(7) }
+  if(!(zG.x == 0.0f32 && zG.y == 0.0f32 && zG.z == 0.0f32)) { return(8) }
+  if(!(zN.x == 0.0f32 && zN.y == 0.0f32 && zN.z == 0.0f32)) { return(9) }
+
+  // Intense highlight should approach white (high brightness) without clipping > 1.
+  if(prevAces <= 0.9f32) { return(10) }
+  if(prevAgx <= 0.9f32) { return(11) }
+  if(prevNeutral <= 0.9f32) { return(12) }
+  return(0)
+}
+
+[test return<i32> effects(none)]
+postfx_agx_desaturates_and_pbr_neutral_preserves_low_chroma() {
+  // High-energy saturated red caustic: AgX smoothly desaturates toward white/peach.
+  [Vec3] hotRed{Vec3{10.0f32, 0.2f32, 0.1f32}}
+  [Vec3] agxHot{postfx_tonemap_agx(hotRed, false)}
+  if(!(agxHot.x > agxHot.y && agxHot.x > agxHot.z)) { return(1) }
+  // AgX should lift G and B substantially on intense red rather than pinning pure (1,0,0).
+  if(agxHot.y <= 0.45f32) { return(2) }
+  if(agxHot.z <= 0.40f32) { return(3) }
+
+  // Low-intensity material albedo under Khronos PBR Neutral stays in the linear toe.
+  [Vec3] lowMat{Vec3{0.5f32, 0.3f32, 0.2f32}}
+  [Vec3] neutralLow{postfx_tonemap_pbr_neutral(lowMat)}
+  // Compare against raw linear-minus-0.04 Fresnel offset -> sRGB OETF.
+  [f32] expR{1.055f32 * /std/math/pow(0.46f32, 1.0f32 / 2.4f32) - 0.055f32}
+  [f32] expG{1.055f32 * /std/math/pow(0.26f32, 1.0f32 / 2.4f32) - 0.055f32}
+  [f32] expB{1.055f32 * /std/math/pow(0.16f32, 1.0f32 / 2.4f32) - 0.055f32}
+  if(/std/math/abs(neutralLow.x - expR) >= 0.002f32) { return(4) }
+  if(/std/math/abs(neutralLow.y - expG) >= 0.002f32) { return(5) }
+  if(/std/math/abs(neutralLow.z - expB) >= 0.002f32) { return(6) }
+
+  // All 3 tone mappers produce distinct outputs on a bright highlight.
+  [Vec3] bright{Vec3{4.0f32, 0.4f32, 0.2f32}}
+  [Vec3] oAces{postfx_tonemap_rgb(bright, 0)}
+  [Vec3] oAgx{postfx_tonemap_rgb(bright, 1)}
+  [Vec3] oNeu{postfx_tonemap_rgb(bright, 2)}
+  if(/std/math/abs(oAces.y - oAgx.y) <= 0.02f32) { return(7) }
+  if(/std/math/abs(oAgx.y - oNeu.y) <= 0.02f32) { return(8) }
+  return(0)
+}
+
+[test return<i32> effects(none)]
+postfx_exposure_and_white_balance_shifts() {
+  [Vec3] wbNeutral{postfx_white_balance_gains(6500.0f32)}
+  if(/std/math/abs(wbNeutral.x - 1.0f32) >= 1.0e-4f32) { return(1) }
+  if(/std/math/abs(wbNeutral.y - 1.0f32) >= 1.0e-4f32) { return(2) }
+  if(/std/math/abs(wbNeutral.z - 1.0f32) >= 1.0e-4f32) { return(3) }
+
+  // Exposure +1.0 EV doubles linear radiance.
+  [Vec3] base{Vec3{0.25f32, 0.5f32, 0.1f32}}
+  [Vec3] plus1{postfx_apply_exposure_wb(base, 1.0f32, wbNeutral)}
+  if(/std/math/abs(plus1.x - 0.5f32) >= 1.0e-4f32) { return(4) }
+  if(/std/math/abs(plus1.y - 1.0f32) >= 1.0e-4f32) { return(5) }
+  if(/std/math/abs(plus1.z - 0.2f32) >= 1.0e-4f32) { return(6) }
+
+  // White balance shifts R/B monotonically across 4000K < 6500K < 9000K.
+  [Vec3] wb4000{postfx_white_balance_gains(4000.0f32)}
+  [Vec3] wb9000{postfx_white_balance_gains(9000.0f32)}
+  [f32] ratio4000{wb4000.x / wb4000.z}
+  [f32] ratio6500{wbNeutral.x / wbNeutral.z}
+  [f32] ratio9000{wb9000.x / wb9000.z}
+  if(ratio4000 >= ratio6500) { return(7) }
+  if(ratio6500 >= ratio9000) { return(8) }
+  return(0)
+}
+
+[test return<i32> effects(heap_alloc)]
+postfx_bloom_spreads_impulse_and_noop_at_zero() {
+  [i32] w{9}
+  [i32] h{9}
+  [i32] n{w * h}
+  [i32] center{4 * w + 4}
+
+  [vector<f32> mut] r0{vector<f32>()}
+  [vector<f32> mut] g0{vector<f32>()}
+  [vector<f32> mut] b0{vector<f32>()}
+  [vector<f32> mut] r1{vector<f32>()}
+  [vector<f32> mut] g1{vector<f32>()}
+  [vector<f32> mut] b1{vector<f32>()}
+  for([i32 mut] i{0}; i < n; ++i) {
+    [f32] v{if(i == center) { 10.0f32 } else { 0.0f32 }}
+    r0.push(v); g0.push(v); b0.push(v)
+    r1.push(v); g1.push(v); b1.push(v)
+  }
+
+  // Zero strength is an exact no-op.
+  postfx_apply_bloom_inplace(r0, g0, b0, w, h, 0.0f32, 1.0f32, 3)
+  if(r0[center - 1] != 0.0f32) { return(1) }
+  if(r0[center + 1] != 0.0f32) { return(2) }
+  if(r0[center] != 10.0f32) { return(3) }
+
+  // Positive strength spreads energy into dark neighbors.
+  postfx_apply_bloom_inplace(r1, g1, b1, w, h, 0.5f32, 1.0f32, 3)
+  if(r1[center - 1] <= 0.01f32) { return(4) }
+  if(r1[center + 1] <= 0.01f32) { return(5) }
+  if(r1[center - w] <= 0.01f32) { return(6) }
+  if(r1[center + w] <= 0.01f32) { return(7) }
+  if(r1[center] <= 10.0f32) { return(8) }
+  return(0)
+}
+
+[test return<i32> effects(heap_alloc)]
+postfx_denoise_strength_interpolates_raw_and_denoised() {
+  [RenderFilm mut] raw{film_new(2, 1)}
+  [RenderFilm mut] den{film_new(2, 1)}
+  // Pixel 0: raw = 1.0, denoised = 0.0
+  raw.weightSum[0] = 1.0f32; raw.rgbR[0] = 1.0f32; raw.rgbG[0] = 1.0f32; raw.rgbB[0] = 1.0f32
+  den.weightSum[0] = 1.0f32; den.rgbR[0] = 0.0f32; den.rgbG[0] = 0.0f32; den.rgbB[0] = 0.0f32
+  // Pixel 1: raw = 0.2, denoised = 0.2
+  raw.weightSum[1] = 1.0f32; raw.rgbR[1] = 0.2f32; raw.rgbG[1] = 0.2f32; raw.rgbB[1] = 0.2f32
+  den.weightSum[1] = 1.0f32; den.rgbR[1] = 0.2f32; den.rgbG[1] = 0.2f32; den.rgbB[1] = 0.2f32
+
+  [PostFxConfig mut] cfg{postfx_default_config()}
+  cfg.tonemapper = 2 // PBR Neutral
+
+  cfg.denoiseStrength = 0.0f32
+  [vector<i32>] pxRaw{postfx_resolve_film_pair_rgba8_i32(raw, den, true, 0, cfg)}
+  cfg.denoiseStrength = 0.5f32
+  [vector<i32>] pxHalf{postfx_resolve_film_pair_rgba8_i32(raw, den, true, 0, cfg)}
+  cfg.denoiseStrength = 1.0f32
+  [vector<i32>] pxDen{postfx_resolve_film_pair_rgba8_i32(raw, den, true, 0, cfg)}
+
+  if(pxDen[0] != 0) { return(1) }
+  if(pxRaw[0] <= pxHalf[0]) { return(2) }
+  if(pxHalf[0] <= pxDen[0]) { return(3) }
+
+  // Pure-VM wrapper returns valid RGBA8 u8 buffer of size w * h * 4.
+  [vector<u8>] u8Out{postfx_resolve_film_rgba8(raw, 0, cfg, true)}
+  if(u8Out.count() != 8) { return(4) }
+  if(u8Out[3] != 255u8) { return(5) }
+  return(0)
+}
+
+[test return<i32> effects(heap_alloc)]
+postfx_tonemapper_name_parsing() {
+  if(postfx_tonemapper_from_name("aces", 1) != 0) { return(1) }
+  if(postfx_tonemapper_from_name("agx", 0) != 1) { return(2) }
+  if(postfx_tonemapper_from_name("pbr-neutral", 0) != 2) { return(3) }
+  if(postfx_tonemapper_from_name("unknown", 1) != 1) { return(4) }
+  if(!ljus_str_eq(postfx_tonemapper_name(0).view(), "ACES")) { return(5) }
+  if(!ljus_str_eq(postfx_tonemapper_name(1).view(), "AgX")) { return(6) }
+  if(!ljus_str_eq(postfx_tonemapper_name(2).view(), "PBR Neutral")) { return(7) }
+  return(0)
+}

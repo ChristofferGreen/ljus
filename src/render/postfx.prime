@@ -1,0 +1,491 @@
+// Pure-domain HDR Post-FX & Tone-Mapping Stack for Ljus.
+// Zero /std/ui/* or FFI imports — runs directly on the PrimeStruct VM.
+// Features:
+//   - Exposure EV scaling (2^exposureEv)
+//   - White Balance chromatic adaptation (Planckian locus -> Bradford D65)
+//   - Tunable Denoiser Strength blending (raw HDR <-> denoised HDR)
+//   - Separable Gaussian Glare / Bloom on bright highlights & caustics
+//   - Tone mappers: ACES Filmic, AgX (Troy Sobotka), Khronos PBR Neutral
+import /std/collections/*
+import /std/math/*
+import /std/text/*
+import /std/text/view/*
+import<"../math/mat4.prime">
+import<"../io/scene_helpers.prime">
+import<"./film_color.prime">
+import<"./film_aov.prime">
+import<"./denoiser.prime">
+
+[public struct]
+PostFxConfig() {
+  // 0 = ACES Filmic, 1 = AgX, 2 = Khronos PBR Neutral
+  [public i32 mut] tonemapper{1}
+  [public f32 mut] exposureEv{0.0f32}
+  [public f32 mut] whiteBalanceK{6500.0f32}
+  [public f32 mut] bloomStrength{0.0f32}
+  [public f32 mut] bloomThreshold{1.2f32}
+  [public i32 mut] bloomRadius{6}
+  [public f32 mut] denoiseStrength{1.0f32}
+}
+
+[public return<PostFxConfig> effects(none)]
+postfx_default_config() {
+  return(PostFxConfig{})
+}
+
+[public return<String> effects(heap_alloc)]
+postfx_tonemapper_name([i32] mode) {
+  if(mode == 0) { return(stringFrom("ACES")) }
+  if(mode == 2) { return(stringFrom("PBR Neutral")) }
+  return(stringFrom("AgX"))
+}
+
+[public return<i32> effects(none)]
+postfx_tonemapper_from_name([StringView] name, [i32] fallback) {
+  if(ljus_str_eq(name, "aces") || ljus_str_eq(name, "ACES")) { return(0) }
+  if(ljus_str_eq(name, "agx") || ljus_str_eq(name, "AgX") || ljus_str_eq(name, "AGX")) { return(1) }
+  if(ljus_str_eq(name, "pbr-neutral") || ljus_str_eq(name, "pbr_neutral") || ljus_str_eq(name, "neutral") || ljus_str_eq(name, "khronos")) { return(2) }
+  return(fallback)
+}
+
+[private return<f32> effects(none)]
+pfx_srgb_oetf([f32] c) {
+  [f32] v{/std/math/clamp(c, 0.0f32, 1.0f32)}
+  if(v <= 0.0031308f32) {
+    return(v * 12.92f32)
+  }
+  return(1.055f32 * /std/math/pow(v, 1.0f32 / 2.4f32) - 0.055f32)
+}
+
+[private return<i32> effects(none)]
+pfx_f32_to_u8([f32] v) {
+  return(/std/math/clamp(convert<i32>(v * 255.0f32 + 0.5f32), 0, 255))
+}
+
+[private return<f32> effects(none)]
+pfx_luminance_srgb([f32] r, [f32] g, [f32] b) {
+  return(0.2126f32 * r + 0.7152f32 * g + 0.0722f32 * b)
+}
+
+// Kang et al. (2002) Planckian locus chromaticity (x, y) for correlated color temp T in [1667, 25000] K.
+[public return<Vec3> effects(none)]
+postfx_kelvin_to_xy([f32] kelvin) {
+  [f32] t{/std/math/clamp(kelvin, 1667.0f32, 25000.0f32)}
+  [f32] invT{1000.0f32 / t}
+  [f32] invT2{invT * invT}
+  [f32] invT3{invT2 * invT}
+  [f32 mut] xc{0.0f32}
+  if(t <= 4000.0f32) {
+    xc = -0.2661239f32 * invT3 - 0.2343589f32 * invT2 + 0.8776956f32 * invT + 0.179910f32
+  } else {
+    xc = -3.0258469f32 * invT3 + 2.1070379f32 * invT2 + 0.2226347f32 * invT + 0.240390f32
+  }
+  [f32] xc2{xc * xc}
+  [f32] xc3{xc2 * xc}
+  [f32 mut] yc{0.0f32}
+  if(t <= 2222.0f32) {
+    yc = -1.1063814f32 * xc3 - 1.34811020f32 * xc2 + 2.18555832f32 * xc - 0.20219683f32
+  } else {
+    if(t <= 4000.0f32) {
+      yc = -0.9549476f32 * xc3 - 1.37418593f32 * xc2 + 2.09137015f32 * xc - 0.16748867f32
+    } else {
+      yc = 3.0817580f32 * xc3 - 5.87338670f32 * xc2 + 3.75112997f32 * xc - 0.37001483f32
+    }
+  }
+  [f32] safeY{/std/math/max(yc, 1.0e-5f32)}
+  // Return CIE XYZ with Y = 1.0
+  return(Vec3{xc / safeY, 1.0f32, (1.0f32 - xc - yc) / safeY})
+}
+
+// Bradford XYZ -> LMS cone response transform.
+[private return<Vec3> effects(none)]
+pfx_xyz_to_lms([Vec3] xyz) {
+  return(Vec3{
+     0.8951f32 * xyz.x + 0.2664f32 * xyz.y - 0.1614f32 * xyz.z,
+    -0.7502f32 * xyz.x + 1.7135f32 * xyz.y + 0.0367f32 * xyz.z,
+     0.0389f32 * xyz.x - 0.0685f32 * xyz.y + 1.0296f32 * xyz.z
+  })
+}
+
+// Computes linear sRGB white-balance gains via Bradford chromatic adaptation from `kelvin` -> D65 (6500K).
+// Exact identity (1, 1, 1) at 6500K.
+// Lower Kelvin (e.g. 4000K tungsten) boosts B / lowers R (cools warm illuminant to neutral);
+// higher Kelvin (e.g. 9000K overcast/shade) boosts R / lowers B (warms cool illuminant to neutral).
+[public return<Vec3> effects(none)]
+postfx_white_balance_gains([f32] kelvin) {
+  if(/std/math/abs(kelvin - 6500.0f32) < 1.0f32) {
+    return(Vec3{1.0f32, 1.0f32, 1.0f32})
+  }
+  [Vec3] srcXyz{postfx_kelvin_to_xy(kelvin)}
+  [Vec3] dstXyz{postfx_kelvin_to_xy(6500.0f32)}
+  [Vec3] srcLms{pfx_xyz_to_lms(srcXyz)}
+  [Vec3] dstLms{pfx_xyz_to_lms(dstXyz)}
+  [f32] rl{dstLms.x / /std/math/max(srcLms.x, 1.0e-5f32)}
+  [f32] gl{dstLms.y / /std/math/max(srcLms.y, 1.0e-5f32)}
+  [f32] bl{dstLms.z / /std/math/max(srcLms.z, 1.0e-5f32)}
+  // Normalize luminance contribution so mid-grey brightness stays stable across Kelvin shifts.
+  [f32] gr{0.9f32 * rl + 0.1f32 * gl}
+  [f32] gg{gl}
+  [f32] gb{0.1f32 * gl + 0.9f32 * bl}
+  [f32] lum{0.2126f32 * gr + 0.7152f32 * gg + 0.0722f32 * gb}
+  [f32] norm{1.0f32 / /std/math/max(lum, 1.0e-5f32)}
+  return(Vec3{
+    /std/math/clamp(gr * norm, 0.15f32, 4.0f32),
+    /std/math/clamp(gg * norm, 0.15f32, 4.0f32),
+    /std/math/clamp(gb * norm, 0.15f32, 4.0f32)
+  })
+}
+
+// Applies exposure scaling and white balance gain to a linear sRGB color.
+[public return<Vec3> effects(none)]
+postfx_apply_exposure_wb([Vec3] linearRgb, [f32] exposureEv, [Vec3] wbGain) {
+  [f32] scale{/std/math/pow(2.0f32, exposureEv)}
+  return(Vec3{
+    /std/math/max(0.0f32, linearRgb.x * scale * wbGain.x),
+    /std/math/max(0.0f32, linearRgb.y * scale * wbGain.y),
+    /std/math/max(0.0f32, linearRgb.z * scale * wbGain.z)
+  })
+}
+
+// -----------------------------------------------------------------------------
+// Tone Mappers (input: linear sRGB [0, inf); output: display-ready sRGB [0, 1])
+// -----------------------------------------------------------------------------
+
+[private return<f32> effects(none)]
+pfx_aces_curve([f32] x) {
+  [f32] v{/std/math/max(x, 0.0f32)}
+  [f32] num{v * (2.51f32 * v + 0.03f32)}
+  [f32] den{v * (2.43f32 * v + 0.59f32) + 0.14f32}
+  return(/std/math/clamp(num / den, 0.0f32, 1.0f32))
+}
+
+// ACES Filmic (Narkowicz RRT+ODT rational fit) -> sRGB [0, 1].
+[public return<Vec3> effects(none)]
+postfx_tonemap_aces([Vec3] linearRgb) {
+  [f32] r0{/std/math/max(linearRgb.x, 0.0f32)}
+  [f32] g0{/std/math/max(linearRgb.y, 0.0f32)}
+  [f32] b0{/std/math/max(linearRgb.z, 0.0f32)}
+  if(r0 == 0.0f32 && g0 == 0.0f32 && b0 == 0.0f32) {
+    return(Vec3{0.0f32, 0.0f32, 0.0f32})
+  }
+  return(Vec3{
+    pfx_srgb_oetf(pfx_aces_curve(r0)),
+    pfx_srgb_oetf(pfx_aces_curve(g0)),
+    pfx_srgb_oetf(pfx_aces_curve(b0))
+  })
+}
+
+// Troy Sobotka AgX display transform (inset -> log2 -> 6th-order sigmoid -> outset -> sRGB OETF).
+[public return<Vec3> effects(none)]
+postfx_tonemap_agx([Vec3] linearRgb, [bool] punchy) {
+  return(tonemap_agx(linearRgb, punchy))
+}
+
+// Exact Khronos PBR Neutral tone mapper specification.
+// Linear toe up to 0.76 (with Fresnel offset below 0.08), smooth shoulder compression & desaturation.
+[public return<Vec3> effects(none)]
+postfx_tonemap_pbr_neutral([Vec3] linearRgb) {
+  [f32 mut] r{/std/math/max(linearRgb.x, 0.0f32)}
+  [f32 mut] g{/std/math/max(linearRgb.y, 0.0f32)}
+  [f32 mut] b{/std/math/max(linearRgb.z, 0.0f32)}
+  if(r == 0.0f32 && g == 0.0f32 && b == 0.0f32) {
+    return(Vec3{0.0f32, 0.0f32, 0.0f32})
+  }
+  [f32] startCompression{0.8f32 - 0.04f32}
+  [f32] desaturation{0.15f32}
+
+  [f32] x{/std/math/min(r, /std/math/min(g, b))}
+  [f32] offset{if(x < 0.08f32) { x - 6.25f32 * x * x } else { 0.04f32 }}
+  r = /std/math/max(0.0f32, r - offset)
+  g = /std/math/max(0.0f32, g - offset)
+  b = /std/math/max(0.0f32, b - offset)
+
+  [f32] peak{/std/math/max(r, /std/math/max(g, b))}
+  if(peak < startCompression) {
+    return(Vec3{pfx_srgb_oetf(r), pfx_srgb_oetf(g), pfx_srgb_oetf(b)})
+  }
+
+  [f32] d{1.0f32 - startCompression}
+  [f32] newPeak{1.0f32 - (d * d) / (peak + d - startCompression)}
+  [f32] peakScale{newPeak / peak}
+  r = r * peakScale
+  g = g * peakScale
+  b = b * peakScale
+
+  [f32] desat{1.0f32 - 1.0f32 / (desaturation * (peak - newPeak) + 1.0f32)}
+  r = r + (newPeak - r) * desat
+  g = g + (newPeak - g) * desat
+  b = b + (newPeak - b) * desat
+
+  return(Vec3{pfx_srgb_oetf(r), pfx_srgb_oetf(g), pfx_srgb_oetf(b)})
+}
+
+// Dispatches to the configured tone mapper: 0 = ACES, 1 = AgX, 2 = Khronos PBR Neutral.
+[public return<Vec3> effects(none)]
+postfx_tonemap_rgb([Vec3] linearRgb, [i32] tonemapper) {
+  if(tonemapper == 0) { return(postfx_tonemap_aces(linearRgb)) }
+  if(tonemapper == 2) { return(postfx_tonemap_pbr_neutral(linearRgb)) }
+  return(postfx_tonemap_agx(linearRgb, false))
+}
+
+// -----------------------------------------------------------------------------
+// Separable Gaussian Glare / Bloom on Linear HDR Buffers
+// -----------------------------------------------------------------------------
+
+[public return<void> effects(heap_alloc)]
+postfx_apply_bloom_inplace(
+  [vector<f32> mut] rBuf,
+  [vector<f32> mut] gBuf,
+  [vector<f32> mut] bBuf,
+  [i32] width,
+  [i32] height,
+  [f32] strength,
+  [f32] threshold,
+  [i32] radius
+) {
+  [f32] st{/std/math/clamp(strength, 0.0f32, 1.0f32)}
+  if(st <= 0.0f32 || width <= 0 || height <= 0) { return() }
+  [i32] n{width * height}
+  if(rBuf.count() != n || gBuf.count() != n || bBuf.count() != n) { return() }
+
+  [i32] rad{/std/math/clamp(radius, 1, 16)}
+  [f32] thr{/std/math/max(0.0f32, threshold)}
+  [f32] sigma{/std/math/max(1.0f32, convert<f32>(rad) * 0.5f32)}
+  [f32] invTwoSig2{0.5f32 / (sigma * sigma)}
+
+  // Build normalized 1D Gaussian kernel weights for offsets 0..rad.
+  [vector<f32> mut] weights{vector<f32>()}
+  [f32 mut] wSum{0.0f32}
+  for([i32 mut] k{0}; k <= rad; ++k) {
+    [f32] fk{convert<f32>(k)}
+    [f32] w{/std/math/exp(-fk * fk * invTwoSig2)}
+    weights.push(w)
+    if(k == 0) { wSum = wSum + w } else { wSum = wSum + 2.0f32 * w }
+  }
+  [f32] invWSum{1.0f32 / /std/math/max(wSum, 1.0e-6f32)}
+  for([i32 mut] k{0}; k <= rad; ++k) {
+    weights[k] = weights[k] * invWSum
+  }
+
+  // Extract bright pass preserving chromaticity of intense highlights & caustics.
+  [vector<f32> mut] br{vector<f32>()}
+  [vector<f32> mut] bg{vector<f32>()}
+  [vector<f32> mut] bb{vector<f32>()}
+  [bool mut] anyBright{false}
+  for([i32 mut] i{0}; i < n; ++i) {
+    [f32] r{/std/math/max(0.0f32, rBuf[i])}
+    [f32] g{/std/math/max(0.0f32, gBuf[i])}
+    [f32] b{/std/math/max(0.0f32, bBuf[i])}
+    [f32] lum{pfx_luminance_srgb(r, g, b)}
+    if(lum > thr && lum > 1.0e-6f32) {
+      [f32] s{(lum - thr) / lum}
+      br.push(r * s)
+      bg.push(g * s)
+      bb.push(b * s)
+      anyBright = true
+    } else {
+      br.push(0.0f32)
+      bg.push(0.0f32)
+      bb.push(0.0f32)
+    }
+  }
+  if(!anyBright) { return() }
+
+  // Horizontal separable Gaussian blur pass -> tmp buffers.
+  [vector<f32> mut] tr{vector<f32>()}
+  [vector<f32> mut] tg{vector<f32>()}
+  [vector<f32> mut] tb{vector<f32>()}
+  for([i32 mut] y{0}; y < height; ++y) {
+    [i32] row{y * width}
+    for([i32 mut] x{0}; x < width; ++x) {
+      [f32] wc{weights[0]}
+      [f32 mut] sr{br[row + x] * wc}
+      [f32 mut] sg{bg[row + x] * wc}
+      [f32 mut] sb{bb[row + x] * wc}
+      for([i32 mut] k{1}; k <= rad; ++k) {
+        [f32] wk{weights[k]}
+        [i32] xl{/std/math/max(0, x - k)}
+        [i32] xr{/std/math/min(width - 1, x + k)}
+        sr = sr + (br[row + xl] + br[row + xr]) * wk
+        sg = sg + (bg[row + xl] + bg[row + xr]) * wk
+        sb = sb + (bb[row + xl] + bb[row + xr]) * wk
+      }
+      tr.push(sr)
+      tg.push(sg)
+      tb.push(sb)
+    }
+  }
+
+  // Vertical separable Gaussian blur pass and accumulate onto input HDR buffers.
+  for([i32 mut] y{0}; y < height; ++y) {
+    [i32] row{y * width}
+    for([i32 mut] x{0}; x < width; ++x) {
+      [f32] wc{weights[0]}
+      [f32 mut] sr{tr[row + x] * wc}
+      [f32 mut] sg{tg[row + x] * wc}
+      [f32 mut] sb{tb[row + x] * wc}
+      for([i32 mut] k{1}; k <= rad; ++k) {
+        [f32] wk{weights[k]}
+        [i32] yu{/std/math/max(0, y - k) * width}
+        [i32] yd{/std/math/min(height - 1, y + k) * width}
+        sr = sr + (tr[yu + x] + tr[yd + x]) * wk
+        sg = sg + (tg[yu + x] + tg[yd + x]) * wk
+        sb = sb + (tb[yu + x] + tb[yd + x]) * wk
+      }
+      [i32] idx{row + x}
+      rBuf[idx] = rBuf[idx] + sr * st
+      gBuf[idx] = gBuf[idx] + sg * st
+      bBuf[idx] = bBuf[idx] + sb * st
+    }
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Film Resolution Pipeline (Raw + Optional Denoised Pair -> Display RGBA8)
+// -----------------------------------------------------------------------------
+
+[public return<vector<f32>> effects(heap_alloc)]
+postfx_blend_hdr_channel([vector<f32>] rawBuf, [vector<f32>] denBuf, [f32] strength) {
+  [f32] s{/std/math/clamp(strength, 0.0f32, 1.0f32)}
+  [i32] n{rawBuf.count()}
+  [vector<f32> mut] out{vector<f32>()}
+  if(denBuf.count() != n || s <= 0.0f32) {
+    for([i32 mut] i{0}; i < n; ++i) { out.push(rawBuf[i]) }
+    return(out)
+  }
+  if(s >= 1.0f32) {
+    for([i32 mut] i{0}; i < n; ++i) { out.push(denBuf[i]) }
+    return(out)
+  }
+  [f32] invS{1.0f32 - s}
+  for([i32 mut] i{0}; i < n; ++i) {
+    out.push(rawBuf[i] * invS + denBuf[i] * s)
+  }
+  return(out)
+}
+
+[private return<void> effects(heap_alloc)]
+postfx_extract_linear_srgb(
+  [RenderFilm] film,
+  [bool] isCaustic,
+  [vector<f32> mut] outR,
+  [vector<f32> mut] outG,
+  [vector<f32> mut] outB
+) {
+  [i32] n{film.width * film.height}
+  outR = vector<f32>()
+  outG = vector<f32>()
+  outB = vector<f32>()
+  for([i32 mut] i{0}; i < n; ++i) {
+    [f32] ws{film.weightSum[i]}
+    if(ws <= 0.0f32) {
+      outR.push(0.0f32); outG.push(0.0f32); outB.push(0.0f32)
+    } else {
+      [f32] inv{1.0f32 / ws}
+      [f32] r{if(isCaustic) { film.causticR[i] * inv } else { film.rgbR[i] * inv }}
+      [f32] g{if(isCaustic) { film.causticG[i] * inv } else { film.rgbG[i] * inv }}
+      [f32] b{if(isCaustic) { film.causticB[i] * inv } else { film.rgbB[i] * inv }}
+      outR.push(/std/math/max(0.0f32, r))
+      outG.push(/std/math/max(0.0f32, g))
+      outB.push(/std/math/max(0.0f32, b))
+    }
+  }
+}
+
+// Resolves a (raw, denoised) RenderFilm pair through Exposure, White Balance, Denoise Blend,
+// Bloom/Glare, and selected Tone Mapper into display-ready sRGB RGBA8 bytes (`vector<i32>` 0..255).
+[public return<vector<i32>> effects(heap_alloc)]
+postfx_resolve_film_pair_rgba8_i32(
+  [RenderFilm] rawFilm,
+  [RenderFilm] denoisedFilm,
+  [bool] hasDenoised,
+  [i32] aovMode,
+  [PostFxConfig] cfg
+) {
+  [i32] w{rawFilm.width}
+  [i32] h{rawFilm.height}
+  [i32] n{w * h}
+  if(n <= 0) { return(vector<i32>()) }
+  if(aovMode >= 2) {
+    return(film_aov_to_rgba8_bytes(rawFilm, aovMode, cfg.exposureEv, cfg.tonemapper == 1))
+  }
+
+  [bool] isCaustic{aovMode == 1}
+  [vector<f32> mut] rBuf{vector<f32>()}
+  [vector<f32> mut] gBuf{vector<f32>()}
+  [vector<f32> mut] bBuf{vector<f32>()}
+  postfx_extract_linear_srgb(rawFilm, isCaustic, rBuf, gBuf, bBuf)
+
+  [f32] denS{/std/math/clamp(cfg.denoiseStrength, 0.0f32, 1.0f32)}
+  if(!isCaustic && hasDenoised && denS > 0.0f32 && denoisedFilm.width == w && denoisedFilm.height == h) {
+    [vector<f32> mut] dR{vector<f32>()}
+    [vector<f32> mut] dG{vector<f32>()}
+    [vector<f32> mut] dB{vector<f32>()}
+    postfx_extract_linear_srgb(denoisedFilm, false, dR, dG, dB)
+    rBuf = postfx_blend_hdr_channel(rBuf, dR, denS)
+    gBuf = postfx_blend_hdr_channel(gBuf, dG, denS)
+    bBuf = postfx_blend_hdr_channel(bBuf, dB, denS)
+  }
+
+  // Apply Exposure EV and White Balance gains in linear HDR before Bloom & Tone Mapping.
+  [Vec3] wbGain{postfx_white_balance_gains(cfg.whiteBalanceK)}
+  [f32] expScale{/std/math/pow(2.0f32, cfg.exposureEv)}
+  [f32] gr{expScale * wbGain.x}
+  [f32] gg{expScale * wbGain.y}
+  [f32] gb{expScale * wbGain.z}
+  for([i32 mut] i{0}; i < n; ++i) {
+    rBuf[i] = rBuf[i] * gr
+    gBuf[i] = gBuf[i] * gg
+    bBuf[i] = bBuf[i] * gb
+  }
+
+  if(cfg.bloomStrength > 0.0f32) {
+    postfx_apply_bloom_inplace(rBuf, gBuf, bBuf, w, h, cfg.bloomStrength, cfg.bloomThreshold, cfg.bloomRadius)
+  }
+
+  [vector<i32> mut] out{vector<i32>()}
+  for([i32 mut] i{0}; i < n; ++i) {
+    [f32] ws{rawFilm.weightSum[i]}
+    if(!isCaustic && ws <= 0.0f32 && cfg.bloomStrength <= 0.0f32) {
+      out.push(0); out.push(0); out.push(0); out.push(0)
+    } else {
+      [Vec3] disp{postfx_tonemap_rgb(Vec3{rBuf[i], gBuf[i], bBuf[i]}, cfg.tonemapper)}
+      out.push(pfx_f32_to_u8(disp.x))
+      out.push(pfx_f32_to_u8(disp.y))
+      out.push(pfx_f32_to_u8(disp.z))
+      out.push(255)
+    }
+  }
+  return(out)
+}
+
+// Pure-VM film resolver: optionally runs A-trous denoiser internally when `enableDenoise` is true.
+[public return<vector<u8>> effects(heap_alloc)]
+postfx_resolve_film_rgba8(
+  [RenderFilm] film,
+  [i32] aovMode,
+  [PostFxConfig] cfg,
+  [bool] enableDenoise
+) {
+  [vector<i32> mut] i32Out{vector<i32>()}
+  if(aovMode == 0 && enableDenoise && cfg.denoiseStrength > 0.0f32 && film.width > 0 && film.height > 0) {
+    [DenoiseResult] dr{denoise_render_film_with_params(film, 3, denoise_default_params())}
+    [RenderFilm mut] denFilm{film_new(film.width, film.height)}
+    [i32] n{film.width * film.height}
+    for([i32 mut] i{0}; i < n; ++i) {
+      [f32] ws{film.weightSum[i]}
+      denFilm.weightSum[i] = ws
+      denFilm.rgbR[i] = dr.denoisedR[i] * ws
+      denFilm.rgbG[i] = dr.denoisedG[i] * ws
+      denFilm.rgbB[i] = dr.denoisedB[i] * ws
+    }
+    i32Out = postfx_resolve_film_pair_rgba8_i32(film, denFilm, true, aovMode, cfg)
+  } else {
+    i32Out = postfx_resolve_film_pair_rgba8_i32(film, film, false, aovMode, cfg)
+  }
+  [vector<u8> mut] out{vector<u8>()}
+  for([i32 mut] i{0}; i < i32Out.count(); ++i) {
+    out.push(convert<u8>(i32Out[i]))
+  }
+  return(out)
+}

@@ -28,6 +28,7 @@ import<"./render/gpu_wavefront.prime">
 import<"./render/gpu_caustics.prime">
 import<"./render/gpu_denoiser.prime">
 import<"./render/gpu_tonemap.prime">
+import<"./render/postfx.prime">
 
 [private return<i32> effects(none)]
 cli_parse_i32([StringView] v, [i32] fallback) {
@@ -112,6 +113,8 @@ cli_print_usage() {
   print_line("       [--out <out.png|out.exr>]")
   print_line("       [--width <W>] [--height <H>] [--spp <N>] [--max-bounces <B>]")
   print_line("       [--beam-photons <N>] [--area-photons <N>] [--exposure <EV>]")
+  print_line("       [--tonemap <agx|aces|pbr-neutral>] [--white-balance <K>]")
+  print_line("       [--bloom <0..1>] [--bloom-threshold <val>] [--denoise-strength <0..1>]")
   print_line("       [--aperture <R>] [--focus <D>] [--blades <N>] [--anamorphic <ratio>]")
   print_line("       [--no-denoise] [--no-caustics]")
 }
@@ -126,6 +129,11 @@ main([array<string>] args) {
   [i32 mut] areaPhotons{150000}
   [f32 mut] exposure{0.0f32}
   [bool mut] hasExposureOverride{false}
+  [i32 mut] tonemapper{1}
+  [f32 mut] whiteBalanceK{6500.0f32}
+  [f32 mut] bloomStrength{0.0f32}
+  [f32 mut] bloomThreshold{1.2f32}
+  [f32 mut] denoiseStrength{1.0f32}
   [f32 mut] apertureOverride{0.0f32}
   [bool mut] hasApertureOverride{false}
   [f32 mut] focusOverride{0.0f32}
@@ -182,6 +190,11 @@ main([array<string>] args) {
       if(!matched && ljus_str_eq(av, "--beam-photons")) { beamPhotons = /std/math/max(0, cli_parse_i32(vv, beamPhotons)); i = i + 1; matched = true }
       if(!matched && ljus_str_eq(av, "--area-photons")) { areaPhotons = /std/math/max(0, cli_parse_i32(vv, areaPhotons)); i = i + 1; matched = true }
       if(!matched && ljus_str_eq(av, "--exposure")) { exposure = cli_parse_f32(vv, exposure); hasExposureOverride = true; i = i + 1; matched = true }
+      if(!matched && ljus_str_eq(av, "--tonemap")) { tonemapper = postfx_tonemapper_from_name(vv, tonemapper); i = i + 1; matched = true }
+      if(!matched && ljus_str_eq(av, "--white-balance")) { whiteBalanceK = /std/math/clamp(cli_parse_f32(vv, whiteBalanceK), 1667.0f32, 25000.0f32); i = i + 1; matched = true }
+      if(!matched && ljus_str_eq(av, "--bloom")) { bloomStrength = /std/math/clamp(cli_parse_f32(vv, bloomStrength), 0.0f32, 1.0f32); i = i + 1; matched = true }
+      if(!matched && ljus_str_eq(av, "--bloom-threshold")) { bloomThreshold = /std/math/max(0.0f32, cli_parse_f32(vv, bloomThreshold)); i = i + 1; matched = true }
+      if(!matched && ljus_str_eq(av, "--denoise-strength")) { denoiseStrength = /std/math/clamp(cli_parse_f32(vv, denoiseStrength), 0.0f32, 1.0f32); i = i + 1; matched = true }
       if(!matched && ljus_str_eq(av, "--aperture")) { apertureOverride = /std/math/max(0.0f32, cli_parse_f32(vv, 0.0f32)); hasApertureOverride = true; i = i + 1; matched = true }
       if(!matched && ljus_str_eq(av, "--focus")) { focusOverride = /std/math/max(0.05f32, cli_parse_f32(vv, 4.0f32)); hasFocusOverride = true; i = i + 1; matched = true }
       if(!matched && ljus_str_eq(av, "--blades")) { bladesOverride = /std/math/max(0, cli_parse_i32(vv, 0)); hasBladesOverride = true; i = i + 1; matched = true }
@@ -291,23 +304,39 @@ main([array<string>] args) {
   }}
 
   [RenderFilm mut] film{film_new(width, height)}
+  [RenderFilm mut] rawFilm{film_new(width, height)}
+  [bool mut] hasDenoisedPair{false}
   if(spp >= 10) {
-    [i32] passes{if(doDenoise) { 4 } else { 0 }}
-    film = render_scene_gpu_gmon_filtered(sc, gpuSc, cfg, hasAreaCaustics, passes)
+    if(doDenoise && denoiseStrength > 0.0f32 && denoiseStrength < 1.0f32) {
+      rawFilm = render_scene_gpu_gmon_filtered(sc, gpuSc, cfg, hasAreaCaustics, 0)
+      film = render_scene_gpu_gmon_filtered(sc, gpuSc, cfg, hasAreaCaustics, 4)
+      hasDenoisedPair = true
+    } else {
+      [i32] passes{if(doDenoise && denoiseStrength > 0.0f32) { 4 } else { 0 }}
+      film = render_scene_gpu_gmon_filtered(sc, gpuSc, cfg, hasAreaCaustics, passes)
+    }
   } else {
     render_scene_gpu_spp_batch_ex(sc, gpuSc, cfg, film, 0, spp, hasAreaCaustics)
-    if(doDenoise) { gpu_filter_camera_film_aov(film, 3) }
+    if(doDenoise && denoiseStrength > 0.0f32) {
+      if(denoiseStrength < 1.0f32) {
+        rawFilm = film
+        hasDenoisedPair = true
+      }
+      gpu_filter_camera_film_aov(film, 3)
+    }
   }
 
   if(doCaustics && sc.hasCollimatedBeam && beamPhotons > 0) {
     [CausticAccum mut] beamAcc{trace_spectral_caustic_beam_to_accum_gpu(sc, gpuSc, sc.collimatedBeam, film, beamPhotons, 9001u64)}
     gpu_smooth_caustic_accum(film, beamAcc)
     caustic_accum_merge_into_film(film, beamAcc)
+    if(hasDenoisedPair) { caustic_accum_merge_into_film(rawFilm, beamAcc) }
   }
   if(hasAreaCaustics && areaPhotons > 0) {
     [CausticAccum mut] areaAcc{trace_area_light_caustics_to_accum_gpu(sc, gpuSc, film, areaPhotons, 7001u64)}
     gpu_smooth_arealight_caustic_accum(film, areaAcc, 4)
     caustic_accum_merge_into_film(film, areaAcc)
+    if(hasDenoisedPair) { caustic_accum_merge_into_film(rawFilm, areaAcc) }
   }
 
   [i32 mut] writeRc{1}
@@ -320,7 +349,20 @@ main([array<string>] args) {
     }
     writeRc = cli_write_file_u8(outPath, exrBytes)
   } else {
-    [vector<i32>] rgba{film_to_rgba8_bytes_gpu(film, exposure, true)}
+    [PostFxConfig] pfx{PostFxConfig{
+      [tonemapper] tonemapper,
+      [exposureEv] exposure,
+      [whiteBalanceK] whiteBalanceK,
+      [bloomStrength] bloomStrength,
+      [bloomThreshold] bloomThreshold,
+      [bloomRadius] 6,
+      [denoiseStrength] denoiseStrength
+    }}
+    [vector<i32>] rgba{if(hasDenoisedPair) {
+      postfx_resolve_film_pair_rgba8_i32(rawFilm, film, true, 0, pfx)
+    } else {
+      postfx_resolve_film_pair_rgba8_i32(film, film, false, 0, pfx)
+    }}
     [vector<u8>] pngBytes{encode_png_rgba_as_rgb(rgba, width, height)}
     writeRc = cli_write_file_u8(outPath, pngBytes)
   }

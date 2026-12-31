@@ -14,6 +14,7 @@ import<"../render/gpu_wavefront.prime">
 import<"../render/gpu_caustics.prime">
 import<"../render/gpu_denoiser.prime">
 import<"../render/gpu_tonemap.prime">
+import<"../render/postfx.prime">
 import<"../render/region_state.prime">
 import<"./studio_state.prime">
 
@@ -34,6 +35,8 @@ LjusRenderCtrl() {
 LjusRenderBuffers() {
   [public GpuScene mut] gpuScene{GpuScene{}}
   [public RenderFilm mut] accumFilm{RenderFilm{}}
+  [public RenderFilm mut] denoisedFilm{RenderFilm{}}
+  [public bool mut] denoisedValid{false}
   [public CausticAccum mut] causticAccum{CausticAccum{}}
   [public bool mut] hasForwardCaustics{false}
   [public bool mut] beamTraced{false}
@@ -133,32 +136,56 @@ ljus_render_reset([LjusRenderCtrl mut] ctrl, [LjusRenderBuffers mut] buf) {
   ctrl.region.sppAccum = 0
   ctrl.initialized = false
   ctrl.texDirty = false
+  buf.denoisedValid = false
   buf.beamTraced = false
   buf.areaTraced = false
   buf.hasForwardCaustics = false
   buf.rgbaBytes = vector<i32>()
 }
 
-// Re-tonemaps the existing accumulated film (fast, no raytracing reset) when Exposure, Denoise, or AOV changes.
+[private return<PostFxConfig> effects(none)]
+ljr_make_postfx_cfg([StudioPrefs] prefs) {
+  return(PostFxConfig{
+    [tonemapper] prefs.tonemapper,
+    [exposureEv] prefs.exposure,
+    [whiteBalanceK] prefs.whiteBalanceK,
+    [bloomStrength] prefs.bloomStrength,
+    [bloomThreshold] prefs.bloomThreshold,
+    [bloomRadius] 6,
+    [denoiseStrength] if(prefs.denoise) { prefs.denoiseStrength } else { 0.0f32 }
+  })
+}
+
+// Re-tonemaps the existing accumulated film (fast, no raytracing reset) when any Post-FX,
+// Exposure, Denoise, or AOV control changes.
 [public return<void> effects(heap_alloc, gpu_dispatch)]
 ljus_render_retonemap([LjusRenderCtrl mut] ctrl, [LjusRenderBuffers mut] buf, [StudioPrefs] prefs) {
   if(!ctrl.initialized || ctrl.region.sppAccum <= 0) { return() }
   if(prefs.aovMode >= 2) {
-    buf.rgbaBytes = film_aov_to_rgba8_bytes(buf.accumFilm, prefs.aovMode, prefs.exposure, true)
+    buf.rgbaBytes = film_aov_to_rgba8_bytes(buf.accumFilm, prefs.aovMode, prefs.exposure, prefs.tonemapper == 1)
     ctrl.texDirty = true
     return()
   }
-  [RenderFilm mut] disp{ljr_clone_film(buf.accumFilm)}
-  if(prefs.aovMode == 0 && prefs.denoise) {
-    gpu_filter_camera_film_aov(disp, 3)
+  [PostFxConfig] pfx{ljr_make_postfx_cfg(prefs)}
+  [bool] wantDenoise{prefs.aovMode == 0 && prefs.denoise && prefs.denoiseStrength > 0.0f32}
+  if(wantDenoise && !buf.denoisedValid) {
+    [RenderFilm mut] denTmp{ljr_clone_film(buf.accumFilm)}
+    gpu_filter_camera_film_aov(denTmp, 3)
+    buf.denoisedFilm = denTmp
+    buf.denoisedValid = true
   }
+  [RenderFilm mut] rawDisp{ljr_clone_film(buf.accumFilm)}
   if(buf.beamTraced || buf.areaTraced) {
-    caustic_accum_merge_into_film(disp, buf.causticAccum)
+    caustic_accum_merge_into_film(rawDisp, buf.causticAccum)
   }
-  if(prefs.aovMode == 0) {
-    buf.rgbaBytes = film_to_rgba8_bytes_gpu(disp, prefs.exposure, true)
+  if(wantDenoise) {
+    [RenderFilm mut] denDisp{ljr_clone_film(buf.denoisedFilm)}
+    if(buf.beamTraced || buf.areaTraced) {
+      caustic_accum_merge_into_film(denDisp, buf.causticAccum)
+    }
+    buf.rgbaBytes = postfx_resolve_film_pair_rgba8_i32(rawDisp, denDisp, true, prefs.aovMode, pfx)
   } else {
-    buf.rgbaBytes = film_aov_to_rgba8_bytes(disp, prefs.aovMode, prefs.exposure, true)
+    buf.rgbaBytes = postfx_resolve_film_pair_rgba8_i32(rawDisp, rawDisp, false, prefs.aovMode, pfx)
   }
   ctrl.texDirty = true
 }
@@ -191,6 +218,7 @@ ljus_render_step(
     buf.gpuScene = upload_gpu_scene(sc)
     buf.hasForwardCaustics = prefs.caustics && (sc.hasCollimatedBeam || (buf.gpuScene.hasGlassBounds && buf.gpuScene.lightCount > 0))
     buf.accumFilm = film_new(pw, ph)
+    buf.denoisedValid = false
     buf.causticAccum = caustic_accum_new(pw, ph)
     buf.beamTraced = false
     buf.areaTraced = false
@@ -215,6 +243,7 @@ ljus_render_step(
 
   render_scene_gpu_spp_batch_ex(sc, buf.gpuScene, cfg, buf.accumFilm, ctrl.region.sppAccum, batch, buf.hasForwardCaustics)
   ctrl.region.sppAccum = ctrl.region.sppAccum + batch
+  buf.denoisedValid = false
 
   if(prefs.caustics) {
     if(sc.hasCollimatedBeam && !buf.beamTraced) {
@@ -231,23 +260,7 @@ ljus_render_step(
     }
   }
 
-  if(prefs.aovMode >= 2) {
-    buf.rgbaBytes = film_aov_to_rgba8_bytes(buf.accumFilm, prefs.aovMode, prefs.exposure, true)
-  } else {
-    [RenderFilm mut] disp{ljr_clone_film(buf.accumFilm)}
-    if(prefs.aovMode == 0 && prefs.denoise) {
-      gpu_filter_camera_film_aov(disp, 3)
-    }
-    if(buf.beamTraced || buf.areaTraced) {
-      caustic_accum_merge_into_film(disp, buf.causticAccum)
-    }
-    if(prefs.aovMode == 0) {
-      buf.rgbaBytes = film_to_rgba8_bytes_gpu(disp, prefs.exposure, true)
-    } else {
-      buf.rgbaBytes = film_aov_to_rgba8_bytes(disp, prefs.aovMode, prefs.exposure, true)
-    }
-  }
-  ctrl.texDirty = true
+  ljus_render_retonemap(ctrl, buf, prefs)
   return(true)
 }
 
