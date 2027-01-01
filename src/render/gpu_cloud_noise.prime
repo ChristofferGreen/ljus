@@ -6,12 +6,12 @@
 import /std/collections/*
 import /std/math/*
 
-[public return<i32> effects(none)] GCN_SHAPE_SIZE() { return(128) }
-[public return<i32> effects(none)] GCN_DETAIL_SIZE() { return(64) }
-[public return<i32> effects(none)] gcn_shape_voxel_count() { return(128 * 128 * 128) }
-[public return<i32> effects(none)] gcn_shape_float_count() { return(128 * 128 * 128 * 4) }
-[public return<i32> effects(none)] gcn_detail_voxel_count() { return(64 * 64 * 64) }
-[public return<i32> effects(none)] gcn_detail_float_count() { return(64 * 64 * 64 * 3) }
+[public return<i32> effects(none)] GCN_SHAPE_SIZE() { return(64) }
+[public return<i32> effects(none)] GCN_DETAIL_SIZE() { return(32) }
+[public return<i32> effects(none)] gcn_shape_voxel_count() { return(64 * 64 * 64) }
+[public return<i32> effects(none)] gcn_shape_float_count() { return(64 * 64 * 64 * 4) }
+[public return<i32> effects(none)] gcn_detail_voxel_count() { return(32 * 32 * 32) }
+[public return<i32> effects(none)] gcn_detail_float_count() { return(32 * 32 * 32 * 3) }
 
 [public return<f32> effects(none)]
 gcn_remap([f32] v, [f32] lo, [f32] hi, [f32] nlo, [f32] nhi) {
@@ -112,7 +112,7 @@ gcn_perlin_fbm3([f32] ux, [f32] uy, [f32] uz, [i32] baseFreq, [f32] salt) {
   return(/std/gpu/clamp((sum - 0.5f32) * 1.65f32 + 0.55f32, 0.0f32, 1.0f32))
 }
 
-// Kernel: Generate tileable 128^3 4-channel Perlin-Worley shape texture.
+// Kernel: Generate tileable 64^3 4-channel Perlin-Worley shape texture.
 // R = Perlin-Worley base, G = Worley freq 4, B = Worley freq 8, A = Worley freq 16.
 [compute workgroup_size(64, 1, 1)]
 /gpu_gen_cloud_shape_3d([Buffer<f32>] outShapeF32, [i32] size) {
@@ -144,7 +144,7 @@ gcn_perlin_fbm3([f32] ux, [f32] uy, [f32] uz, [i32] baseFreq, [f32] salt) {
   /std/gpu/buffer_store(outShapeF32, o + 3, w16)
 }
 
-// Kernel: Generate tileable 64^3 3-channel inverted Worley erosion detail texture.
+// Kernel: Generate tileable 32^3 3-channel inverted Worley erosion detail texture.
 // R = Worley freq 4, G = Worley freq 8, B = Worley freq 16.
 [compute workgroup_size(64, 1, 1)]
 /gpu_gen_cloud_detail_3d([Buffer<f32>] outDetailF32, [i32] size) {

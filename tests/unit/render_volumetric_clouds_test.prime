@@ -111,14 +111,14 @@ import<"../../src/io/ljus_scene.prime">
 
 [test return<void> effects(heap_alloc, gpu_dispatch)]
 /test_gpu_cloud_noise_tileable_perlin_worley() {
-  // Confirm production 3D noise texture dimensions (128^3 shape RGBA, 64^3 detail RGB).
-  assert(GCN_SHAPE_SIZE() == 128)
-  assert(GCN_DETAIL_SIZE() == 64)
-  assert(gcn_shape_float_count() == 128 * 128 * 128 * 4)
-  assert(gcn_detail_float_count() == 64 * 64 * 64 * 3)
+  // Confirm production 3D noise texture dimensions (64^3 shape RGBA, 32^3 detail RGB).
+  assert(GCN_SHAPE_SIZE() == 64)
+  assert(GCN_DETAIL_SIZE() == 32)
+  assert(gcn_shape_float_count() == 64 * 64 * 64 * 4)
+  assert(gcn_detail_float_count() == 32 * 32 * 32 * 3)
 
   // Exercise the exact Metal compute kernels on a VM-friendly tileable grid (16^3 / 8^3)
-  // so primec --test -O0 completes in < 1 s while Metal runs full 128^3 / 64^3 in production.
+  // so primec --test -O0 completes in < 1 s while Metal runs full 64^3 / 32^3 in production.
   [i32] sN{16}
   [i32] sVox{sN * sN * sN}
   [i32] dN{8}

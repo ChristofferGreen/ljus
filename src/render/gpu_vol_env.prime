@@ -101,18 +101,18 @@ gve_combine_base([f32] shapeBase, [f32] gV, [f32] covM) {
   return(/std/gpu/clamp(gcn_remap(shapeBase * gV, 1.0f32 - covM, 1.0f32, 0.0f32, 1.0f32), 0.0f32, 1.0f32))
 }
 
-// Singh & Kumar (2025 §IV.C & Fig. 8) subtle outer-skin Worley erosion.
+// Singh & Kumar (2025 §IV.C & Fig. 8) outer-skin Worley erosion.
 // Erodes only the outer cloud skin, leaving dense convective cores plump and solid.
-// Transitions from wispy near base (h01 < 0.2) to billowy cauliflower aloft (h01 > 0.25).
+// Transitions from wispy near base (h01 < 0.2) to convex billowing cauliflower aloft (h01 > 0.25).
 [private return<f32> effects(none)]
 gve_erode_detail2([f32] baseCloud, [f32] detailMid, [f32] detailFine, [f32] eroStr, [f32] h01) {
   [f32] wispToBillow{/std/gpu/clamp((h01 - 0.12f32) / 0.18f32, 0.0f32, 1.0f32)}
-  [f32] dM{/std/gpu/clamp((detailMid - 0.28f32) * 1.65f32, 0.0f32, 1.0f32)}
-  [f32] dF{/std/gpu/clamp((detailFine - 0.28f32) * 1.65f32, 0.0f32, 1.0f32)}
+  [f32] dM{/std/gpu/clamp((detailMid - 0.26f32) * 1.90f32, 0.0f32, 1.0f32)}
+  [f32] dF{/std/gpu/clamp((detailFine - 0.26f32) * 1.90f32, 0.0f32, 1.0f32)}
   [f32] dMix{dM * 0.65f32 + dF * 0.35f32}
-  [f32] hfMod{(1.0f32 - dMix) * (1.0f32 - wispToBillow) + dMix * wispToBillow}
+  [f32] hfMod{dMix * (1.0f32 - wispToBillow) + (1.0f32 - dMix) * wispToBillow}
   [f32] skinW{/std/gpu/clamp(1.0f32 - baseCloud * 0.72f32, 0.0f32, 1.0f32)}
-  [f32] eroAmp{/std/gpu/clamp(eroStr, 0.0f32, 1.0f32) * 0.36f32 * (0.40f32 + 0.60f32 * skinW)}
+  [f32] eroAmp{/std/gpu/clamp(eroStr, 0.0f32, 1.0f32) * 0.46f32 * (0.45f32 + 0.55f32 * skinW)}
   [f32] eroded{gcn_remap(baseCloud, hfMod * eroAmp, 1.0f32, 0.0f32, 1.0f32)}
   [f32] baseSoft{/std/gpu/min(1.0f32, h01 * 5.0f32)}
   return(/std/gpu/clamp(eroded, 0.0f32, 1.0f32) * baseSoft)
@@ -192,7 +192,7 @@ gve_multi_scatter([f32] tauSun, [f32] p0, [f32] mScat) {
   return(sum)
 }
 
-// Kernel 1: Bake equirectangular HDR sky + volumetric clouds (100% trilinear 128^3) for indirect lighting.
+// Kernel 1: Bake equirectangular HDR sky + volumetric clouds (100% trilinear 64^3) for indirect lighting.
 [compute workgroup_size(64, 1, 1)]
 /gpu_bake_vol_env(
   [Buffer<f32>] volGlobalsF32, [Buffer<f32>] volLayersF32, [Buffer<i32>] volLayersI32,
@@ -274,16 +274,16 @@ gve_multi_scatter([f32] tauSun, [f32] p0, [f32] mScat) {
                 [f32] gV{gve_height_grad(pH01, c1)}
                 if(gV > 0.003f32) {
                   [f32] su{(ppx + pH01 * c10) * bs + c5 * 0.037f32}; [f32] sv{pAlt * bs * 1.15f32}; [f32] sw{(ppz + pH01 * c10 * 0.45f32) * bs - c5 * 0.029f32}
-                  [f32] fsx{(su - /std/gpu/floor(su)) * 128.0f32 - 0.5f32}; [f32] fsy{(sv - /std/gpu/floor(sv)) * 128.0f32 - 0.5f32}; [f32] fsz{(sw - /std/gpu/floor(sw)) * 128.0f32 - 0.5f32}
+                  [f32] fsx{(su - /std/gpu/floor(su)) * 64.0f32 - 0.5f32}; [f32] fsy{(sv - /std/gpu/floor(sv)) * 64.0f32 - 0.5f32}; [f32] fsz{(sw - /std/gpu/floor(sw)) * 64.0f32 - 0.5f32}
                   [f32] psx{/std/gpu/floor(fsx)}; [f32] psy{/std/gpu/floor(fsy)}; [f32] psz{/std/gpu/floor(fsz)}
                   [f32] tsx{fsx - psx}; [f32] tsy{fsy - psy}; [f32] tsz{fsz - psz}
-                  [i32] sx0{gcn_wrap_i(convert<i32>(psx), 128)}; [i32] sx1{gcn_wrap_i(sx0 + 1, 128)}
-                  [i32] sy0{gcn_wrap_i(convert<i32>(psy), 128)}; [i32] sy1{gcn_wrap_i(sy0 + 1, 128)}
-                  [i32] sz0{gcn_wrap_i(convert<i32>(psz), 128)}; [i32] sz1{gcn_wrap_i(sz0 + 1, 128)}
-                  [i32] i000{(sz0 * 16384 + sy0 * 128 + sx0) * 4}; [i32] i100{(sz0 * 16384 + sy0 * 128 + sx1) * 4}
-                  [i32] i010{(sz0 * 16384 + sy1 * 128 + sx0) * 4}; [i32] i110{(sz0 * 16384 + sy1 * 128 + sx1) * 4}
-                  [i32] i001{(sz1 * 16384 + sy0 * 128 + sx0) * 4}; [i32] i101{(sz1 * 16384 + sy0 * 128 + sx1) * 4}
-                  [i32] i011{(sz1 * 16384 + sy1 * 128 + sx0) * 4}; [i32] i111{(sz1 * 16384 + sy1 * 128 + sx1) * 4}
+                  [i32] sx0{gcn_wrap_i(convert<i32>(psx), 64)}; [i32] sx1{gcn_wrap_i(sx0 + 1, 64)}
+                  [i32] sy0{gcn_wrap_i(convert<i32>(psy), 64)}; [i32] sy1{gcn_wrap_i(sy0 + 1, 64)}
+                  [i32] sz0{gcn_wrap_i(convert<i32>(psz), 64)}; [i32] sz1{gcn_wrap_i(sz0 + 1, 64)}
+                  [i32] i000{(sz0 * 4096 + sy0 * 64 + sx0) * 4}; [i32] i100{(sz0 * 4096 + sy0 * 64 + sx1) * 4}
+                  [i32] i010{(sz0 * 4096 + sy1 * 64 + sx0) * 4}; [i32] i110{(sz0 * 4096 + sy1 * 64 + sx1) * 4}
+                  [i32] i001{(sz1 * 4096 + sy0 * 64 + sx0) * 4}; [i32] i101{(sz1 * 4096 + sy0 * 64 + sx1) * 4}
+                  [i32] i011{(sz1 * 4096 + sy1 * 64 + sx0) * 4}; [i32] i111{(sz1 * 4096 + sy1 * 64 + sx1) * 4}
                   [f32] w000{(1.0f32 - tsx) * (1.0f32 - tsy) * (1.0f32 - tsz)}; [f32] w100{tsx * (1.0f32 - tsy) * (1.0f32 - tsz)}
                   [f32] w010{(1.0f32 - tsx) * tsy * (1.0f32 - tsz)}; [f32] w110{tsx * tsy * (1.0f32 - tsz)}
                   [f32] w001{(1.0f32 - tsx) * (1.0f32 - tsy) * tsz}; [f32] w101{tsx * (1.0f32 - tsy) * tsz}
@@ -315,16 +315,16 @@ gve_multi_scatter([f32] tauSun, [f32] p0, [f32] mScat) {
                       [f32] sgV{gve_height_grad(sH01, c1)}
                       if(sgV > 0.003f32) {
                         [f32] qx{(sx + sH01 * c10) * bs + c5 * 0.037f32}; [f32] qy{sAlt * bs * 1.15f32}; [f32] qz{(sz + sH01 * c10 * 0.45f32) * bs - c5 * 0.029f32}
-                        [f32] fqx{(qx - /std/gpu/floor(qx)) * 128.0f32 - 0.5f32}; [f32] fqy{(qy - /std/gpu/floor(qy)) * 128.0f32 - 0.5f32}; [f32] fqz{(qz - /std/gpu/floor(qz)) * 128.0f32 - 0.5f32}
+                        [f32] fqx{(qx - /std/gpu/floor(qx)) * 64.0f32 - 0.5f32}; [f32] fqy{(qy - /std/gpu/floor(qy)) * 64.0f32 - 0.5f32}; [f32] fqz{(qz - /std/gpu/floor(qz)) * 64.0f32 - 0.5f32}
                         [f32] pqx{/std/gpu/floor(fqx)}; [f32] pqy{/std/gpu/floor(fqy)}; [f32] pqz{/std/gpu/floor(fqz)}
                         [f32] tqx{fqx - pqx}; [f32] tqy{fqy - pqy}; [f32] tqz{fqz - pqz}
-                        [i32] qx0{gcn_wrap_i(convert<i32>(pqx), 128)}; [i32] qx1{gcn_wrap_i(qx0 + 1, 128)}
-                        [i32] qy0{gcn_wrap_i(convert<i32>(pqy), 128)}; [i32] qy1{gcn_wrap_i(qy0 + 1, 128)}
-                        [i32] qz0{gcn_wrap_i(convert<i32>(pqz), 128)}; [i32] qz1{gcn_wrap_i(qz0 + 1, 128)}
-                        [i32] q000{(qz0 * 16384 + qy0 * 128 + qx0) * 4}; [i32] q100{(qz0 * 16384 + qy0 * 128 + qx1) * 4}
-                        [i32] q010{(qz0 * 16384 + qy1 * 128 + qx0) * 4}; [i32] q110{(qz0 * 16384 + qy1 * 128 + qx1) * 4}
-                        [i32] q001{(qz1 * 16384 + qy0 * 128 + qx0) * 4}; [i32] q101{(qz1 * 16384 + qy0 * 128 + qx1) * 4}
-                        [i32] q011{(qz1 * 16384 + qy1 * 128 + qx0) * 4}; [i32] q111{(qz1 * 16384 + qy1 * 128 + qx1) * 4}
+                        [i32] qx0{gcn_wrap_i(convert<i32>(pqx), 64)}; [i32] qx1{gcn_wrap_i(qx0 + 1, 64)}
+                        [i32] qy0{gcn_wrap_i(convert<i32>(pqy), 64)}; [i32] qy1{gcn_wrap_i(qy0 + 1, 64)}
+                        [i32] qz0{gcn_wrap_i(convert<i32>(pqz), 64)}; [i32] qz1{gcn_wrap_i(qz0 + 1, 64)}
+                        [i32] q000{(qz0 * 4096 + qy0 * 64 + qx0) * 4}; [i32] q100{(qz0 * 4096 + qy0 * 64 + qx1) * 4}
+                        [i32] q010{(qz0 * 4096 + qy1 * 64 + qx0) * 4}; [i32] q110{(qz0 * 4096 + qy1 * 64 + qx1) * 4}
+                        [i32] q001{(qz1 * 4096 + qy0 * 64 + qx0) * 4}; [i32] q101{(qz1 * 4096 + qy0 * 64 + qx1) * 4}
+                        [i32] q011{(qz1 * 4096 + qy1 * 64 + qx0) * 4}; [i32] q111{(qz1 * 4096 + qy1 * 64 + qx1) * 4}
                         [f32] qw000{(1.0f32 - tqx) * (1.0f32 - tqy) * (1.0f32 - tqz)}; [f32] qw100{tqx * (1.0f32 - tqy) * (1.0f32 - tqz)}
                         [f32] qw010{(1.0f32 - tqx) * tqy * (1.0f32 - tqz)}; [f32] qw110{tqx * tqy * (1.0f32 - tqz)}
                         [f32] qw001{(1.0f32 - tqx) * (1.0f32 - tqy) * tqz}; [f32] qw101{tqx * (1.0f32 - tqy) * tqz}
@@ -370,7 +370,9 @@ gve_multi_scatter([f32] tauSun, [f32] p0, [f32] mScat) {
   [f32 mut] outR{skyR * tr + accR}; [f32 mut] outG{skyG * tr + accG}; [f32 mut] outB{skyB * tr + accB}
   if(sunDiscScale > 0.0f32 && sunY > -0.02f32 && cosT > 0.9992f32) {
     [f32] dtS{/std/gpu/clamp((cosT - 0.9992f32) / 0.0006f32, 0.0f32, 1.0f32)}
-    [f32] disc{dtS * dtS * (3.0f32 - 2.0f32 * dtS) * 38.0f32 * sunDiscScale * skyScale * tr}
+    [f32] td{/std/gpu/clamp((tr - 0.015f32) / 0.165f32, 0.0f32, 1.0f32)}
+    [f32] trDisc{td * td * (3.0f32 - 2.0f32 * td)}
+    [f32] disc{dtS * dtS * (3.0f32 - 2.0f32 * dtS) * 38.0f32 * sunDiscScale * skyScale * trDisc}
     outR = outR + sunColR * disc; outG = outG + sunColG * disc; outB = outB + sunColB * disc
   }
   /std/gpu/buffer_store(outEnvRgbF32, oBase, /std/gpu/max(0.0f32, outR))
@@ -379,7 +381,7 @@ gve_multi_scatter([f32] tauSun, [f32] p0, [f32] mScat) {
 }
 
 // Kernel 2: Full-resolution progressive blue-noise volumetric clouds
-// (distance-adaptive up to 144 steps, 100% trilinear 128^3 shape & 64^3 detail,
+// (distance-adaptive up to 144 steps, 100% trilinear 64^3 shape & 32^3 detail,
 // 8-octave high-albedo multi-scattering, 6 exponential sun-shadow taps from 20 m)
 // and 48-step non-linear Hillaire 2020 Rayleigh + Mie + Ozone crepuscular rays.
 [compute workgroup_size(64, 1, 1)]
@@ -487,18 +489,18 @@ gve_multi_scatter([f32] tauSun, [f32] p0, [f32] mScat) {
                 if(pH01 > 0.0f32 && pH01 < 1.0f32) {
                   [f32] gV{gve_height_grad(pH01, c1)}
                   if(gV > 0.003f32) {
-                    // Trilinear 128^3 4-ch Perlin-Worley macro shape fetch
+                    // Trilinear 64^3 4-ch Perlin-Worley macro shape fetch
                     [f32] su{(ppx + pH01 * c10) * bs + c5 * 0.037f32}; [f32] sv{pAlt * bs * 1.15f32}; [f32] sw{(ppz + pH01 * c10 * 0.45f32) * bs - c5 * 0.029f32}
-                    [f32] fsx{(su - /std/gpu/floor(su)) * 128.0f32 - 0.5f32}; [f32] fsy{(sv - /std/gpu/floor(sv)) * 128.0f32 - 0.5f32}; [f32] fsz{(sw - /std/gpu/floor(sw)) * 128.0f32 - 0.5f32}
+                    [f32] fsx{(su - /std/gpu/floor(su)) * 64.0f32 - 0.5f32}; [f32] fsy{(sv - /std/gpu/floor(sv)) * 64.0f32 - 0.5f32}; [f32] fsz{(sw - /std/gpu/floor(sw)) * 64.0f32 - 0.5f32}
                     [f32] psx{/std/gpu/floor(fsx)}; [f32] psy{/std/gpu/floor(fsy)}; [f32] psz{/std/gpu/floor(fsz)}
                     [f32] tsx{fsx - psx}; [f32] tsy{fsy - psy}; [f32] tsz{fsz - psz}
-                    [i32] sx0{gcn_wrap_i(convert<i32>(psx), 128)}; [i32] sx1{gcn_wrap_i(sx0 + 1, 128)}
-                    [i32] sy0{gcn_wrap_i(convert<i32>(psy), 128)}; [i32] sy1{gcn_wrap_i(sy0 + 1, 128)}
-                    [i32] sz0{gcn_wrap_i(convert<i32>(psz), 128)}; [i32] sz1{gcn_wrap_i(sz0 + 1, 128)}
-                    [i32] i000{(sz0 * 16384 + sy0 * 128 + sx0) * 4}; [i32] i100{(sz0 * 16384 + sy0 * 128 + sx1) * 4}
-                    [i32] i010{(sz0 * 16384 + sy1 * 128 + sx0) * 4}; [i32] i110{(sz0 * 16384 + sy1 * 128 + sx1) * 4}
-                    [i32] i001{(sz1 * 16384 + sy0 * 128 + sx0) * 4}; [i32] i101{(sz1 * 16384 + sy0 * 128 + sx1) * 4}
-                    [i32] i011{(sz1 * 16384 + sy1 * 128 + sx0) * 4}; [i32] i111{(sz1 * 16384 + sy1 * 128 + sx1) * 4}
+                    [i32] sx0{gcn_wrap_i(convert<i32>(psx), 64)}; [i32] sx1{gcn_wrap_i(sx0 + 1, 64)}
+                    [i32] sy0{gcn_wrap_i(convert<i32>(psy), 64)}; [i32] sy1{gcn_wrap_i(sy0 + 1, 64)}
+                    [i32] sz0{gcn_wrap_i(convert<i32>(psz), 64)}; [i32] sz1{gcn_wrap_i(sz0 + 1, 64)}
+                    [i32] i000{(sz0 * 4096 + sy0 * 64 + sx0) * 4}; [i32] i100{(sz0 * 4096 + sy0 * 64 + sx1) * 4}
+                    [i32] i010{(sz0 * 4096 + sy1 * 64 + sx0) * 4}; [i32] i110{(sz0 * 4096 + sy1 * 64 + sx1) * 4}
+                    [i32] i001{(sz1 * 4096 + sy0 * 64 + sx0) * 4}; [i32] i101{(sz1 * 4096 + sy0 * 64 + sx1) * 4}
+                    [i32] i011{(sz1 * 4096 + sy1 * 64 + sx0) * 4}; [i32] i111{(sz1 * 4096 + sy1 * 64 + sx1) * 4}
                     [f32] w000{(1.0f32 - tsx) * (1.0f32 - tsy) * (1.0f32 - tsz)}; [f32] w100{tsx * (1.0f32 - tsy) * (1.0f32 - tsz)}
                     [f32] w010{(1.0f32 - tsx) * tsy * (1.0f32 - tsz)}; [f32] w110{tsx * tsy * (1.0f32 - tsz)}
                     [f32] w001{(1.0f32 - tsx) * (1.0f32 - tsy) * tsz}; [f32] w101{tsx * (1.0f32 - tsy) * tsz}
@@ -512,18 +514,18 @@ gve_multi_scatter([f32] tauSun, [f32] p0, [f32] mScat) {
                     [f32] bCloud{gve_combine_base(sBase, gV, covM)}
                     if(bCloud > 0.003f32) {
                       [f32] curlO{gve_n2(ppx * 0.16f32, ppz * 0.16f32, c5 + 71.0f32) - 0.5f32}
-                      // Level 1: Mid-scale cauliflower billows (trilinear 64^3 Worley @ ds1)
+                      // Level 1: Mid-scale cauliflower billows (trilinear 32^3 Worley @ ds1)
                       [f32] d1u{ppx * ds1 + curlO * 0.10f32 + c5 * 0.019f32}; [f32] d1v{pAlt * ds1 * 1.15f32}; [f32] d1w{ppz * ds1 - curlO * 0.08f32 + pH01 * 0.06f32}
-                      [f32] fdx{(d1u - /std/gpu/floor(d1u)) * 64.0f32 - 0.5f32}; [f32] fdy{(d1v - /std/gpu/floor(d1v)) * 64.0f32 - 0.5f32}; [f32] fdz{(d1w - /std/gpu/floor(d1w)) * 64.0f32 - 0.5f32}
+                      [f32] fdx{(d1u - /std/gpu/floor(d1u)) * 32.0f32 - 0.5f32}; [f32] fdy{(d1v - /std/gpu/floor(d1v)) * 32.0f32 - 0.5f32}; [f32] fdz{(d1w - /std/gpu/floor(d1w)) * 32.0f32 - 0.5f32}
                       [f32] pdx{/std/gpu/floor(fdx)}; [f32] pdy{/std/gpu/floor(fdy)}; [f32] pdz{/std/gpu/floor(fdz)}
                       [f32] tdx{fdx - pdx}; [f32] tdy{fdy - pdy}; [f32] tdz{fdz - pdz}
-                      [i32] dx0{gcn_wrap_i(convert<i32>(pdx), 64)}; [i32] dx1{gcn_wrap_i(dx0 + 1, 64)}
-                      [i32] dy0{gcn_wrap_i(convert<i32>(pdy), 64)}; [i32] dy1{gcn_wrap_i(dy0 + 1, 64)}
-                      [i32] dz0{gcn_wrap_i(convert<i32>(pdz), 64)}; [i32] dz1{gcn_wrap_i(dz0 + 1, 64)}
-                      [i32] j000{(dz0 * 4096 + dy0 * 64 + dx0) * 3}; [i32] j100{(dz0 * 4096 + dy0 * 64 + dx1) * 3}
-                      [i32] j010{(dz0 * 4096 + dy1 * 64 + dx0) * 3}; [i32] j110{(dz0 * 4096 + dy1 * 64 + dx1) * 3}
-                      [i32] j001{(dz1 * 4096 + dy0 * 64 + dx0) * 3}; [i32] j101{(dz1 * 4096 + dy0 * 64 + dx1) * 3}
-                      [i32] j011{(dz1 * 4096 + dy1 * 64 + dx0) * 3}; [i32] j111{(dz1 * 4096 + dy1 * 64 + dx1) * 3}
+                      [i32] dx0{gcn_wrap_i(convert<i32>(pdx), 32)}; [i32] dx1{gcn_wrap_i(dx0 + 1, 32)}
+                      [i32] dy0{gcn_wrap_i(convert<i32>(pdy), 32)}; [i32] dy1{gcn_wrap_i(dy0 + 1, 32)}
+                      [i32] dz0{gcn_wrap_i(convert<i32>(pdz), 32)}; [i32] dz1{gcn_wrap_i(dz0 + 1, 32)}
+                      [i32] j000{(dz0 * 1024 + dy0 * 32 + dx0) * 3}; [i32] j100{(dz0 * 1024 + dy0 * 32 + dx1) * 3}
+                      [i32] j010{(dz0 * 1024 + dy1 * 32 + dx0) * 3}; [i32] j110{(dz0 * 1024 + dy1 * 32 + dx1) * 3}
+                      [i32] j001{(dz1 * 1024 + dy0 * 32 + dx0) * 3}; [i32] j101{(dz1 * 1024 + dy0 * 32 + dx1) * 3}
+                      [i32] j011{(dz1 * 1024 + dy1 * 32 + dx0) * 3}; [i32] j111{(dz1 * 1024 + dy1 * 32 + dx1) * 3}
                       [f32] dw000{(1.0f32 - tdx) * (1.0f32 - tdy) * (1.0f32 - tdz)}; [f32] dw100{tdx * (1.0f32 - tdy) * (1.0f32 - tdz)}
                       [f32] dw010{(1.0f32 - tdx) * tdy * (1.0f32 - tdz)}; [f32] dw110{tdx * tdy * (1.0f32 - tdz)}
                       [f32] dw001{(1.0f32 - tdx) * (1.0f32 - tdy) * tdz}; [f32] dw101{tdx * (1.0f32 - tdy) * tdz}
@@ -532,18 +534,18 @@ gve_multi_scatter([f32] tauSun, [f32] p0, [f32] mScat) {
                       [f32] dg{dw000 * /std/gpu/buffer_load(cloudDetailF32, j000 + 1) + dw100 * /std/gpu/buffer_load(cloudDetailF32, j100 + 1) + dw010 * /std/gpu/buffer_load(cloudDetailF32, j010 + 1) + dw110 * /std/gpu/buffer_load(cloudDetailF32, j110 + 1) + dw001 * /std/gpu/buffer_load(cloudDetailF32, j001 + 1) + dw101 * /std/gpu/buffer_load(cloudDetailF32, j101 + 1) + dw011 * /std/gpu/buffer_load(cloudDetailF32, j011 + 1) + dw111 * /std/gpu/buffer_load(cloudDetailF32, j111 + 1)}
                       [f32] db{dw000 * /std/gpu/buffer_load(cloudDetailF32, j000 + 2) + dw100 * /std/gpu/buffer_load(cloudDetailF32, j100 + 2) + dw010 * /std/gpu/buffer_load(cloudDetailF32, j010 + 2) + dw110 * /std/gpu/buffer_load(cloudDetailF32, j110 + 2) + dw001 * /std/gpu/buffer_load(cloudDetailF32, j001 + 2) + dw101 * /std/gpu/buffer_load(cloudDetailF32, j101 + 2) + dw011 * /std/gpu/buffer_load(cloudDetailF32, j011 + 2) + dw111 * /std/gpu/buffer_load(cloudDetailF32, j111 + 2)}
                       [f32] dMid{0.625f32 * dr + 0.25f32 * dg + 0.125f32 * db}
-                      // Level 2: Fine outer-skin puffs (trilinear 64^3 Worley @ ds2)
+                      // Level 2: Fine outer-skin puffs (trilinear 32^3 Worley @ ds2)
                       [f32] d2u{ppx * ds2 - curlO * 0.14f32 + c5 * 0.043f32}; [f32] d2v{pAlt * ds2 * 1.15f32}; [f32] d2w{ppz * ds2 + curlO * 0.12f32 + pH01 * 0.09f32}
-                      [f32] f2x{(d2u - /std/gpu/floor(d2u)) * 64.0f32 - 0.5f32}; [f32] f2y{(d2v - /std/gpu/floor(d2v)) * 64.0f32 - 0.5f32}; [f32] f2z{(d2w - /std/gpu/floor(d2w)) * 64.0f32 - 0.5f32}
+                      [f32] f2x{(d2u - /std/gpu/floor(d2u)) * 32.0f32 - 0.5f32}; [f32] f2y{(d2v - /std/gpu/floor(d2v)) * 32.0f32 - 0.5f32}; [f32] f2z{(d2w - /std/gpu/floor(d2w)) * 32.0f32 - 0.5f32}
                       [f32] p2x{/std/gpu/floor(f2x)}; [f32] p2y{/std/gpu/floor(f2y)}; [f32] p2z{/std/gpu/floor(f2z)}
                       [f32] t2x{f2x - p2x}; [f32] t2y{f2y - p2y}; [f32] t2z{f2z - p2z}
-                      [i32] e0x{gcn_wrap_i(convert<i32>(p2x), 64)}; [i32] e1x{gcn_wrap_i(e0x + 1, 64)}
-                      [i32] e0y{gcn_wrap_i(convert<i32>(p2y), 64)}; [i32] e1y{gcn_wrap_i(e0y + 1, 64)}
-                      [i32] e0z{gcn_wrap_i(convert<i32>(p2z), 64)}; [i32] e1z{gcn_wrap_i(e0z + 1, 64)}
-                      [i32] k000{(e0z * 4096 + e0y * 64 + e0x) * 3}; [i32] k100{(e0z * 4096 + e0y * 64 + e1x) * 3}
-                      [i32] k010{(e0z * 4096 + e1y * 64 + e0x) * 3}; [i32] k110{(e0z * 4096 + e1y * 64 + e1x) * 3}
-                      [i32] k001{(e1z * 4096 + e0y * 64 + e0x) * 3}; [i32] k101{(e1z * 4096 + e0y * 64 + e1x) * 3}
-                      [i32] k011{(e1z * 4096 + e1y * 64 + e0x) * 3}; [i32] k111{(e1z * 4096 + e1y * 64 + e1x) * 3}
+                      [i32] e0x{gcn_wrap_i(convert<i32>(p2x), 32)}; [i32] e1x{gcn_wrap_i(e0x + 1, 32)}
+                      [i32] e0y{gcn_wrap_i(convert<i32>(p2y), 32)}; [i32] e1y{gcn_wrap_i(e0y + 1, 32)}
+                      [i32] e0z{gcn_wrap_i(convert<i32>(p2z), 32)}; [i32] e1z{gcn_wrap_i(e0z + 1, 32)}
+                      [i32] k000{(e0z * 1024 + e0y * 32 + e0x) * 3}; [i32] k100{(e0z * 1024 + e0y * 32 + e1x) * 3}
+                      [i32] k010{(e0z * 1024 + e1y * 32 + e0x) * 3}; [i32] k110{(e0z * 1024 + e1y * 32 + e1x) * 3}
+                      [i32] k001{(e1z * 1024 + e0y * 32 + e0x) * 3}; [i32] k101{(e1z * 1024 + e0y * 32 + e1x) * 3}
+                      [i32] k011{(e1z * 1024 + e1y * 32 + e0x) * 3}; [i32] k111{(e1z * 1024 + e1y * 32 + e1x) * 3}
                       [f32] ew000{(1.0f32 - t2x) * (1.0f32 - t2y) * (1.0f32 - t2z)}; [f32] ew100{t2x * (1.0f32 - t2y) * (1.0f32 - t2z)}
                       [f32] ew010{(1.0f32 - t2x) * t2y * (1.0f32 - t2z)}; [f32] ew110{t2x * t2y * (1.0f32 - t2z)}
                       [f32] ew001{(1.0f32 - t2x) * (1.0f32 - t2y) * t2z}; [f32] ew101{t2x * (1.0f32 - t2y) * t2z}
@@ -571,7 +573,7 @@ gve_multi_scatter([f32] tauSun, [f32] p0, [f32] mScat) {
                   [f32] wDepth{tr * integ}
                   depthWeightedT = depthWeightedT + wDepth * tCur
                   depthWeightSum = depthWeightSum + wDepth
-                  // 6 exponential sun-shadow taps starting at 20 m (trilinear 128^3 shape)
+                  // 6 exponential sun-shadow taps starting at 20 m (trilinear 64^3 shape)
                   [f32 mut] tauSun{0.0f32}
                   for([i32 mut] st{0}; st < 6; ++st) {
                     [f32] sd{if(st == 0) { 0.020f32 } else { if(st == 1) { 0.055f32 } else { if(st == 2) { 0.140f32 } else { if(st == 3) { 0.340f32 } else { if(st == 4) { 0.800f32 } else { 1.850f32 } } } } }}
@@ -587,16 +589,16 @@ gve_multi_scatter([f32] tauSun, [f32] p0, [f32] mScat) {
                           [f32] sgV{gve_height_grad(sH01, c1)}
                           if(sgV > 0.003f32) {
                             [f32] qx{(sx + sH01 * c10) * bs + c5 * 0.037f32}; [f32] qy{sAlt * bs * 1.15f32}; [f32] qz{(sz + sH01 * c10 * 0.45f32) * bs - c5 * 0.029f32}
-                            [f32] fqx{(qx - /std/gpu/floor(qx)) * 128.0f32 - 0.5f32}; [f32] fqy{(qy - /std/gpu/floor(qy)) * 128.0f32 - 0.5f32}; [f32] fqz{(qz - /std/gpu/floor(qz)) * 128.0f32 - 0.5f32}
+                            [f32] fqx{(qx - /std/gpu/floor(qx)) * 64.0f32 - 0.5f32}; [f32] fqy{(qy - /std/gpu/floor(qy)) * 64.0f32 - 0.5f32}; [f32] fqz{(qz - /std/gpu/floor(qz)) * 64.0f32 - 0.5f32}
                             [f32] pqx{/std/gpu/floor(fqx)}; [f32] pqy{/std/gpu/floor(fqy)}; [f32] pqz{/std/gpu/floor(fqz)}
                             [f32] tqx{fqx - pqx}; [f32] tqy{fqy - pqy}; [f32] tqz{fqz - pqz}
-                            [i32] qx0{gcn_wrap_i(convert<i32>(pqx), 128)}; [i32] qx1{gcn_wrap_i(qx0 + 1, 128)}
-                            [i32] qy0{gcn_wrap_i(convert<i32>(pqy), 128)}; [i32] qy1{gcn_wrap_i(qy0 + 1, 128)}
-                            [i32] qz0{gcn_wrap_i(convert<i32>(pqz), 128)}; [i32] qz1{gcn_wrap_i(qz0 + 1, 128)}
-                            [i32] q000{(qz0 * 16384 + qy0 * 128 + qx0) * 4}; [i32] q100{(qz0 * 16384 + qy0 * 128 + qx1) * 4}
-                            [i32] q010{(qz0 * 16384 + qy1 * 128 + qx0) * 4}; [i32] q110{(qz0 * 16384 + qy1 * 128 + qx1) * 4}
-                            [i32] q001{(qz1 * 16384 + qy0 * 128 + qx0) * 4}; [i32] q101{(qz1 * 16384 + qy0 * 128 + qx1) * 4}
-                            [i32] q011{(qz1 * 16384 + qy1 * 128 + qx0) * 4}; [i32] q111{(qz1 * 16384 + qy1 * 128 + qx1) * 4}
+                            [i32] qx0{gcn_wrap_i(convert<i32>(pqx), 64)}; [i32] qx1{gcn_wrap_i(qx0 + 1, 64)}
+                            [i32] qy0{gcn_wrap_i(convert<i32>(pqy), 64)}; [i32] qy1{gcn_wrap_i(qy0 + 1, 64)}
+                            [i32] qz0{gcn_wrap_i(convert<i32>(pqz), 64)}; [i32] qz1{gcn_wrap_i(qz0 + 1, 64)}
+                            [i32] q000{(qz0 * 4096 + qy0 * 64 + qx0) * 4}; [i32] q100{(qz0 * 4096 + qy0 * 64 + qx1) * 4}
+                            [i32] q010{(qz0 * 4096 + qy1 * 64 + qx0) * 4}; [i32] q110{(qz0 * 4096 + qy1 * 64 + qx1) * 4}
+                            [i32] q001{(qz1 * 4096 + qy0 * 64 + qx0) * 4}; [i32] q101{(qz1 * 4096 + qy0 * 64 + qx1) * 4}
+                            [i32] q011{(qz1 * 4096 + qy1 * 64 + qx0) * 4}; [i32] q111{(qz1 * 4096 + qy1 * 64 + qx1) * 4}
                             [f32] qw000{(1.0f32 - tqx) * (1.0f32 - tqy) * (1.0f32 - tqz)}; [f32] qw100{tqx * (1.0f32 - tqy) * (1.0f32 - tqz)}
                             [f32] qw010{(1.0f32 - tqx) * tqy * (1.0f32 - tqz)}; [f32] qw110{tqx * tqy * (1.0f32 - tqz)}
                             [f32] qw001{(1.0f32 - tqx) * (1.0f32 - tqy) * tqz}; [f32] qw101{tqx * (1.0f32 - tqy) * tqz}
@@ -698,16 +700,16 @@ gve_multi_scatter([f32] tauSun, [f32] p0, [f32] mScat) {
           if(scov > 0.004f32) {
             [f32] sgV{gve_height_grad(sh01, wc1)}
             [f32] qx{(sx + sh01 * wc10) * wbs + wc5 * 0.037f32}; [f32] qy{sy * wbs * 1.15f32}; [f32] qz{(sz + sh01 * wc10 * 0.45f32) * wbs - wc5 * 0.029f32}
-            [f32] fqx{(qx - /std/gpu/floor(qx)) * 128.0f32 - 0.5f32}; [f32] fqy{(qy - /std/gpu/floor(qy)) * 128.0f32 - 0.5f32}; [f32] fqz{(qz - /std/gpu/floor(qz)) * 128.0f32 - 0.5f32}
+            [f32] fqx{(qx - /std/gpu/floor(qx)) * 64.0f32 - 0.5f32}; [f32] fqy{(qy - /std/gpu/floor(qy)) * 64.0f32 - 0.5f32}; [f32] fqz{(qz - /std/gpu/floor(qz)) * 64.0f32 - 0.5f32}
             [f32] pqx{/std/gpu/floor(fqx)}; [f32] pqy{/std/gpu/floor(fqy)}; [f32] pqz{/std/gpu/floor(fqz)}
             [f32] tqx{fqx - pqx}; [f32] tqy{fqy - pqy}; [f32] tqz{fqz - pqz}
-            [i32] qx0{gcn_wrap_i(convert<i32>(pqx), 128)}; [i32] qx1{gcn_wrap_i(qx0 + 1, 128)}
-            [i32] qy0{gcn_wrap_i(convert<i32>(pqy), 128)}; [i32] qy1{gcn_wrap_i(qy0 + 1, 128)}
-            [i32] qz0{gcn_wrap_i(convert<i32>(pqz), 128)}; [i32] qz1{gcn_wrap_i(qz0 + 1, 128)}
-            [i32] q000{(qz0 * 16384 + qy0 * 128 + qx0) * 4}; [i32] q100{(qz0 * 16384 + qy0 * 128 + qx1) * 4}
-            [i32] q010{(qz0 * 16384 + qy1 * 128 + qx0) * 4}; [i32] q110{(qz0 * 16384 + qy1 * 128 + qx1) * 4}
-            [i32] q001{(qz1 * 16384 + qy0 * 128 + qx0) * 4}; [i32] q101{(qz1 * 16384 + qy0 * 128 + qx1) * 4}
-            [i32] q011{(qz1 * 16384 + qy1 * 128 + qx0) * 4}; [i32] q111{(qz1 * 16384 + qy1 * 128 + qx1) * 4}
+            [i32] qx0{gcn_wrap_i(convert<i32>(pqx), 64)}; [i32] qx1{gcn_wrap_i(qx0 + 1, 64)}
+            [i32] qy0{gcn_wrap_i(convert<i32>(pqy), 64)}; [i32] qy1{gcn_wrap_i(qy0 + 1, 64)}
+            [i32] qz0{gcn_wrap_i(convert<i32>(pqz), 64)}; [i32] qz1{gcn_wrap_i(qz0 + 1, 64)}
+            [i32] q000{(qz0 * 4096 + qy0 * 64 + qx0) * 4}; [i32] q100{(qz0 * 4096 + qy0 * 64 + qx1) * 4}
+            [i32] q010{(qz0 * 4096 + qy1 * 64 + qx0) * 4}; [i32] q110{(qz0 * 4096 + qy1 * 64 + qx1) * 4}
+            [i32] q001{(qz1 * 4096 + qy0 * 64 + qx0) * 4}; [i32] q101{(qz1 * 4096 + qy0 * 64 + qx1) * 4}
+            [i32] q011{(qz1 * 4096 + qy1 * 64 + qx0) * 4}; [i32] q111{(qz1 * 4096 + qy1 * 64 + qx1) * 4}
             [f32] qw000{(1.0f32 - tqx) * (1.0f32 - tqy) * (1.0f32 - tqz)}; [f32] qw100{tqx * (1.0f32 - tqy) * (1.0f32 - tqz)}
             [f32] qw010{(1.0f32 - tqx) * tqy * (1.0f32 - tqz)}; [f32] qw110{tqx * tqy * (1.0f32 - tqz)}
             [f32] qw001{(1.0f32 - tqx) * (1.0f32 - tqy) * tqz}; [f32] qw101{tqx * (1.0f32 - tqy) * tqz}
@@ -769,7 +771,9 @@ gve_multi_scatter([f32] tauSun, [f32] p0, [f32] mScat) {
   [f32 mut] outB{atmInB + atmTrB * (upB * tr + accB)}
   if(sunDiscScale > 0.0f32 && sunY > -0.02f32 && cosT > 0.9992f32) {
     [f32] dtS{/std/gpu/clamp((cosT - 0.9992f32) / 0.0006f32, 0.0f32, 1.0f32)}
-    [f32] disc{dtS * dtS * (3.0f32 - 2.0f32 * dtS) * 38.0f32 * sunDiscScale * skyScale * tr}
+    [f32] td{/std/gpu/clamp((tr - 0.015f32) / 0.165f32, 0.0f32, 1.0f32)}
+    [f32] trDisc{td * td * (3.0f32 - 2.0f32 * td)}
+    [f32] disc{dtS * dtS * (3.0f32 - 2.0f32 * dtS) * 38.0f32 * sunDiscScale * skyScale * trDisc}
     outR = outR + sunColR * disc * atmTrR; outG = outG + sunColG * disc * atmTrG; outB = outB + sunColB * disc * atmTrB
   }
 

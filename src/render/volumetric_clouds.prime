@@ -824,8 +824,8 @@ vol_env_preset([StringView] name) {
     p.presetName = stringFrom("god-rays-clouds")
     p.ambientBoost = 0.70f32
     p.aerialPerspective = 0.72f32
-    p.fog = VolumetricFogSpec{[enabled] true, [density] 0.036f32, [heightFalloffKm] 1.5f32, [anisotropyG] 0.82f32, [godRayStrength] 1.45f32, [tint] Vec3{1.0f32, 0.87f32, 0.60f32}}
-    p.layers.push(vc_add_cumulus_layer(p, 1.6f32, 4.9f32, 68.0f32, 12.0f32, 0.84f32, 0.0f32, 32, Vec3{1.0f32, 0.98f32, 0.95f32}, 0.60f32, 0.82f32, 7.2f32, 1.8f32, 1.2f32, 19.0f32, 0.20f32, 0.84f32, 0.74f32, 3.0f32, 0.45f32, 0.0f32))
+    p.fog = VolumetricFogSpec{[enabled] true, [density] 0.036f32, [heightFalloffKm] 1.5f32, [anisotropyG] 0.82f32, [godRayStrength] 1.55f32, [tint] Vec3{1.0f32, 0.87f32, 0.60f32}}
+    p.layers.push(vc_add_cumulus_layer(p, 1.6f32, 4.9f32, 68.0f32, 12.0f32, 0.84f32, 0.0f32, 32, Vec3{1.0f32, 0.98f32, 0.95f32}, 0.54f32, 0.84f32, 6.8f32, 2.8f32, -0.8f32, 19.0f32, 0.21f32, 0.84f32, 0.78f32, 3.0f32, 0.45f32, 0.0f32))
     p.layers.push(vc_add_cirrus_layer(p, 9.8f32, 11.4f32, 0.040f32, 10, Vec3{1.0f32, 0.94f32, 0.86f32}, 0.16f32, 18.0f32, 2.4f32, 0.7f32, 0.65f32, 23.0f32))
     return(p)
   }
