@@ -331,6 +331,8 @@ ljus_serialize_scene([RenderScene] sc) {
     w.key("opOffset"); w.intValue(convert<i64>(lyr.opOffset))
     w.key("opCount"); w.intValue(convert<i64>(lyr.opCount))
     w.key("constOffset"); w.intValue(convert<i64>(lyr.constOffset))
+    w.key("vdbPath"); w.stringValue(lyr.vdbPath.view())
+    w.key("bakeSeed"); w.intValue(convert<i64>(lyr.bakeSeed))
     w.endObject()
   }
   w.endArray()
@@ -627,6 +629,8 @@ ljus_deserialize_scene([StringView] jsonText) {
       for([i32 mut] li{0}; li < doc.count(lsNode); ++li) {
         [i32] ln{doc.at(lsNode, li)}
         if(doc.isObject(ln)) {
+          [i32] vpNode{doc.get(ln, "vdbPath")}
+          [String] vdbPathStr{if(doc.isString(vpNode)) { lj_str(doc.text(vpNode)) } else { stringFrom("") }}
           sc.volEnv.layers.push(CloudLayerSpec{
             [enabled] lj_r_bool(doc, doc.get(ln, "enabled"), true),
             [baseKm] lj_r_f32(doc, doc.get(ln, "baseKm"), 1.5f32),
@@ -639,7 +643,9 @@ ljus_deserialize_scene([StringView] jsonText) {
             [tint] lj_r_vec3(doc, doc.get(ln, "tint"), Vec3{1.0f32, 0.99f32, 0.97f32}),
             [opOffset] doc.asI32Or(doc.get(ln, "opOffset"), 0),
             [opCount] doc.asI32Or(doc.get(ln, "opCount"), 0),
-            [constOffset] doc.asI32Or(doc.get(ln, "constOffset"), 0)
+            [constOffset] doc.asI32Or(doc.get(ln, "constOffset"), 0),
+            [vdbPath] vdbPathStr,
+            [bakeSeed] doc.asI32Or(doc.get(ln, "bakeSeed"), 0)
           })
         }
       }

@@ -143,6 +143,7 @@ StudioAction() {
   envAddWorley,
   envAddMapRange,
   envAddGodRays,
+  envAddCloudSim,
   envBypassSelected
 }
 
@@ -266,6 +267,7 @@ studio_action_code([StudioAction] a) {
   if(a == StudioAction.envAddWorley) { return(148) }
   if(a == StudioAction.envAddMapRange) { return(149) }
   if(a == StudioAction.envAddGodRays) { return(150) }
+  if(a == StudioAction.envAddCloudSim) { return(151) }
   if(a == StudioAction.envBypassSelected) { return(151) }
   return(0)
 }
@@ -390,6 +392,7 @@ studio_action_from_code([i32] code) {
   if(code == 148) { return(StudioAction.envAddWorley) }
   if(code == 149) { return(StudioAction.envAddMapRange) }
   if(code == 150) { return(StudioAction.envAddGodRays) }
+  if(code == 151) { return(StudioAction.envAddCloudSim) }
   if(code == 151) { return(StudioAction.envBypassSelected) }
   return(StudioAction.none)
 }

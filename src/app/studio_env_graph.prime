@@ -14,6 +14,7 @@ EnvNodeKind() {
   weatherMap,
   cloudNoise3D,
   cloudLayer,
+  cloudSimVolume,
   noiseFbm,
   worley,
   mapRange,
@@ -77,6 +78,7 @@ env_node_kind_label([EnvNodeKind] k) {
   if(k == EnvNodeKind.weatherMap) { return(stringFrom("WeatherMap")) }
   if(k == EnvNodeKind.cloudNoise3D) { return(stringFrom("CloudNoise3D")) }
   if(k == EnvNodeKind.cloudLayer) { return(stringFrom("CloudLayer")) }
+  if(k == EnvNodeKind.cloudSimVolume) { return(stringFrom("CloudSimVolume")) }
   if(k == EnvNodeKind.noiseFbm) { return(stringFrom("NoiseFbm")) }
   if(k == EnvNodeKind.worley) { return(stringFrom("Worley")) }
   if(k == EnvNodeKind.mapRange) { return(stringFrom("MapRange")) }
@@ -89,6 +91,7 @@ env_node_in_count([EnvNodeKind] k) {
   if(k == EnvNodeKind.weatherMap) { return(1) }
   if(k == EnvNodeKind.cloudNoise3D) { return(1) }
   if(k == EnvNodeKind.cloudLayer) { return(2) }
+  if(k == EnvNodeKind.cloudSimVolume) { return(1) }
   if(k == EnvNodeKind.mapRange) { return(1) }
   if(k == EnvNodeKind.volumetricEnv) { return(3) }
   return(0)
@@ -108,6 +111,7 @@ env_node_in_label([EnvNodeKind] k, [i32] pin) {
     if(pin == 0) { return(stringFrom("Prev Layer")) }
     return(stringFrom("Density"))
   }
+  if(k == EnvNodeKind.cloudSimVolume) { return(stringFrom("Prev Layer")) }
   if(k == EnvNodeKind.mapRange) { return(stringFrom("Value")) }
   if(k == EnvNodeKind.volumetricEnv) {
     if(pin == 0) { return(stringFrom("Sky")) }
@@ -123,13 +127,14 @@ env_node_out_label([EnvNodeKind] k, [i32] pin) {
   if(k == EnvNodeKind.weatherMap) { return(stringFrom("Weather")) }
   if(k == EnvNodeKind.cloudNoise3D) { return(stringFrom("Density")) }
   if(k == EnvNodeKind.cloudLayer) { return(stringFrom("Layer")) }
+  if(k == EnvNodeKind.cloudSimVolume) { return(stringFrom("Layer")) }
   if(k == EnvNodeKind.atmosphericFog) { return(stringFrom("Haze")) }
   return(stringFrom("Value"))
 }
 
 [public return<i32> effects(none)]
 env_node_in_pin_type([EnvNodeKind] k, [i32] pin) {
-  if(k == EnvNodeKind.cloudLayer && pin == 0) { return(ENV_PIN_LAYER()) }
+  if((k == EnvNodeKind.cloudLayer || k == EnvNodeKind.cloudSimVolume) && pin == 0) { return(ENV_PIN_LAYER()) }
   if(k == EnvNodeKind.volumetricEnv) {
     if(pin == 0) { return(ENV_PIN_SKY()) }
     if(pin == 1) { return(ENV_PIN_LAYER()) }
@@ -141,7 +146,7 @@ env_node_in_pin_type([EnvNodeKind] k, [i32] pin) {
 [public return<i32> effects(none)]
 env_node_out_pin_type([EnvNodeKind] k) {
   if(k == EnvNodeKind.nishitaSky) { return(ENV_PIN_SKY()) }
-  if(k == EnvNodeKind.cloudLayer) { return(ENV_PIN_LAYER()) }
+  if(k == EnvNodeKind.cloudLayer || k == EnvNodeKind.cloudSimVolume) { return(ENV_PIN_LAYER()) }
   if(k == EnvNodeKind.atmosphericFog) { return(ENV_PIN_FOG()) }
   return(ENV_PIN_FIELD())
 }
@@ -186,6 +191,7 @@ env_node_param_count([EnvNodeKind] k) {
   if(k == EnvNodeKind.weatherMap) { return(4) }
   if(k == EnvNodeKind.cloudNoise3D) { return(4) }
   if(k == EnvNodeKind.cloudLayer) { return(5) }
+  if(k == EnvNodeKind.cloudSimVolume) { return(5) }
   if(k == EnvNodeKind.noiseFbm) { return(3) }
   if(k == EnvNodeKind.worley) { return(2) }
   if(k == EnvNodeKind.mapRange) { return(4) }
@@ -219,6 +225,13 @@ env_node_param_label([EnvNodeKind] k, [i32] idx) {
     if(idx == 2) { return(stringFrom("Extinction")) }
     if(idx == 3) { return(stringFrom("MultiScat")) }
     return(stringFrom("Powder"))
+  }
+  if(k == EnvNodeKind.cloudSimVolume) {
+    if(idx == 0) { return(stringFrom("Base (km)")) }
+    if(idx == 1) { return(stringFrom("Top (km)")) }
+    if(idx == 2) { return(stringFrom("Extinction")) }
+    if(idx == 3) { return(stringFrom("Bake Seed")) }
+    return(stringFrom("Droplet um"))
   }
   if(k == EnvNodeKind.noiseFbm) {
     if(idx == 0) { return(stringFrom("Scale")) }
@@ -271,6 +284,13 @@ env_node_param_range([EnvNodeKind] k, [i32] idx) {
     if(idx == 2) { return(Vec2{0.01f32, 1.2f32}) }
     if(idx == 3) { return(Vec2{0.0f32, 1.0f32}) }
     return(Vec2{0.0f32, 1.0f32})
+  }
+  if(k == EnvNodeKind.cloudSimVolume) {
+    if(idx == 0) { return(Vec2{0.4f32, 10.0f32}) }
+    if(idx == 1) { return(Vec2{1.2f32, 14.0f32}) }
+    if(idx == 2) { return(Vec2{0.1f32, 40.0f32}) }
+    if(idx == 3) { return(Vec2{1.0f32, 999.0f32}) }
+    return(Vec2{5.0f32, 40.0f32})
   }
   if(k == EnvNodeKind.noiseFbm) {
     if(idx == 0) { return(Vec2{0.05f32, 2.0f32}) }
@@ -439,6 +459,11 @@ env_graph_add_node([EnvNodeGraph mut] g, [EnvNodeKind] kind, [bool] isCirrus) {
       n.p0 = 2.2f32; n.p1 = 5.2f32; n.p2 = 0.42f32; n.p3 = 0.78f32; n.p4 = 0.85f32
       n.p5 = 24.0f32; n.p6 = 0.0f32
     }
+  }
+  if(kind == EnvNodeKind.cloudSimVolume) {
+    n.title = stringFrom("CloudSimVolume")
+    n.p0 = 1.8f32; n.p1 = 4.6f32; n.p2 = 16.0f32; n.p3 = 42.0f32; n.p4 = 12.0f32
+    n.p5 = 32.0f32; n.p6 = 0.0f32
   }
   if(kind == EnvNodeKind.noiseFbm) {
     n.p0 = 0.35f32; n.p1 = 3.0f32; n.p2 = 17.0f32
@@ -687,7 +712,7 @@ env_graph_compile([EnvNodeGraph] g, [NishitaSkyConfig mut] outSky, [VolumetricEn
   [i32 mut] guard{0}
   while(cw >= 0 && guard < 12) {
     [i32] lIdx{env_graph_find_index(g, g.wires[cw].fromNode)}
-    if(lIdx < 0 || g.nodes[lIdx].kind != EnvNodeKind.cloudLayer) {
+    if(lIdx < 0 || (g.nodes[lIdx].kind != EnvNodeKind.cloudLayer && g.nodes[lIdx].kind != EnvNodeKind.cloudSimVolume)) {
       cw = -1
     } else {
       if(!g.nodes[lIdx].bypassed) { revLayers.push(lIdx) }
@@ -700,6 +725,19 @@ env_graph_compile([EnvNodeGraph] g, [NishitaSkyConfig mut] outSky, [VolumetricEn
   for([i32 mut] ri{revLayers.count() - 1}; ri >= 0; --ri) {
     if(prog.layers.count() < VOL_LAYER_MAX()) {
       [EnvNode] ln{g.nodes[revLayers[ri]]}
+      if(ln.kind == EnvNodeKind.cloudSimVolume) {
+        [f32] topKm{/std/math/max(ln.p0 + 0.4f32, ln.p1)}
+        prog.layers.push(CloudLayerSpec{
+          [enabled] true, [baseKm] ln.p0, [topKm] topKm, [extinction] ln.p2,
+          [dropletUm] /std/math/clamp(ln.p4, 5.0f32, 40.0f32),
+          [multiScatter] 0.92f32, [powder] 0.80f32,
+          [marchSteps] 32,
+          [tint] Vec3{1.0f32, 0.98f32, 0.95f32},
+          [opOffset] 0, [opCount] 0, [constOffset] 0,
+          [vdbPath] stringFrom(""),
+          [bakeSeed] /std/math/max(1, convert<i32>(ln.p3))
+        })
+      } else {
       [bool] isCirrus{ln.p6 >= 0.5f32}
       [i32] opOff{prog.opsI32.count() / 8}
       [i32] cOff{prog.constsF32.count()}
@@ -741,6 +779,7 @@ env_graph_compile([EnvNodeGraph] g, [NishitaSkyConfig mut] outSky, [VolumetricEn
         [marchSteps] /std/math/clamp(convert<i32>(ln.p5), 8, 40),
         [tint] tint, [opOffset] opOff, [opCount] opCnt, [constOffset] cOff
       })
+      }
     }
   }
 

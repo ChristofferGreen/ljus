@@ -527,6 +527,7 @@ LjusApp() {
     if(act == StudioAction.envAddWorley) { env_graph_add_node(this.envGraph, EnvNodeKind.worley, false); this.statusMsg = stringFrom("Added Worley node"); return() }
     if(act == StudioAction.envAddMapRange) { env_graph_add_node(this.envGraph, EnvNodeKind.mapRange, false); this.statusMsg = stringFrom("Added MapRange node"); return() }
     if(act == StudioAction.envAddGodRays) { env_graph_add_node(this.envGraph, EnvNodeKind.atmosphericFog, false); this.statusMsg = stringFrom("Added God-Rays Fog node"); return() }
+    if(act == StudioAction.envAddCloudSim) { env_graph_add_node(this.envGraph, EnvNodeKind.cloudSimVolume, false); this.statusMsg = stringFrom("Added CloudSimVolume node"); return() }
     if(act == StudioAction.envBypassSelected) {
       if(env_graph_toggle_bypass(this.envGraph, this.envGraph.selectedNodeId)) {
         this.commitEnvGraph()

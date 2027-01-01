@@ -36,6 +36,7 @@ import<"./render/gpu_vol_env.prime">
 import<"./render/sparse_volume.prime">
 import<"./render/gpu_sparse_vol.prime">
 import<"./render/gpu_cloud_baker.prime">
+import<"./render/gpu_cloud_skyscape.prime">
 
 [private return<i32> effects(none)]
 cli_parse_i32([StringView] v, [i32] fallback) {
@@ -160,7 +161,7 @@ cli_print_usage() {
   print_line("       [--bloom <0..1>] [--bloom-threshold <val>] [--denoise-strength <0..1>]")
   print_line("       [--aperture <R>] [--focus <D>] [--blades <N>] [--anamorphic <ratio>]")
   print_line("       [--shutter <0..1>] [--turntable-frames <N>]")
-  print_line("       [--cloud-vdb <path.nvdb>] [--cloud-bake <seed>] [--cloud-mode <front|backlit>] [--cloud-sky <hillaire|pbrt>] [--cloud-ext <scale>]")
+  print_line("       [--cloud-vdb <path.nvdb>] [--cloud-bake <seed>] [--cloud-skyscape <golden|god-rays>] [--cloud-mode <front|backlit>] [--cloud-sky <hillaire|pbrt>] [--cloud-ext <scale>]")
   print_line("       [--no-denoise] [--no-caustics] [--sms]")
 }
 
@@ -197,6 +198,7 @@ main([array<string>] args) {
   [String mut] hdriArg{stringFrom("")}
   [String mut] cloudsArg{stringFrom("")}
   [String mut] cloudVdbPath{stringFrom("")}
+  [String mut] cloudSkyscapeArg{stringFrom("")}
   [i32 mut] cloudBakeSeed{42}
   [bool mut] hasCloudBake{false}
   [String mut] cloudModeArg{stringFrom("front")}
@@ -245,6 +247,7 @@ main([array<string>] args) {
       if(!matched && ljus_str_eq(av, "--hdri")) { hdriArg = val; i = i + 1; matched = true }
       if(!matched && ljus_str_eq(av, "--clouds")) { cloudsArg = val; i = i + 1; matched = true }
       if(!matched && ljus_str_eq(av, "--cloud-vdb")) { cloudVdbPath = val; i = i + 1; matched = true }
+      if(!matched && ljus_str_eq(av, "--cloud-skyscape")) { cloudSkyscapeArg = val; i = i + 1; matched = true }
       if(!matched && ljus_str_eq(av, "--cloud-bake")) { cloudBakeSeed = cli_parse_i32(vv, cloudBakeSeed); hasCloudBake = true; i = i + 1; matched = true }
       if(!matched && ljus_str_eq(av, "--cloud-mode")) { cloudModeArg = val; i = i + 1; matched = true }
       if(!matched && ljus_str_eq(av, "--cloud-sky")) { cloudSkyArg = val; i = i + 1; matched = true }
@@ -281,6 +284,47 @@ main([array<string>] args) {
       print_line_error(a)
       return(1)
     }
+  }
+
+  // Isolated full-frame BVH-instanced multi-cloud skyscape + coupled crepuscular god-rays (--cloud-skyscape).
+  if(cloudSkyscapeArg.view().count() > 0) {
+    if(outPath.view().count() == 0) {
+      cli_print_usage()
+      return(1)
+    }
+    [i32] presetKind{if(ljus_str_eq(cloudSkyscapeArg.view(), "god-rays")) { 1 } else { 0 }}
+    [i64] ta0{ps_os_monotonic_ms()}
+    [CloudSkyscapeAtlas] atlas{build_cloud_skyscape_atlas(192, 128, 192, 2.0f32)}
+    if(!atlas.valid) {
+      print_line_error("Failed to bake multi-cloud skyscape atlas")
+      return(1)
+    }
+    [i64] taMs{ps_os_monotonic_ms() - ta0}
+    [String mut] aInfo{stringFrom("Baked skyscape atlas: ")}
+    aInfo.appendI64(convert<i64>(atlas.numAssets)); aInfo.append(" assets, ")
+    aInfo.appendI64(convert<i64>(atlas.totalBricks)); aInfo.append(" total bricks in ")
+    aInfo.appendI64(taMs); aInfo.append(" ms")
+    print_line(aInfo)
+
+    [CloudSkyscapeScene mut] csc{build_cloud_skyscape_preset(presetKind, atlas.numAssets)}
+    if(hasExposureOverride) { csc.exposureEv = exposure }
+    [i64] tr0{ps_os_monotonic_ms()}
+    [vector<i32>] rgba{render_cloud_skyscape_gpu_rgba8(atlas, csc, width, height, spp)}
+    [vector<u8>] pngBytes{encode_png_rgba_as_rgb(rgba, width, height)}
+    if(cli_write_file_u8(outPath, pngBytes) != 0) {
+      print_line_error("Failed to write output PNG:")
+      print_line_error(outPath)
+      return(1)
+    }
+    [i64] trMs{ps_os_monotonic_ms() - tr0}
+    [String mut] done{stringFrom("Rendered cloud skyscape (")}
+    done.appendString(cloudSkyscapeArg); done.append(") ")
+    done.appendI64(convert<i64>(width)); done.append("x"); done.appendI64(convert<i64>(height))
+    done.append(" @ "); done.appendI64(convert<i64>(spp)); done.append(" spp (")
+    done.appendI64(convert<i64>(csc.instCount)); done.append(" instances) in ")
+    done.appendI64(trMs); done.append(" ms -> "); done.appendString(outPath)
+    print_line(done)
+    return(0)
   }
 
   // Isolated full-frame GPU procedural cloud baker + unbiased MC renderer (--cloud-bake).

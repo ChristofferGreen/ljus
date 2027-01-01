@@ -50,6 +50,8 @@ CloudLayerSpec() {
   [public i32] opOffset{0}
   [public i32] opCount{0}
   [public i32] constOffset{0}
+  [public String] vdbPath{stringFrom("")}
+  [public i32] bakeSeed{0}
 }
 
 [public struct]

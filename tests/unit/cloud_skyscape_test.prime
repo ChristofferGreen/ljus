@@ -1,0 +1,106 @@
+// Unit tests for Milestone 3: multi-cloud skyscape atlas packing, instance AABBs,
+// CloudSimVolume node compilation, and .ljus v1 vdbPath/bakeSeed round-trip.
+import /std/collections/*
+import /std/math/*
+import /std/text/*
+import /std/text/view/*
+import<"../../src/math/mat4.prime">
+import<"../../src/render/sparse_volume.prime">
+import<"../../src/render/gpu_cloud_skyscape.prime">
+import<"../../src/render/volumetric_clouds.prime">
+import<"../../src/render/nishita_sky.prime">
+import<"../../src/render/integrator_wavefront.prime">
+import<"../../src/io/scene_helpers.prime">
+import<"../../src/io/ljus_scene.prime">
+import<"../../src/app/studio_env_graph.prime">
+
+[private return<SparseBrickVolume> effects(heap_alloc)]
+make_tiny_brick_vol([i32] bx, [i32] by, [i32] bz, [f32] peak) {
+  [SparseBrickVolume mut] v{sparse_volume_new(bx, by, bz, -8.0f32, 0.0f32, -8.0f32, 1.0f32)}
+  [vector<f32> mut] b512{vector<f32>()}
+  for([i32 mut] k{0}; k < 512; ++k) { b512.push(0.0f32) }
+  b512[0] = peak
+  sparse_volume_set_brick(v, 0, 0, 0, b512)
+  return(v)
+}
+
+[test return<void> effects(heap_alloc)]
+test_skyscape_atlas_packing_and_offsets() {
+  [SparseBrickVolume] v0{make_tiny_brick_vol(2, 2, 2, 0.7f32)}
+  [SparseBrickVolume] v1{make_tiny_brick_vol(3, 2, 2, 0.9f32)}
+  [CloudSkyscapeAtlas mut] atlas{CloudSkyscapeAtlas{}}
+  cloud_skyscape_atlas_push(atlas, v0)
+  cloud_skyscape_atlas_push(atlas, v1)
+
+  if(!atlas.valid) { panic(1) }
+  if(atlas.numAssets != 2) { panic(2) }
+  if(atlas.totalBricks != 2) { panic(3) }
+  if(atlas.brickData.count() != 1024) { panic(4) }
+  // Asset 0 cellOffset = 0, Asset 1 cellOffset = 8 (2*2*2)
+  if(atlas.assetMetaI32[3] != 0) { panic(5) }
+  if(atlas.assetMetaI32[7] != 8) { panic(6) }
+  // Global brick index for Asset 1's brick (0,0,0) must be offset to 1.
+  if(atlas.brickIndex[0] != 0) { panic(7) }
+  if(atlas.brickIndex[8] != 1) { panic(8) }
+  if(atlas.brickIndex[1] != -1) { panic(9) }
+}
+
+[test return<void> effects(heap_alloc)]
+test_skyscape_presets_and_rotated_aabbs() {
+  [CloudSkyscapeScene] golden{build_cloud_skyscape_preset(0, 4)}
+  [CloudSkyscapeScene] godRays{build_cloud_skyscape_preset(1, 4)}
+  if(golden.instCount < 16 || golden.instCount > 28) { panic(10) }
+  if(godRays.instCount < 14 || godRays.instCount > 28) { panic(11) }
+  if(godRays.mieScatterKm < 0.025f32) { panic(12) }
+
+  // Verify every rotated world AABB is strictly valid and encloses its center.
+  for([i32 mut] i{0}; i < godRays.instCount; ++i) {
+    [i32] ib{i * csk_inst_stride()}
+    [f32] cx{godRays.instF32[ib + 0]}; [f32] cy{godRays.instF32[ib + 1]}; [f32] cz{godRays.instF32[ib + 2]}
+    [f32] minX{godRays.instF32[ib + 10]}; [f32] minY{godRays.instF32[ib + 11]}; [f32] minZ{godRays.instF32[ib + 12]}
+    [f32] maxX{godRays.instF32[ib + 13]}; [f32] maxY{godRays.instF32[ib + 14]}; [f32] maxZ{godRays.instF32[ib + 15]}
+    if(!(minX < cx && cx < maxX)) { panic(13) }
+    if(!(minY < cy && cy < maxY)) { panic(14) }
+    if(!(minZ < cz && cz < maxZ)) { panic(15) }
+  }
+}
+
+[test return<void> effects(heap_alloc)]
+test_ljus_cloud_layer_vdb_and_seed_roundtrip() {
+  [RenderScene mut] sc{RenderScene{}}
+  sc.volEnv.enabled = true
+  sc.volEnv.presetName = stringFrom("sim-cloud-test")
+  sc.volEnv.layers.push(CloudLayerSpec{
+    [enabled] true, [baseKm] 1.8f32, [topKm] 4.6f32, [extinction] 24.0f32,
+    [dropletUm] 12.0f32, [multiScatter] 0.92f32, [powder] 0.80f32,
+    [marchSteps] 32, [tint] Vec3{1.0f32, 0.98f32, 0.95f32},
+    [vdbPath] stringFrom("assets/cumulus_hero.nvdb"),
+    [bakeSeed] 137
+  })
+  [String] json{ljus_serialize_scene(sc)}
+  [LjusSceneLoadResult] loaded{ljus_deserialize_scene(json.view())}
+  if(!loaded.ok) { panic(20) }
+  if(loaded.scene.volEnv.layers.count() != 1) { panic(21) }
+  [CloudLayerSpec] lyr{loaded.scene.volEnv.layers[0]}
+  if(!ljus_str_eq(lyr.vdbPath.view(), "assets/cumulus_hero.nvdb")) { panic(22) }
+  if(lyr.bakeSeed != 137) { panic(23) }
+}
+
+[test return<void> effects(heap_alloc)]
+test_env_graph_cloud_sim_volume_compiles() {
+  [EnvNodeGraph mut] g{env_graph_preset("clear-sky")}
+  [i32 mut] rootId{-1}
+  for([i32 mut] i{0}; i < g.nodes.count(); ++i) {
+    if(g.nodes[i].kind == EnvNodeKind.volumetricEnv) { rootId = g.nodes[i].id }
+  }
+  if(rootId < 0) { panic(30) }
+  [i32] simId{env_graph_add_node(g, EnvNodeKind.cloudSimVolume, false)}
+  if(!env_graph_connect(g, simId, 0, rootId, 1)) { panic(31) }
+
+  [NishitaSkyConfig mut] sky{NishitaSkyConfig{}}
+  [VolumetricEnvProgram mut] vol{VolumetricEnvProgram{}}
+  env_graph_compile(g, sky, vol)
+  if(!vol.enabled) { panic(32) }
+  if(vol.layers.count() != 1) { panic(33) }
+  if(vol.layers[0].bakeSeed != 42) { panic(34) }
+}

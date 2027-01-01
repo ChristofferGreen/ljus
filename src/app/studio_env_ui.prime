@@ -35,6 +35,7 @@ eu_pin_color([i32] pinType) {
 eu_header_color([EnvNodeKind] k) {
   if(k == EnvNodeKind.nishitaSky) { return(0x1E3A5CFFu64) }
   if(k == EnvNodeKind.cloudLayer) { return(0x4B3618FFu64) }
+  if(k == EnvNodeKind.cloudSimVolume) { return(0x234452FFu64) }
   if(k == EnvNodeKind.atmosphericFog) { return(0x4A3D1AFFu64) }
   if(k == EnvNodeKind.volumetricEnv) { return(0x382848FFu64) }
   return(0x1D3B32FFu64)
@@ -208,8 +209,9 @@ studio_draw_env_drawer(
   eu_btn(canvas, ui.hits, bx, dy + 5.0f64, 52.0f64, 20.0f64, "Clear Sky", StudioAction.envPresetClearSky, ljus_str_eq(g.activePreset.view(), "clear-sky")); bx = bx + 62.0f64
 
   // Quick-add buttons on right half of toolbar
-  if(bx + 360.0f64 < dx + dw) {
+  if(bx + 426.0f64 < dx + dw) {
     eu_btn(canvas, ui.hits, bx, dy + 5.0f64, 58.0f64, 20.0f64, "+ Cumulus", StudioAction.envAddCumulus, false); bx = bx + 62.0f64
+    eu_btn(canvas, ui.hits, bx, dy + 5.0f64, 62.0f64, 20.0f64, "+ SimCloud", StudioAction.envAddCloudSim, false); bx = bx + 66.0f64
     eu_btn(canvas, ui.hits, bx, dy + 5.0f64, 48.0f64, 20.0f64, "+ Cirrus", StudioAction.envAddCirrus, false); bx = bx + 52.0f64
     eu_btn(canvas, ui.hits, bx, dy + 5.0f64, 60.0f64, 20.0f64, "+ NoiseFbm", StudioAction.envAddNoiseFbm, false); bx = bx + 64.0f64
     eu_btn(canvas, ui.hits, bx, dy + 5.0f64, 50.0f64, 20.0f64, "+ Worley", StudioAction.envAddWorley, false); bx = bx + 54.0f64
