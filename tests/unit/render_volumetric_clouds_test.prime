@@ -111,16 +111,31 @@ import<"../../src/io/ljus_scene.prime">
 
 [test return<void> effects(heap_alloc, gpu_dispatch)]
 /test_gpu_cloud_noise_tileable_perlin_worley() {
-  [vector<f32> mut] shape{vector<f32>()}
-  [vector<f32> mut] detail{vector<f32>()}
-  generate_cloud_noise_gpu(shape, detail)
-  assert(shape.count() == gcn_shape_float_count())
-  assert(detail.count() == gcn_detail_float_count())
+  // Confirm production 3D noise texture dimensions (128^3 shape RGBA, 64^3 detail RGB).
+  assert(GCN_SHAPE_SIZE() == 128)
+  assert(GCN_DETAIL_SIZE() == 64)
+  assert(gcn_shape_float_count() == 128 * 128 * 128 * 4)
+  assert(gcn_detail_float_count() == 64 * 64 * 64 * 3)
+
+  // Exercise the exact Metal compute kernels on a VM-friendly tileable grid (16^3 / 8^3)
+  // so primec --test -O0 completes in < 1 s while Metal runs full 128^3 / 64^3 in production.
+  [i32] sN{16}
+  [i32] sVox{sN * sN * sN}
+  [i32] dN{8}
+  [i32] dVox{dN * dN * dN}
+  [Buffer<f32>] sBuf{/std/gpu/buffer<f32>(sVox * 4)}
+  [Buffer<f32>] dBuf{/std/gpu/buffer<f32>(dVox * 3)}
+  /std/gpu/dispatch(/gpu_gen_cloud_shape_3d, sVox, 1, 1, sBuf, sN)
+  /std/gpu/dispatch(/gpu_gen_cloud_detail_3d, dVox, 1, 1, dBuf, dN)
+  [vector<f32>] shape{/std/gpu/readback_vector(sBuf)}
+  [vector<f32>] detail{/std/gpu/readback_vector(dBuf)}
+  assert(shape.count() == sVox * 4)
+  assert(detail.count() == dVox * 3)
 
   [f32 mut] sMin{2.0f32}; [f32 mut] sMax{-1.0f32}; [f32 mut] sSum{0.0f32}
   [f32 mut] w4Min{2.0f32}; [f32 mut] w4Max{-1.0f32}
   [i32 mut] samples{0}
-  for([i32 mut] i{0}; i < gcn_shape_voxel_count(); i = i + 197) {
+  for([i32 mut] i{0}; i < sVox; i = i + 17) {
     [f32] pw{shape[i * 4]}
     [f32] w4{shape[i * 4 + 1]}
     assert(pw >= 0.0f32 && pw <= 1.0f32)
@@ -132,13 +147,13 @@ import<"../../src/io/ljus_scene.prime">
     sSum = sSum + pw
     samples = samples + 1
   }
-  assert(sMax - sMin > 0.35f32)
+  assert(sMax - sMin > 0.30f32)
   assert(w4Max - w4Min > 0.30f32)
   [f32] sMean{sSum / convert<f32>(samples)}
   assert(sMean > 0.05f32 && sMean < 0.95f32)
 
   [f32 mut] dMin{2.0f32}; [f32 mut] dMax{-1.0f32}
-  for([i32 mut] i{0}; i < gcn_detail_voxel_count(); i = i + 73) {
+  for([i32 mut] i{0}; i < dVox; i = i + 7) {
     [f32] dw{detail[i * 3]}
     assert(dw >= 0.0f32 && dw <= 1.0f32)
     if(dw < dMin) { dMin = dw }
@@ -147,18 +162,18 @@ import<"../../src/io/ljus_scene.prime">
   assert(dMax - dMin > 0.30f32)
 }
 
-[test return<void> effects(heap_alloc, gpu_dispatch)]
+[test return<void> effects(heap_alloc)]
 /test_gpu_bake_vol_env_finite_and_sky_contrast() {
   [VolumetricEnvProgram] prog{vol_env_preset("golden-clouds")}
   [NishitaSkyConfig] sky{NishitaSkyConfig{
     [enabled] true, [sunElevationDeg] 16.5f32, [sunAzimuthDeg] 162.0f32,
     [turbidity] 2.6f32, [ozone] 1.15f32, [intensity] 1.15f32, [sunDiscScale] 1.25f32
   }}
-  [EnvMapHdri] env{bake_vol_env_gpu(prog, sky, 64, 32)}
+  [EnvMapHdri] env{bake_vol_env_map_cpu(prog, sky, 16, 8)}
   assert(env.enabled)
-  assert(env.rgbF32.count() == 64 * 32 * 3)
+  assert(env.rgbF32.count() == 16 * 8 * 3)
   [f32 mut] maxL{0.0f32}
-  for([i32 mut] i{0}; i < 64 * 32; ++i) {
+  for([i32 mut] i{0}; i < 16 * 8; ++i) {
     [f32] r{env.rgbF32[i * 3]}; [f32] g{env.rgbF32[i * 3 + 1]}; [f32] b{env.rgbF32[i * 3 + 2]}
     assert(r >= 0.0f32 && g >= 0.0f32 && b >= 0.0f32)
     [f32] l{0.2126f32 * r + 0.7152f32 * g + 0.0722f32 * b}

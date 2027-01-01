@@ -812,21 +812,21 @@ vol_env_preset([StringView] name) {
 
   if(vc_eq(name, "golden-clouds")) {
     p.presetName = stringFrom("golden-clouds")
-    p.ambientBoost = 0.62f32
-    p.aerialPerspective = 0.14f32
-    p.fog = VolumetricFogSpec{[enabled] true, [density] 0.001f32, [heightFalloffKm] 1.3f32, [anisotropyG] 0.78f32, [godRayStrength] 0.35f32, [tint] Vec3{1.0f32, 0.90f32, 0.68f32}}
-    p.layers.push(vc_add_cumulus_layer(p, 1.5f32, 5.4f32, 2.85f32, 12.0f32, 0.44f32, 0.92f32, 32, Vec3{1.0f32, 0.99f32, 0.98f32}, 0.53f32, 0.90f32, 13.5f32, 4.2f32, -2.1f32, 11.0f32, 0.26f32, 0.95f32, 0.74f32, 3.2f32, 0.75f32, 0.15f32))
-    p.layers.push(vc_add_cirrus_layer(p, 9.8f32, 11.4f32, 0.025f32, 12, Vec3{1.0f32, 0.96f32, 0.90f32}, 0.28f32, 18.0f32, 2.6f32, 0.9f32, 0.75f32, 7.0f32))
+    p.ambientBoost = 0.80f32
+    p.aerialPerspective = 0.62f32
+    p.fog = VolumetricFogSpec{[enabled] true, [density] 0.002f32, [heightFalloffKm] 1.3f32, [anisotropyG] 0.78f32, [godRayStrength] 0.55f32, [tint] Vec3{1.0f32, 0.90f32, 0.68f32}}
+    p.layers.push(vc_add_cumulus_layer(p, 1.5f32, 5.4f32, 54.0f32, 12.0f32, 0.88f32, 0.0f32, 32, Vec3{1.0f32, 0.99f32, 0.97f32}, 0.56f32, 0.82f32, 10.5f32, 3.8f32, -1.8f32, 11.0f32, 0.17f32, 0.82f32, 0.72f32, 3.0f32, 0.55f32, 0.15f32))
+    p.layers.push(vc_add_cirrus_layer(p, 9.8f32, 11.4f32, 0.045f32, 12, Vec3{1.0f32, 0.96f32, 0.90f32}, 0.22f32, 18.0f32, 2.6f32, 0.9f32, 0.75f32, 7.0f32))
     return(p)
   }
 
   if(vc_eq(name, "god-rays-clouds")) {
     p.presetName = stringFrom("god-rays-clouds")
-    p.ambientBoost = 0.42f32
-    p.aerialPerspective = 0.10f32
-    p.fog = VolumetricFogSpec{[enabled] true, [density] 0.088f32, [heightFalloffKm] 1.4f32, [anisotropyG] 0.83f32, [godRayStrength] 1.0f32, [tint] Vec3{1.0f32, 0.84f32, 0.48f32}}
-    p.layers.push(vc_add_cumulus_layer(p, 1.6f32, 4.6f32, 3.90f32, 12.0f32, 0.38f32, 0.94f32, 32, Vec3{1.0f32, 0.98f32, 0.96f32}, 0.74f32, 0.88f32, 9.5f32, 1.8f32, 1.2f32, 19.0f32, 0.27f32, 0.96f32, 0.74f32, 3.2f32, 0.55f32, 0.0f32))
-    p.layers.push(vc_add_cirrus_layer(p, 9.8f32, 11.4f32, 0.020f32, 10, Vec3{1.0f32, 0.94f32, 0.86f32}, 0.20f32, 18.0f32, 2.4f32, 0.7f32, 0.65f32, 23.0f32))
+    p.ambientBoost = 0.70f32
+    p.aerialPerspective = 0.72f32
+    p.fog = VolumetricFogSpec{[enabled] true, [density] 0.036f32, [heightFalloffKm] 1.5f32, [anisotropyG] 0.82f32, [godRayStrength] 1.45f32, [tint] Vec3{1.0f32, 0.87f32, 0.60f32}}
+    p.layers.push(vc_add_cumulus_layer(p, 1.6f32, 4.9f32, 68.0f32, 12.0f32, 0.84f32, 0.0f32, 32, Vec3{1.0f32, 0.98f32, 0.95f32}, 0.60f32, 0.82f32, 7.2f32, 1.8f32, 1.2f32, 19.0f32, 0.20f32, 0.84f32, 0.74f32, 3.0f32, 0.45f32, 0.0f32))
+    p.layers.push(vc_add_cirrus_layer(p, 9.8f32, 11.4f32, 0.040f32, 10, Vec3{1.0f32, 0.94f32, 0.86f32}, 0.16f32, 18.0f32, 2.4f32, 0.7f32, 0.65f32, 23.0f32))
     return(p)
   }
 
@@ -835,8 +835,8 @@ vol_env_preset([StringView] name) {
     p.ambientBoost = 0.75f32
     p.aerialPerspective = 0.70f32
     p.fog = VolumetricFogSpec{[enabled] true, [density] 0.028f32, [heightFalloffKm] 1.6f32, [anisotropyG] 0.76f32, [godRayStrength] 1.65f32, [tint] Vec3{0.82f32, 0.86f32, 0.94f32}}
-    p.layers.push(vc_add_cumulus_layer(p, 1.2f32, 6.5f32, 0.18f32, 20.0f32, 0.68f32, 0.90f32, 34, Vec3{0.82f32, 0.85f32, 0.90f32}, 0.72f32, 0.92f32, 13.0f32, 0.8f32, -2.5f32, 5.0f32, 0.22f32, 0.78f32, 0.60f32, 2.6f32, 0.85f32, 0.85f32))
-    p.layers.push(vc_add_cirrus_layer(p, 9.5f32, 11.6f32, 0.020f32, 10, Vec3{0.88f32, 0.90f32, 0.96f32}, 0.50f32, 17.0f32, 2.8f32, 1.2f32, 0.75f32, 31.0f32))
+    p.layers.push(vc_add_cumulus_layer(p, 1.2f32, 6.5f32, 82.0f32, 20.0f32, 0.78f32, 0.0f32, 34, Vec3{0.82f32, 0.85f32, 0.90f32}, 0.72f32, 0.92f32, 13.0f32, 0.8f32, -2.5f32, 5.0f32, 0.13f32, 0.78f32, 0.55f32, 2.6f32, 0.85f32, 0.85f32))
+    p.layers.push(vc_add_cirrus_layer(p, 9.5f32, 11.6f32, 0.16f32, 10, Vec3{0.88f32, 0.90f32, 0.96f32}, 0.50f32, 17.0f32, 2.8f32, 1.2f32, 0.75f32, 31.0f32))
     return(p)
   }
 
@@ -845,15 +845,15 @@ vol_env_preset([StringView] name) {
     p.ambientBoost = 1.05f32
     p.aerialPerspective = 0.40f32
     p.fog = VolumetricFogSpec{[enabled] true, [density] 0.008f32, [heightFalloffKm] 1.2f32, [anisotropyG] 0.72f32, [godRayStrength] 0.35f32, [tint] Vec3{0.92f32, 0.95f32, 1.0f32}}
-    p.layers.push(vc_add_cirrus_layer(p, 8.8f32, 11.4f32, 0.030f32, 16, Vec3{1.0f32, 0.98f32, 0.96f32}, 0.62f32, 15.0f32, 3.0f32, 1.1f32, 0.82f32, 13.0f32))
+    p.layers.push(vc_add_cirrus_layer(p, 8.8f32, 11.4f32, 0.14f32, 16, Vec3{1.0f32, 0.98f32, 0.96f32}, 0.62f32, 15.0f32, 3.0f32, 1.1f32, 0.82f32, 13.0f32))
     return(p)
   }
 
   // Default: "fair-cumulus"
   p.presetName = stringFrom("fair-cumulus")
   p.fog = VolumetricFogSpec{[enabled] true, [density] 0.012f32, [heightFalloffKm] 1.4f32, [anisotropyG] 0.76f32, [godRayStrength] 0.65f32, [tint] Vec3{0.96f32, 0.97f32, 1.0f32}}
-  p.layers.push(vc_add_cumulus_layer(p, 1.5f32, 4.5f32, 0.088f32, 14.0f32, 0.86f32, 0.76f32, 28, Vec3{1.0f32, 0.99f32, 0.98f32}, 0.50f32, 0.52f32, 15.0f32, 1.8f32, 0.6f32, 1.0f32, 0.23f32, 0.68f32, 0.55f32, 2.3f32, 0.45f32, 0.0f32))
-  p.layers.push(vc_add_cirrus_layer(p, 9.5f32, 11.5f32, 0.018f32, 10, Vec3{1.0f32, 0.99f32, 1.0f32}, 0.42f32, 19.0f32, 2.2f32, 0.6f32, 0.62f32, 17.0f32))
+  p.layers.push(vc_add_cumulus_layer(p, 1.5f32, 4.5f32, 48.0f32, 14.0f32, 0.90f32, 0.0f32, 28, Vec3{1.0f32, 0.99f32, 0.98f32}, 0.52f32, 0.52f32, 15.0f32, 1.8f32, 0.6f32, 1.0f32, 0.14f32, 0.68f32, 0.50f32, 2.3f32, 0.45f32, 0.0f32))
+  p.layers.push(vc_add_cirrus_layer(p, 9.5f32, 11.5f32, 0.09f32, 10, Vec3{1.0f32, 0.99f32, 1.0f32}, 0.42f32, 19.0f32, 2.2f32, 0.6f32, 0.62f32, 17.0f32))
   return(p)
 }
 
