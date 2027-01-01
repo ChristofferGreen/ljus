@@ -185,7 +185,7 @@ gve_eval_sky_ch(
   [f32] bO0r{0.000650f32}; [f32] bO0g{0.001881f32}; [f32] bO0b{0.000085f32}
   [f32] bR0{if(ch == 0) { bR0r } else { if(ch == 1) { bR0g } else { bR0b } }}
   [f32] bO0{if(ch == 0) { bO0r } else { if(ch == 1) { bO0g } else { bO0b } }}
-  [f32] sunIrrBase{if(ch == 0) { 16.5f32 } else { if(ch == 1) { 15.6f32 } else { 15.2f32 } }}
+  [f32] sunIrrBase{if(ch == 0) { 7.2f32 } else { if(ch == 1) { 6.8f32 } else { 7.6f32 } }}
   [f32] sunIrr{sunIrrBase * skyScale}
   [f32] bM0t{bM0s * 1.08f32}
 
@@ -194,8 +194,8 @@ gve_eval_sky_ch(
   [f32] udt{tTop / 12.0f32}
   [f32 mut] inScat{0.0f32}
   [f32 mut] tr{1.0f32}
-  // Pure Rayleigh azure sky-blue multiple scattering (eliminates dusty grey-blue wash).
-  [f32] msTint{if(ch == 0) { 0.06f32 } else { if(ch == 1) { 0.28f32 } else { 1.00f32 } }}
+  // Vivid cerulean Rayleigh sky-blue multiple scattering (kept < 1.0 HDR so AgX stays rich!).
+  [f32] msTint{if(ch == 0) { 0.04f32 } else { if(ch == 1) { 0.22f32 } else { 1.00f32 } }}
   [f32] dayFac{/std/gpu/clamp(sunY * 2.8f32 + 0.18f32, 0.10f32, 1.0f32) * skyScale}
 
   for([i32 mut] i{0}; i < 12; ++i) {
@@ -209,7 +209,7 @@ gve_eval_sky_ch(
     [f32] cM{gve_sun_chapman(alt, sunY, mieH)}
     [f32] cO{15.0f32 * dO / /std/gpu/max(0.08f32, sunY)}
     [f32] tSun{/std/gpu/exp(-(bR0 * cR + bM0t * cM + bO0 * cO))}
-    [f32] ms{msTint * dayFac * 0.036f32 * (sR + sMs * 0.25f32)}
+    [f32] ms{msTint * dayFac * 0.024f32 * (sR + sMs * 0.15f32)}
     [f32] sIn{sunIrr * tSun * (sR * phR + sMs * phM) + ms}
     [f32] st{/std/gpu/exp(-sExt * udt)}
     inScat = inScat + tr * sIn * ((1.0f32 - st) / /std/gpu/max(1.0e-6f32, sExt))
@@ -231,7 +231,7 @@ gve_eval_sky_ch(
 gve_sun_irr_ch([i32] ch, [f32] altKm, [f32] sunY, [f32] skyScale, [f32] mieH, [f32] bM0s) {
   [f32] bR0{if(ch == 0) { 0.005802f32 } else { if(ch == 1) { 0.013558f32 } else { 0.033100f32 } }}
   [f32] bO0{if(ch == 0) { 0.000650f32 } else { if(ch == 1) { 0.001881f32 } else { 0.000085f32 } }}
-  [f32] sunIrrBase{if(ch == 0) { 29.0f32 } else { if(ch == 1) { 28.0f32 } else { 27.0f32 } }}
+  [f32] sunIrrBase{if(ch == 0) { 32.0f32 } else { if(ch == 1) { 30.8f32 } else { 29.5f32 } }}
   [f32] sunIrr{sunIrrBase * skyScale}
   [f32] cR{gve_sun_chapman(altKm, sunY, 8.0f32)}
   [f32] cM{gve_sun_chapman(altKm, sunY, mieH)}
@@ -303,7 +303,7 @@ gve_ratio_track_sun(
   [f32] fogFalloff{/std/gpu/buffer_load(volGlobalsF32, 11)}; [f32] fogAniso{/std/gpu/buffer_load(volGlobalsF32, 12)}
   [f32] godRayStr{/std/gpu/buffer_load(volGlobalsF32, 13)}
   [f32] mieH{/std/gpu/max(1.2f32, fogFalloff)}
-  [f32] bM0s{if(fogOn > 0.5f32 && fogDens > 0.005f32) { 0.0014f32 + fogDens * 0.52f32 * /std/gpu/max(0.2f32, godRayStr) } else { 0.0012f32 }}
+  [f32] bM0s{if(fogOn > 0.5f32 && fogDens > 0.005f32) { 0.0010f32 + fogDens * 0.48f32 * /std/gpu/max(0.2f32, godRayStr) } else { 0.0008f32 }}
   [i32] oBase{gid * 3}
 
   if(d0y <= 0.0f32) {
@@ -335,10 +335,10 @@ gve_ratio_track_sun(
     [f32] dispR{gcd_disp_radius_km()}
     [f32] invMaj{1.0f32 / ext}
 
-    // 1 MC sample per env texel clamped <= 12.0 (excluding solar disc) for smooth reflections!
+    // 8 stratified MC samples per env texel clamped <= 10.0 (excluding solar disc) for silky water reflections!
     if(tEnter > 0.0f32 && tExit > tEnter) {
       [f32 mut] sumR{0.0f32}; [f32 mut] sumG{0.0f32}; [f32 mut] sumB{0.0f32}
-      for([i32 mut] sp{0}; sp < 1; ++sp) {
+      for([i32 mut] sp{0}; sp < 8; ++sp) {
         [f32] pathSeed{convert<f32>(px) * 0.754877f32 + convert<f32>(py) * 0.569840f32 + convert<f32>(sp) * 0.618034f32 + 0.13f32}
         [f32 mut] rngK{1.0f32 + convert<f32>(sp) * 19.3f32}
         [f32 mut] rox{d0x * tEnter}; [f32 mut] roy{d0y * tEnter}; [f32 mut] roz{d0z * tEnter}
@@ -413,18 +413,18 @@ gve_ratio_track_sun(
           }
         }
         if(hitCloud != 0) {
-          sumR = sumR + /std/gpu/clamp(accR, 0.0f32, 12.0f32)
-          sumG = sumG + /std/gpu/clamp(accG, 0.0f32, 12.0f32)
-          sumB = sumB + /std/gpu/clamp(accB, 0.0f32, 12.0f32)
+          sumR = sumR + /std/gpu/clamp(accR, 0.0f32, 10.0f32)
+          sumG = sumG + /std/gpu/clamp(accG, 0.0f32, 10.0f32)
+          sumB = sumB + /std/gpu/clamp(accB, 0.0f32, 10.0f32)
         } else {
-          sumR = sumR + /std/gpu/clamp(skyR, 0.0f32, 12.0f32)
-          sumG = sumG + /std/gpu/clamp(skyG, 0.0f32, 12.0f32)
-          sumB = sumB + /std/gpu/clamp(skyB, 0.0f32, 12.0f32)
+          sumR = sumR + /std/gpu/clamp(skyR, 0.0f32, 10.0f32)
+          sumG = sumG + /std/gpu/clamp(skyG, 0.0f32, 10.0f32)
+          sumB = sumB + /std/gpu/clamp(skyB, 0.0f32, 10.0f32)
         }
       }
-      outR = sumR
-      outG = sumG
-      outB = sumB
+      outR = sumR * 0.125f32
+      outG = sumG * 0.125f32
+      outB = sumB * 0.125f32
     }
   }
 
@@ -481,7 +481,7 @@ gve_ratio_track_sun(
   [f32] fogTR{/std/gpu/buffer_load(volGlobalsF32, 14)}; [f32] fogTG{/std/gpu/buffer_load(volGlobalsF32, 15)}; [f32] fogTB{/std/gpu/buffer_load(volGlobalsF32, 16)}
 
   [f32] mieH{/std/gpu/max(1.2f32, fogFalloff)}
-  [f32] bM0s{if(fogOn > 0.5f32 && fogDens > 0.005f32) { 0.0014f32 + fogDens * 0.62f32 * /std/gpu/max(0.25f32, godRayStr) } else { 0.0012f32 }}
+  [f32] bM0s{if(fogOn > 0.5f32 && fogDens > 0.005f32) { 0.0010f32 + fogDens * 0.56f32 * /std/gpu/max(0.25f32, godRayStr) } else { 0.0008f32 }}
   [f32] bM0a{bM0s * 0.08f32}
   [f32] cosT0{d0x * sunX + d0y * sunY + d0z * sunZ}
   [f32] dispR{gcd_disp_radius_km()}
@@ -617,17 +617,18 @@ gve_ratio_track_sun(
   [f32] bO0r{0.000650f32}; [f32] bO0g{0.001881f32}; [f32] bO0b{0.000085f32}
   [f32 mut] atmInR{0.0f32}; [f32 mut] atmInG{0.0f32}; [f32 mut] atmInB{0.0f32}
   [f32 mut] atmTrR{1.0f32}; [f32 mut] atmTrG{1.0f32}; [f32 mut] atmTrB{1.0f32}
-  [f32] atmStart{0.15f32}
-  [f32] atmEnd{/std/gpu/max(atmStart + 0.05f32, /std/gpu/min(90.0f32, firstScatterT))}
+  [f32] atmStart{0.25f32}
+  [f32] atmEnd{/std/gpu/max(atmStart + 0.05f32, /std/gpu/min(88.0f32, firstScatterT))}
   [f32] atmSpan{atmEnd - atmStart}
   [f32] gJit{gve_rand(pathSeed, 991.0f32)}
-  [f32] sunIrrR{16.5f32 * skyScale}; [f32] sunIrrG{15.6f32 * skyScale}; [f32] sunIrrB{15.2f32 * skyScale}
+  // Calibrated below 1.0 HDR so AgX preserves deep vivid cerulean Rayleigh sky!
+  [f32] sunIrrR{7.2f32 * skyScale}; [f32] sunIrrG{6.8f32 * skyScale}; [f32] sunIrrB{7.6f32 * skyScale}
   [f32] dayFac{/std/gpu/clamp(sunY * 2.8f32 + 0.18f32, 0.10f32, 1.0f32) * skyScale}
 
-  for([i32 mut] gi{0}; gi < 14; ++gi) {
-    [f32] u0{convert<f32>(gi) / 14.0f32}
-    [f32] u1{convert<f32>(gi + 1) / 14.0f32}
-    [f32] um{(convert<f32>(gi) + gJit) / 14.0f32}
+  for([i32 mut] gi{0}; gi < 18; ++gi) {
+    [f32] u0{convert<f32>(gi) / 18.0f32}
+    [f32] u1{convert<f32>(gi + 1) / 18.0f32}
+    [f32] um{(convert<f32>(gi) + gJit) / 18.0f32}
     [f32] gt0{atmStart + atmSpan * (0.35f32 * u0 + 0.65f32 * u0 * u0)}
     [f32] gt1{atmStart + atmSpan * (0.35f32 * u1 + 0.65f32 * u1 * u1)}
     [f32] adt{gt1 - gt0}
@@ -651,10 +652,10 @@ gve_ratio_track_sun(
       }
     }
 
-    [f32] msW{dayFac * 0.036f32 * (0.20f32 + 0.80f32 * tCloudSun)}
-    [f32] sInR{sunIrrR * tSunR * tCloudSun * (sRr * phR + sMs * phM * fogTR) + msW * 0.06f32 * (sRr + sMs * 0.25f32)}
-    [f32] sInG{sunIrrG * tSunG * tCloudSun * (sRg * phR + sMs * phM * fogTG) + msW * 0.28f32 * (sRg + sMs * 0.25f32)}
-    [f32] sInB{sunIrrB * tSunB * tCloudSun * (sRb * phR + sMs * phM * fogTB) + msW * 1.00f32 * (sRb + sMs * 0.25f32)}
+    [f32] msW{dayFac * 0.024f32 * (0.20f32 + 0.80f32 * tCloudSun)}
+    [f32] sInR{sunIrrR * tSunR * tCloudSun * (sRr * phR + sMs * phM * fogTR) + msW * 0.04f32 * (sRr + sMs * 0.15f32)}
+    [f32] sInG{sunIrrG * tSunG * tCloudSun * (sRg * phR + sMs * phM * fogTG) + msW * 0.22f32 * (sRg + sMs * 0.15f32)}
+    [f32] sInB{sunIrrB * tSunB * tCloudSun * (sRb * phR + sMs * phM * fogTB) + msW * 1.00f32 * (sRb + sMs * 0.15f32)}
     [f32] stR{/std/gpu/exp(-tRr * adt)}; [f32] stG{/std/gpu/exp(-tRg * adt)}; [f32] stB{/std/gpu/exp(-tRb * adt)}
     atmInR = atmInR + atmTrR * sInR * ((1.0f32 - stR) / /std/gpu/max(1.0e-6f32, tRr))
     atmInG = atmInG + atmTrG * sInG * ((1.0f32 - stG) / /std/gpu/max(1.0e-6f32, tRg))

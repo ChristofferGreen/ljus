@@ -189,31 +189,31 @@ gcd_cloud_sdf(
       if(hSpawn < spawnProb) {
         [f32] jx{gcd_hash2(cx, cz, seedF + 11.7f32)}
         [f32] jz{gcd_hash2(cx, cz, seedF + 23.3f32)}
-        [f32] ccx{(cx + 0.16f32 + 0.68f32 * jx) * cellKm}
-        [f32] ccz{(cz + 0.16f32 + 0.68f32 * jz) * cellKm}
+        [f32] ccx{(cx + 0.28f32 + 0.44f32 * jx) * cellKm}
+        [f32] ccz{(cz + 0.28f32 + 0.44f32 * jz) * cellKm}
         [f32] ex{qx - ccx}; [f32] ez{qz - ccz}
-        [f32] maxR{cellKm * 0.62f32}
+        [f32] maxR{cellKm * 0.90f32}
         if(/std/gpu/abs(ex) < maxR + bestSdf && /std/gpu/abs(ez) < maxR + bestSdf) {
           [f32] jh{gcd_hash2(cx, cz, seedF + 37.9f32)}
-          [f32] szJ{0.80f32 + 0.38f32 * gcd_hash2(cx, cz, seedF + 91.1f32)}
-          [f32] towerH{/std/gpu/clamp(thick * (0.48f32 + 0.48f32 * jh) * (0.72f32 + 0.34f32 * ct), thick * 0.38f32, thick * 0.96f32)}
+          [f32] szJ{0.85f32 + 0.25f32 * gcd_hash2(cx, cz, seedF + 91.1f32)}
+          [f32] towerH{/std/gpu/clamp(thick * (0.52f32 + 0.44f32 * jh) * (0.76f32 + 0.30f32 * ct), thick * 0.42f32, thick * 0.96f32)}
 
-          // Wide flat horizontal cumulus shelf (~2.4:1 horizontal-to-vertical aspect).
-          [f32] shelfW{cellKm * (0.38f32 + 0.14f32 * covC) * szJ}
-          [f32] shelfH{/std/gpu/max(0.45f32, shelfW * 0.24f32)}
-          [f32] shelfD{shelfW * (0.72f32 + 0.28f32 * gcd_hash2(cx, cz, seedF + 43.3f32))}
+          // Wide flat horizontal cumulus shelf (~2.2:1 aspect), strictly bounded inside cell neighborhood.
+          [f32] shelfW{cellKm * (0.28f32 + 0.08f32 * covC) * szJ}
+          [f32] shelfH{/std/gpu/max(0.45f32, shelfW * 0.27f32)}
+          [f32] shelfD{shelfW * (0.74f32 + 0.24f32 * gcd_hash2(cx, cz, seedF + 43.3f32))}
           [f32 mut] tSdf{gcd_ellipsoid_sdf(ex, alt - (baseKm + shelfH * 0.55f32), ez, shelfW, shelfH, shelfD)}
 
-          // Unrolled 2 asymmetric, stepped, off-center convective turrets (matches fast 3-lobe footprint).
-          [f32] o1x{(gcd_hash2(cx, cz, seedF + 101.0f32) * 2.0f32 - 1.0f32) * shelfW * 0.65f32}
-          [f32] o1z{(gcd_hash2(cx, cz, seedF + 108.1f32) * 2.0f32 - 1.0f32) * shelfD * 0.58f32}
-          [f32] rx1{shelfW * 0.44f32}; [f32] ry1{towerH * 0.34f32}; [f32] rz1{shelfD * 0.42f32}
-          [f32] d1{gcd_ellipsoid_sdf(ex - o1x, alt - (baseKm + towerH * 0.38f32), ez - o1z, rx1, ry1, rz1)}
+          // Unrolled 2 asymmetric, stepped, off-center convective turrets strictly inside cell bounds.
+          [f32] o1x{(gcd_hash2(cx, cz, seedF + 101.0f32) * 2.0f32 - 1.0f32) * shelfW * 0.42f32}
+          [f32] o1z{(gcd_hash2(cx, cz, seedF + 108.1f32) * 2.0f32 - 1.0f32) * shelfD * 0.38f32}
+          [f32] rx1{shelfW * 0.40f32}; [f32] ry1{towerH * 0.36f32}; [f32] rz1{shelfD * 0.38f32}
+          [f32] d1{gcd_ellipsoid_sdf(ex - o1x, alt - (baseKm + towerH * 0.40f32), ez - o1z, rx1, ry1, rz1)}
 
-          [f32] o2x{(gcd_hash2(cx, cz, seedF + 120.7f32) * 2.0f32 - 1.0f32) * shelfW * 0.54f32}
-          [f32] o2z{(gcd_hash2(cx, cz, seedF + 127.8f32) * 2.0f32 - 1.0f32) * shelfD * 0.48f32}
-          [f32] rx2{shelfW * 0.30f32}; [f32] ry2{towerH * 0.36f32}; [f32] rz2{shelfD * 0.28f32}
-          [f32] d2{gcd_ellipsoid_sdf(ex - o2x, alt - (baseKm + towerH * 0.64f32), ez - o2z, rx2, ry2, rz2)}
+          [f32] o2x{(gcd_hash2(cx, cz, seedF + 120.7f32) * 2.0f32 - 1.0f32) * shelfW * 0.36f32}
+          [f32] o2z{(gcd_hash2(cx, cz, seedF + 127.8f32) * 2.0f32 - 1.0f32) * shelfD * 0.34f32}
+          [f32] rx2{shelfW * 0.28f32}; [f32] ry2{towerH * 0.38f32}; [f32] rz2{shelfD * 0.26f32}
+          [f32] d2{gcd_ellipsoid_sdf(ex - o2x, alt - (baseKm + towerH * 0.66f32), ez - o2z, rx2, ry2, rz2)}
 
           tSdf = gcd_smin(gcd_smin(tSdf, d1, 0.38f32), d2, 0.34f32)
           bestSdf = gcd_smin(bestSdf, tSdf, 0.24f32)
