@@ -775,7 +775,7 @@ gve_multi_scatter([f32] tauSun, [f32] p0, [f32] mScat) {
     [f32] dirR{sunIrrR * tSunR * tCloudSun * (sRr * phR + sMs * phM * fogTR)}
     [f32] dirG{sunIrrG * tSunG * tCloudSun * (sRg * phR + sMs * phM * fogTG)}
     [f32] dirB{sunIrrB * tSunB * tCloudSun * (sRb * phR + sMs * phM * fogTB)}
-    [f32] sInR{dirR + psiMs * 0.006f32 * (sRr + sMs)}; [f32] sInG{dirG + psiMs * 0.015f32 * (sRg + sMs)}; [f32] sInB{dirB + psiMs * 0.042f32 * (sRb + sMs)}
+    [f32] sInR{dirR + psiMs * 0.030f32 * (sRr + sMs)}; [f32] sInG{dirG + psiMs * 0.058f32 * (sRg + sMs)}; [f32] sInB{dirB + psiMs * 0.135f32 * (sRb + sMs)}
     [f32] stR{/std/gpu/exp(-tRr * adt)}; [f32] stG{/std/gpu/exp(-tRg * adt)}; [f32] stB{/std/gpu/exp(-tRb * adt)}
     [f32] inR{(1.0f32 - stR) / /std/gpu/max(1.0e-6f32, tRr)}; [f32] inG{(1.0f32 - stG) / /std/gpu/max(1.0e-6f32, tRg)}; [f32] inB{(1.0f32 - stB) / /std/gpu/max(1.0e-6f32, tRb)}
     atmInR = atmInR + atmTrR * sInR * inR; atmInG = atmInG + atmTrG * sInG * inG; atmInB = atmInB + atmTrB * sInB * inB
@@ -801,9 +801,9 @@ gve_multi_scatter([f32] tauSun, [f32] p0, [f32] mScat) {
       [f32] tSunG{/std/gpu/exp(-(bR0g * cRr + (bM0s + bM0a) * cMm + bO0g * cOo))}
       [f32] tSunB{/std/gpu/exp(-(bR0b * cRr + (bM0s + bM0a) * cMm + bO0b * cOo))}
       [f32] psiMs{skyScale * /std/gpu/clamp(sunY * 2.5f32 + 0.30f32, 0.20f32, 1.0f32)}
-      [f32] sInR{sunIrrR * tSunR * (sRr * phR + sMs * phM) + psiMs * 0.006f32 * (sRr + sMs)}
-      [f32] sInG{sunIrrG * tSunG * (sRg * phR + sMs * phM) + psiMs * 0.015f32 * (sRg + sMs)}
-      [f32] sInB{sunIrrB * tSunB * (sRb * phR + sMs * phM) + psiMs * 0.042f32 * (sRb + sMs)}
+      [f32] sInR{sunIrrR * tSunR * (sRr * phR + sMs * phM) + psiMs * 0.038f32 * (sRr + sMs)}
+      [f32] sInG{sunIrrG * tSunG * (sRg * phR + sMs * phM) + psiMs * 0.072f32 * (sRg + sMs)}
+      [f32] sInB{sunIrrB * tSunB * (sRb * phR + sMs * phM) + psiMs * 0.160f32 * (sRb + sMs)}
       [f32] stR{/std/gpu/exp(-tRr * udt)}; [f32] stG{/std/gpu/exp(-tRg * udt)}; [f32] stB{/std/gpu/exp(-tRb * udt)}
       [f32] inR{(1.0f32 - stR) / /std/gpu/max(1.0e-6f32, tRr)}; [f32] inG{(1.0f32 - stG) / /std/gpu/max(1.0e-6f32, tRg)}; [f32] inB{(1.0f32 - stB) / /std/gpu/max(1.0e-6f32, tRb)}
       upR = upR + upTrR * sInR * inR; upG = upG + upTrG * sInG * inG; upB = upB + upTrB * sInB * inB
