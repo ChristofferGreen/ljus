@@ -35,6 +35,7 @@ import<"./render/volumetric_clouds.prime">
 import<"./render/gpu_vol_env.prime">
 import<"./render/sparse_volume.prime">
 import<"./render/gpu_sparse_vol.prime">
+import<"./render/gpu_cloud_baker.prime">
 
 [private return<i32> effects(none)]
 cli_parse_i32([StringView] v, [i32] fallback) {
@@ -159,7 +160,7 @@ cli_print_usage() {
   print_line("       [--bloom <0..1>] [--bloom-threshold <val>] [--denoise-strength <0..1>]")
   print_line("       [--aperture <R>] [--focus <D>] [--blades <N>] [--anamorphic <ratio>]")
   print_line("       [--shutter <0..1>] [--turntable-frames <N>]")
-  print_line("       [--cloud-vdb <path.nvdb>] [--cloud-mode <front|backlit>] [--cloud-sky <hillaire|pbrt>] [--cloud-ext <scale>]")
+  print_line("       [--cloud-vdb <path.nvdb>] [--cloud-bake <seed>] [--cloud-mode <front|backlit>] [--cloud-sky <hillaire|pbrt>] [--cloud-ext <scale>]")
   print_line("       [--no-denoise] [--no-caustics] [--sms]")
 }
 
@@ -196,9 +197,12 @@ main([array<string>] args) {
   [String mut] hdriArg{stringFrom("")}
   [String mut] cloudsArg{stringFrom("")}
   [String mut] cloudVdbPath{stringFrom("")}
+  [i32 mut] cloudBakeSeed{42}
+  [bool mut] hasCloudBake{false}
   [String mut] cloudModeArg{stringFrom("front")}
   [String mut] cloudSkyArg{stringFrom("hillaire")}
   [f32 mut] cloudExtScale{1.15f32}
+  [bool mut] hasCloudExtOverride{false}
   [f32 mut] cloudCoverageOverride{0.55f32}
   [bool mut] hasCloudCoverage{false}
   [String mut] exportScenePath{stringFrom("")}
@@ -241,9 +245,10 @@ main([array<string>] args) {
       if(!matched && ljus_str_eq(av, "--hdri")) { hdriArg = val; i = i + 1; matched = true }
       if(!matched && ljus_str_eq(av, "--clouds")) { cloudsArg = val; i = i + 1; matched = true }
       if(!matched && ljus_str_eq(av, "--cloud-vdb")) { cloudVdbPath = val; i = i + 1; matched = true }
+      if(!matched && ljus_str_eq(av, "--cloud-bake")) { cloudBakeSeed = cli_parse_i32(vv, cloudBakeSeed); hasCloudBake = true; i = i + 1; matched = true }
       if(!matched && ljus_str_eq(av, "--cloud-mode")) { cloudModeArg = val; i = i + 1; matched = true }
       if(!matched && ljus_str_eq(av, "--cloud-sky")) { cloudSkyArg = val; i = i + 1; matched = true }
-      if(!matched && ljus_str_eq(av, "--cloud-ext")) { cloudExtScale = /std/math/max(0.01f32, cli_parse_f32(vv, cloudExtScale)); i = i + 1; matched = true }
+      if(!matched && ljus_str_eq(av, "--cloud-ext")) { cloudExtScale = /std/math/max(0.01f32, cli_parse_f32(vv, cloudExtScale)); hasCloudExtOverride = true; i = i + 1; matched = true }
       if(!matched && ljus_str_eq(av, "--cloud-coverage")) { cloudCoverageOverride = /std/math/clamp(cli_parse_f32(vv, cloudCoverageOverride), 0.0f32, 1.0f32); hasCloudCoverage = true; i = i + 1; matched = true }
       if(!matched && ljus_str_eq(av, "--export-scene")) { exportScenePath = val; i = i + 1; matched = true }
       if(!matched && ljus_str_eq(av, "--out")) { outPath = val; i = i + 1; matched = true }
@@ -276,6 +281,72 @@ main([array<string>] args) {
       print_line_error(a)
       return(1)
     }
+  }
+
+  // Isolated full-frame GPU procedural cloud baker + unbiased MC renderer (--cloud-bake).
+  if(hasCloudBake) {
+    if(outPath.view().count() == 0) {
+      cli_print_usage()
+      return(1)
+    }
+    [i64] tb0{ps_os_monotonic_ms()}
+    [SparseBrickVolume] vol{bake_procedural_cloud_gpu(cloudBakeSeed, 0, 256, 160, 256, 2.0f32)}
+    if(!vol.valid) {
+      print_line_error("Failed to bake procedural GPU cloud volume")
+      return(1)
+    }
+    [i64] tbMs{ps_os_monotonic_ms() - tb0}
+    [String mut] bInfo{stringFrom("Baked procedural GPU cloud (seed=")}
+    bInfo.appendI64(convert<i64>(cloudBakeSeed)); bInfo.append("): ")
+    bInfo.appendI64(convert<i64>(vol.numBricks)); bInfo.append(" bricks, grid ")
+    bInfo.appendI64(convert<i64>(vol.bx)); bInfo.append("x"); bInfo.appendI64(convert<i64>(vol.by)); bInfo.append("x"); bInfo.appendI64(convert<i64>(vol.bz))
+    bInfo.append(" in "); bInfo.appendI64(tbMs); bInfo.append(" ms")
+    print_line(bInfo)
+
+    [Vec3] cx{Vec3{(vol.bminX + vol.bmaxX) * 0.5f32, (vol.bminY + vol.bmaxY) * 0.5f32, (vol.bminZ + vol.bmaxZ) * 0.5f32}}
+    [bool] isBacklit{ljus_str_eq(cloudModeArg.view(), "backlit")}
+    [i32 mut] skyMode{1}
+    if(ljus_str_eq(cloudSkyArg.view(), "pbrt")) { skyMode = 0 }
+    [SparseCloudRenderParams mut] cp{SparseCloudRenderParams{}}
+    cp.fovYDeg = 31.07f32
+    if(hasCloudExtOverride) { cp.extScale = cloudExtScale } else { cp.extScale = 0.58f32 }
+    cp.dropletUm = 12.0f32
+    cp.singleAlbedo = 0.999f32
+    cp.maxBounces = 96
+    cp.skyMode = skyMode
+    if(hasExposureOverride) { cp.exposureEv = exposure } else { cp.exposureEv = 0.0f32 }
+
+    if(isBacklit) {
+      cp.camEye = Vec3{cx.x - 630.0f32, cx.y - 88.0f32, cx.z + 90.0f32}
+      cp.camTarget = Vec3{cx.x, cx.y - 16.0f32, cx.z}
+      cp.camUp = Vec3{0.0f32, 1.0f32, 0.0f32}
+      cp.sunDir = vec3_normalize(Vec3{0.92f32, 0.21f32, -0.18f32})
+      cp.sunRadiance = Vec3{7.2f32, 6.2f32, 4.9f32}
+      if(!hasExposureOverride) { cp.exposureEv = 0.05f32 }
+    } else {
+      cp.camEye = Vec3{cx.x - 630.0f32, cx.y - 80.0f32, cx.z - 25.0f32}
+      cp.camTarget = Vec3{cx.x, cx.y - 18.0f32, cx.z}
+      cp.camUp = Vec3{0.0f32, 1.0f32, 0.0f32}
+      cp.sunDir = vec3_normalize(Vec3{-0.5826f32, 0.7660f32, 0.2717f32})
+      cp.sunRadiance = Vec3{7.8f32, 7.1f32, 6.0f32}
+      if(!hasExposureOverride) { cp.exposureEv = 0.20f32 }
+    }
+
+    [i64] tr0{ps_os_monotonic_ms()}
+    [vector<i32>] rgba{render_sparse_cloud_gpu_rgba8(vol, cp, width, height, spp)}
+    [vector<u8>] pngBytes{encode_png_rgba_as_rgb(rgba, width, height)}
+    if(cli_write_file_u8(outPath, pngBytes) != 0) {
+      print_line_error("Failed to write output PNG:")
+      print_line_error(outPath)
+      return(1)
+    }
+    [i64] trMs{ps_os_monotonic_ms() - tr0}
+    [String mut] done{stringFrom("Rendered baked cloud ")}
+    done.appendI64(convert<i64>(width)); done.append("x"); done.appendI64(convert<i64>(height))
+    done.append(" @ "); done.appendI64(convert<i64>(spp)); done.append(" spp in ")
+    done.appendI64(trMs); done.append(" ms -> "); done.appendString(outPath)
+    print_line(done)
+    return(0)
   }
 
   // Isolated full-frame NanoVDB sparse-brick unbiased MC cloud renderer (--cloud-vdb).

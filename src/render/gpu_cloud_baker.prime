@@ -1,0 +1,509 @@
+// GPU Compute Buoyant-Parcel + Multi-Step Curl-Advected + 5-Octave 3D Worley Cloud Baker.
+// 100% Pure PrimeStruct, zero bitwise ops, zero structs/vectors/AddressOfLocal inside [compute]
+// kernels so Apple Metal 3.0 lowers natively with cpu_fallbacks=0.
+//
+// Pipeline:
+//   Pass 1 (/gpu_bake_cloud_parcels):  ~72 asymmetric buoyant thermal parcels -> smooth-min SDF
+//                                      with undulating condensation base -> continuous base field.
+//   Pass 2 (/gpu_advect_cloud_curl):   4 ping-pong divergence-free 3D curl advection steps
+//                                      (macro -> mid -> fine -> micro) with updraft & wind shear.
+//   Pass 3 (/gpu_sculpt_cloud_worley): 5-octave true 3D 27-neighbor Worley cauliflower sculpting
+//                                      (domain-warped) + wispy Perlin edge tendrils.
+//   Pass 4 (cloud_baker_compact_sparse): Pack active 8x8x8 bricks into SparseBrickVolume with
+//                                        exact per-brick [min, max] majorants.
+//
+// Pure domain module (zero /std/ui/* or FFI imports) so primec --test runs on the VM.
+import /std/collections/*
+import /std/math/*
+import<"sparse_volume.prime">
+
+// ---------------------------------------------------------------------------
+// Pure-Scalar Hash, RNG & Smooth Noise Helpers (VM + Metal safe)
+// ---------------------------------------------------------------------------
+
+[private return<i32> effects(none)]
+gcb_rng_next([i32] sIn) {
+  [i32] s{if(sIn <= 0 || sIn >= 2147483647) { 123457 } else { sIn }}
+  [i32] k{s / 44488}
+  [i32 mut] next{48271 * (s - k * 44488) - 3399 * k}
+  if(next <= 0) { next = next + 2147483647 }
+  return(next)
+}
+
+[private return<f32> effects(none)]
+gcb_rand01([i32] s) {
+  return(/std/math/clamp(convert<f32>(s) * 4.656612875e-10f32, 0.0f32, 0.999999f32))
+}
+
+[private return<f32> effects(none)]
+gcb_rand_sym([i32] s) {
+  return(gcb_rand01(s) * 2.0f32 - 1.0f32)
+}
+
+[private return<f32> effects(none)]
+gcb_h3([i32] ix, [i32] iy, [i32] iz, [f32] salt) {
+  [f32] v{/std/gpu/sin(convert<f32>(ix) * 127.1f32 + convert<f32>(iy) * 311.7f32 + convert<f32>(iz) * 74.7f32 + salt * 19.37f32) * 43758.5453f32}
+  return(v - /std/gpu/floor(v))
+}
+
+[private return<f32> effects(none)]
+gcb_fade([f32] t) {
+  return(t * t * t * (t * (t * 6.0f32 - 15.0f32) + 10.0f32))
+}
+
+[private return<f32> effects(none)]
+gcb_smoothstep([f32] e0, [f32] e1, [f32] x) {
+  [f32] t{/std/gpu/clamp((x - e0) / /std/gpu/max(1.0e-5f32, e1 - e0), 0.0f32, 1.0f32)}
+  return(t * t * (3.0f32 - 2.0f32 * t))
+}
+
+[private return<f32> effects(none)]
+gcb_smin([f32] a, [f32] b, [f32] k) {
+  if(k <= 1.0e-6f32) { return(/std/gpu/min(a, b)) }
+  [f32] h{/std/gpu/max(k - /std/gpu/abs(a - b), 0.0f32) / k}
+  return(/std/gpu/min(a, b) - h * h * k * 0.25f32)
+}
+
+[private return<f32> effects(none)]
+gcb_grad3([i32] ix, [i32] iy, [i32] iz, [f32] dx, [f32] dy, [f32] dz, [f32] salt) {
+  [f32] gx{gcb_h3(ix, iy, iz, salt) * 2.0f32 - 1.0f32}
+  [f32] gy{gcb_h3(ix, iy, iz, salt + 13.71f32) * 2.0f32 - 1.0f32}
+  [f32] gz{gcb_h3(ix, iy, iz, salt + 37.93f32) * 2.0f32 - 1.0f32}
+  [f32] invL{1.0f32 / /std/gpu/sqrt(gx * gx + gy * gy + gz * gz + 1.0e-5f32)}
+  return((gx * dx + gy * dy + gz * dz) * invL)
+}
+
+// Non-tiling smooth 3D gradient Perlin noise in [-1, 1].
+[private return<f32> effects(none)]
+gcb_perlin3([f32] px, [f32] py, [f32] pz, [f32] salt) {
+  [f32] fx0{/std/gpu/floor(px)}; [f32] fy0{/std/gpu/floor(py)}; [f32] fz0{/std/gpu/floor(pz)}
+  [i32] ix{convert<i32>(fx0)}; [i32] iy{convert<i32>(fy0)}; [i32] iz{convert<i32>(fz0)}
+  [f32] lx{px - fx0}; [f32] ly{py - fy0}; [f32] lz{pz - fz0}
+  [f32] ux{gcb_fade(lx)}; [f32] uy{gcb_fade(ly)}; [f32] uz{gcb_fade(lz)}
+
+  [f32] n000{gcb_grad3(ix, iy, iz, lx, ly, lz, salt)}
+  [f32] n100{gcb_grad3(ix + 1, iy, iz, lx - 1.0f32, ly, lz, salt)}
+  [f32] n010{gcb_grad3(ix, iy + 1, iz, lx, ly - 1.0f32, lz, salt)}
+  [f32] n110{gcb_grad3(ix + 1, iy + 1, iz, lx - 1.0f32, ly - 1.0f32, lz, salt)}
+  [f32] n001{gcb_grad3(ix, iy, iz + 1, lx, ly, lz - 1.0f32, salt)}
+  [f32] n101{gcb_grad3(ix + 1, iy, iz + 1, lx - 1.0f32, ly, lz - 1.0f32, salt)}
+  [f32] n011{gcb_grad3(ix, iy + 1, iz + 1, lx, ly - 1.0f32, lz - 1.0f32, salt)}
+  [f32] n111{gcb_grad3(ix + 1, iy + 1, iz + 1, lx - 1.0f32, ly - 1.0f32, lz - 1.0f32, salt)}
+
+  [f32] x00{n000 + (n100 - n000) * ux}; [f32] x10{n010 + (n110 - n010) * ux}
+  [f32] x01{n001 + (n101 - n001) * ux}; [f32] x11{n011 + (n111 - n011) * ux}
+  [f32] y0{x00 + (x10 - x00) * uy}; [f32] y1{x01 + (x11 - x01) * uy}
+  return(y0 + (y1 - y0) * uz)
+}
+
+// True 3D 27-neighbor inverted Worley cellular noise (1 - F1) in [0, 1].
+// Produces crisp spherical cauliflower billows at arbitrary frequency.
+[private return<f32> effects(none)]
+gcb_worley3([f32] px, [f32] py, [f32] pz, [f32] salt) {
+  [f32] fcx{/std/gpu/floor(px)}; [f32] fcy{/std/gpu/floor(py)}; [f32] fcz{/std/gpu/floor(pz)}
+  [i32] cx{convert<i32>(fcx)}; [i32] cy{convert<i32>(fcy)}; [i32] cz{convert<i32>(fcz)}
+  [f32 mut] minD2{9.0f32}
+  for([i32 mut] dz{-1}; dz <= 1; ++dz) {
+    [i32] iz{cz + dz}
+    [f32] oz0{convert<f32>(iz) - pz}
+    for([i32 mut] dy{-1}; dy <= 1; ++dy) {
+      [i32] iy{cy + dy}
+      [f32] oy0{convert<f32>(iy) - py}
+      for([i32 mut] dx{-1}; dx <= 1; ++dx) {
+        [i32] ix{cx + dx}
+        [f32] ox{convert<f32>(ix) + gcb_h3(ix, iy, iz, salt) - px}
+        [f32] oy{oy0 + gcb_h3(ix, iy, iz, salt + 17.31f32)}
+        [f32] oz{oz0 + gcb_h3(ix, iy, iz, salt + 41.73f32)}
+        [f32] d2{ox * ox + oy * oy + oz * oz}
+        if(d2 < minD2) { minD2 = d2 }
+      }
+    }
+  }
+  return(/std/gpu/clamp(1.0f32 - /std/gpu/sqrt(minD2), 0.0f32, 1.0f32))
+}
+
+[private return<i32> effects(none)]
+gcb_clamp_i32([i32] v, [i32] lo, [i32] hi) {
+  if(v < lo) { return(lo) }
+  if(v > hi) { return(hi) }
+  return(v)
+}
+
+// ---------------------------------------------------------------------------
+// Host: Asymmetric Buoyant Thermal Parcel Cluster Generator (~72 parcels)
+// ---------------------------------------------------------------------------
+// Coordinate frame aligns with disney-cloud front camera (looking from -X -> +X):
+//   screen LEFT  = -Z,  screen RIGHT = +Z
+//   foreground   = -X,  background   = +X
+//   up           = +Y
+// cloudType: 0 = asymmetric cumulus mediocris/congestus (hero wdas-like cluster).
+
+[private return<void> effects(heap_alloc)]
+gcb_push_parcel([vector<f32> mut] out, [f32] cx, [f32] cy, [f32] cz, [f32] r) {
+  out.push(cx)
+  out.push(cy)
+  out.push(cz)
+  out.push(r)
+}
+
+[public return<vector<f32>> effects(heap_alloc)]
+cloud_baker_generate_parcels([i32] seed, [i32] cloudType) {
+  [vector<f32> mut] p{vector<f32>()}
+  [i32 mut] rng{gcb_rng_next(seed * 7919 + cloudType * 104729 + 31337)}
+
+  // Global subtle asymmetry variation per seed.
+  rng = gcb_rng_next(rng); [f32] flipZ{if(gcb_rand01(rng) > 0.85f32) { -1.0f32 } else { 1.0f32 }}
+  rng = gcb_rng_next(rng); [f32] shearZ{0.08f32 * flipZ + gcb_rand_sym(rng) * 0.03f32}
+  rng = gcb_rng_next(rng); [f32] shearX{gcb_rand_sym(rng) * 0.04f32}
+
+  // 1) Broad undulating flat condensation base (~20 parcels across y = 0.21..0.28).
+  for([i32 mut] i{0}; i < 20; ++i) {
+    rng = gcb_rng_next(rng); [f32] u{convert<f32>(i) / 19.0f32}
+    // Broad grounded base from z=0.30..0.74 leaving a subtle lower-left overhang pocket.
+    [f32] zBase{0.30f32 + u * 0.44f32 + gcb_rand_sym(rng) * 0.025f32}
+    rng = gcb_rng_next(rng); [f32] xBase{0.50f32 + gcb_rand_sym(rng) * 0.11f32}
+    rng = gcb_rng_next(rng); [f32] yBase{0.23f32 + gcb_rand_sym(rng) * 0.022f32}
+    rng = gcb_rng_next(rng); [f32] rad{0.066f32 + gcb_rand01(rng) * 0.032f32}
+    [f32] zMirror{if(flipZ < 0.0f32) { 1.0f32 - zBase } else { zBase }}
+    gcb_push_parcel(p, xBase, yBase, zMirror, rad)
+  }
+
+  // 2) Dominant tall central convective crown (~18 parcels rising cohesively to y = 0.76).
+  for([i32 mut] i{0}; i < 18; ++i) {
+    [f32] t{convert<f32>(i) / 17.0f32}
+    rng = gcb_rng_next(rng); [f32] y{0.30f32 + t * 0.43f32 + gcb_rand_sym(rng) * 0.020f32}
+    rng = gcb_rng_next(rng); [f32] z{0.47f32 + shearZ * (y - 0.25f32) + gcb_rand_sym(rng) * (0.085f32 * (1.0f32 - 0.46f32 * t))}
+    rng = gcb_rng_next(rng); [f32] x{0.52f32 + shearX * (y - 0.25f32) + gcb_rand_sym(rng) * (0.075f32 * (1.0f32 - 0.42f32 * t))}
+    rng = gcb_rng_next(rng); [f32] rad{(0.102f32 - 0.044f32 * t) + gcb_rand_sym(rng) * 0.012f32}
+    [f32] zMirror{if(flipZ < 0.0f32) { 1.0f32 - z } else { z }}
+    gcb_push_parcel(p, x, y, zMirror, /std/math/max(0.042f32, rad))
+  }
+
+  // 3) Chunky left/windward shoulder with overhang pocket (~14 parcels, z = 0.24..0.40, y = 0.39..0.63).
+  for([i32 mut] i{0}; i < 14; ++i) {
+    [f32] t{convert<f32>(i) / 13.0f32}
+    rng = gcb_rng_next(rng); [f32] y{0.39f32 + t * 0.23f32 + gcb_rand_sym(rng) * 0.020f32}
+    rng = gcb_rng_next(rng); [f32] z{0.25f32 + gcb_rand01(rng) * 0.14f32}
+    rng = gcb_rng_next(rng); [f32] x{0.51f32 + gcb_rand_sym(rng) * 0.062f32}
+    rng = gcb_rng_next(rng); [f32] rad{0.064f32 + (1.0f32 - t) * 0.022f32 + gcb_rand_sym(rng) * 0.010f32}
+    [f32] zMirror{if(flipZ < 0.0f32) { 1.0f32 - z } else { z }}
+    gcb_push_parcel(p, x, y, zMirror, /std/math/max(0.038f32, rad))
+  }
+
+  // 4) Lower foreground shelf turret (~12 parcels shifted to -X camera side -> dramatic self-shadow crevice!).
+  for([i32 mut] i{0}; i < 12; ++i) {
+    [f32] t{convert<f32>(i) / 11.0f32}
+    rng = gcb_rng_next(rng); [f32] y{0.28f32 + t * 0.22f32 + gcb_rand_sym(rng) * 0.018f32}
+    rng = gcb_rng_next(rng); [f32] z{0.44f32 + gcb_rand01(rng) * 0.22f32}
+    rng = gcb_rng_next(rng); [f32] x{0.37f32 + gcb_rand_sym(rng) * 0.042f32}
+    rng = gcb_rng_next(rng); [f32] rad{0.068f32 + (1.0f32 - t) * 0.020f32 + gcb_rand_sym(rng) * 0.010f32}
+    [f32] zMirror{if(flipZ < 0.0f32) { 1.0f32 - z } else { z }}
+    gcb_push_parcel(p, x, y, zMirror, /std/math/max(0.040f32, rad))
+  }
+
+  // 5) Trailing leeward flank puffs (~8 parcels tapering down right flank, z = 0.65..0.81).
+  for([i32 mut] i{0}; i < 8; ++i) {
+    [f32] t{convert<f32>(i) / 7.0f32}
+    rng = gcb_rng_next(rng); [f32] z{0.64f32 + t * 0.16f32 + gcb_rand_sym(rng) * 0.018f32}
+    rng = gcb_rng_next(rng); [f32] y{0.34f32 - t * 0.10f32 + gcb_rand_sym(rng) * 0.020f32}
+    rng = gcb_rng_next(rng); [f32] x{0.49f32 + gcb_rand_sym(rng) * 0.062f32}
+    rng = gcb_rng_next(rng); [f32] rad{0.056f32 - t * 0.016f32 + gcb_rand_sym(rng) * 0.008f32}
+    [f32] zMirror{if(flipZ < 0.0f32) { 1.0f32 - z } else { z }}
+    gcb_push_parcel(p, x, y, zMirror, /std/math/max(0.034f32, rad))
+  }
+
+  return(p)
+}
+
+// ---------------------------------------------------------------------------
+// Pass 1: Smooth-Min Buoyant Parcel Cluster SDF -> Continuous Base Density
+// ---------------------------------------------------------------------------
+
+[compute workgroup_size(64, 1, 1)]
+/gpu_bake_cloud_parcels(
+  [Buffer<f32>] parcels,
+  [i32] numParcels,
+  [Buffer<f32>] outDensity,
+  [i32] nx, [i32] ny, [i32] nz,
+  [f32] baseY, [f32] sminK
+) {
+  [i32] gid{/std/gpu/global_id_x()}
+  [i32] total{nx * ny * nz}
+  if(gid >= total) { return() }
+
+  [i32] nxy{nx * ny}
+  [i32] iz{gid / nxy}
+  [i32] rem{gid - iz * nxy}
+  [i32] iy{rem / nx}
+  [i32] ix{rem - iy * nx}
+
+  [f32] px{(convert<f32>(ix) + 0.5f32) / convert<f32>(nx)}
+  [f32] py{(convert<f32>(iy) + 0.5f32) / convert<f32>(ny)}
+  [f32] pz{(convert<f32>(iz) + 0.5f32) / convert<f32>(nz)}
+
+  // Slight vertical aspect stretch so normalized [0,1] parcels match 256x160x256 world proportions.
+  [f32] yScale{convert<f32>(ny) / /std/gpu/max(1.0f32, convert<f32>(nx))}
+
+  [f32 mut] d{10.0f32}
+  for([i32 mut] i{0}; i < numParcels; ++i) {
+    [i32] o{i * 4}
+    [f32] dx{px - /std/gpu/buffer_load(parcels, o + 0)}
+    [f32] dy{(py - /std/gpu/buffer_load(parcels, o + 1)) * yScale}
+    [f32] dz{pz - /std/gpu/buffer_load(parcels, o + 2)}
+    [f32] r{/std/gpu/buffer_load(parcels, o + 3)}
+    [f32] di{/std/gpu/sqrt(dx * dx + dy * dy + dz * dz) - r}
+    d = gcb_smin(d, di, sminK)
+  }
+
+  // Softly clip undulating flat condensation base (prevents razor-flat cut).
+  [f32] undul{gcb_perlin3(px * 4.5f32, 0.37f32, pz * 4.5f32, 91.0f32) * 0.032f32}
+  [f32] baseMask{gcb_smoothstep(baseY - 0.045f32 + undul, baseY + 0.055f32 + undul, py)}
+
+  // Soft boundary margin keeping cloud strictly inside volume bounds.
+  [f32] edgeX{gcb_smoothstep(0.02f32, 0.09f32, px) * gcb_smoothstep(0.02f32, 0.09f32, 1.0f32 - px)}
+  [f32] edgeY{gcb_smoothstep(0.02f32, 0.08f32, py) * gcb_smoothstep(0.02f32, 0.09f32, 1.0f32 - py)}
+  [f32] edgeZ{gcb_smoothstep(0.02f32, 0.09f32, pz) * gcb_smoothstep(0.02f32, 0.09f32, 1.0f32 - pz)}
+
+  // Soft continuous density ramp (1.0 inside d <= -0.045, 0.0 outside d >= 0.022).
+  [f32] dens{(1.0f32 - gcb_smoothstep(-0.045f32, 0.022f32, d)) * baseMask * edgeX * edgeY * edgeZ}
+  /std/gpu/buffer_store(outDensity, gid, dens)
+}
+
+// ---------------------------------------------------------------------------
+// Pass 2: Multi-Step Divergence-Free 3D Curl Advection (ping-pong bufA <-> bufB)
+// ---------------------------------------------------------------------------
+
+[compute workgroup_size(64, 1, 1)]
+/gpu_advect_cloud_curl(
+  [Buffer<f32>] inDensity,
+  [Buffer<f32>] outDensity,
+  [i32] nx, [i32] ny, [i32] nz,
+  [f32] freq, [f32] dt, [f32] salt,
+  [f32] updraft, [f32] shearZ
+) {
+  [i32] gid{/std/gpu/global_id_x()}
+  [i32] total{nx * ny * nz}
+  if(gid >= total) { return() }
+
+  [i32] nxy{nx * ny}
+  [i32] iz{gid / nxy}
+  [i32] rem{gid - iz * nxy}
+  [i32] iy{rem / nx}
+  [i32] ix{rem - iy * nx}
+
+  [f32] px{(convert<f32>(ix) + 0.5f32) / convert<f32>(nx)}
+  [f32] py{(convert<f32>(iy) + 0.5f32) / convert<f32>(ny)}
+  [f32] pz{(convert<f32>(iz) + 0.5f32) / convert<f32>(nz)}
+
+  [f32] qx{px * freq}; [f32] qy{py * freq}; [f32] qz{pz * freq}
+  [f32] eps{0.035f32}
+  [f32] inv2E{0.5f32 / eps}
+
+  // Divergence-free 3D curl velocity: v = curl(psi) via central finite differences.
+  [f32] dPz_dy{(gcb_perlin3(qx, qy + eps, qz, salt + 41.0f32) - gcb_perlin3(qx, qy - eps, qz, salt + 41.0f32)) * inv2E}
+  [f32] dPy_dz{(gcb_perlin3(qx, qy, qz + eps, salt + 19.0f32) - gcb_perlin3(qx, qy, qz - eps, salt + 19.0f32)) * inv2E}
+  [f32] dPx_dz{(gcb_perlin3(qx, qy, qz + eps, salt) - gcb_perlin3(qx, qy, qz - eps, salt)) * inv2E}
+  [f32] dPz_dx{(gcb_perlin3(qx + eps, qy, qz, salt + 41.0f32) - gcb_perlin3(qx - eps, qy, qz, salt + 41.0f32)) * inv2E}
+  [f32] dPy_dx{(gcb_perlin3(qx + eps, qy, qz, salt + 19.0f32) - gcb_perlin3(qx - eps, qy, qz, salt + 19.0f32)) * inv2E}
+  [f32] dPx_dy{(gcb_perlin3(qx, qy + eps, qz, salt) - gcb_perlin3(qx, qy - eps, qz, salt)) * inv2E}
+
+  [f32] vx{dPz_dy - dPy_dz}
+  [f32] vy{dPx_dz - dPz_dx + updraft * gcb_smoothstep(0.18f32, 0.72f32, py)}
+  [f32] vz{dPy_dx - dPx_dy + shearZ * (py - 0.25f32)}
+
+  // Semi-Lagrangian backward trace in normalized grid coords.
+  [f32] spx{px - dt * vx}
+  [f32] spy{py - dt * vy}
+  [f32] spz{pz - dt * vz}
+
+  if(spx <= 0.0f32 || spx >= 1.0f32 || spy <= 0.0f32 || spy >= 1.0f32 || spz <= 0.0f32 || spz >= 1.0f32) {
+    /std/gpu/buffer_store(outDensity, gid, 0.0f32)
+    return()
+  }
+
+  // Trilinear sample from inDensity.
+  [f32] fx{spx * convert<f32>(nx) - 0.5f32}
+  [f32] fy{spy * convert<f32>(ny) - 0.5f32}
+  [f32] fz{spz * convert<f32>(nz) - 0.5f32}
+  [i32] x0{gcb_clamp_i32(convert<i32>(/std/gpu/floor(fx)), 0, nx - 2)}
+  [i32] y0{gcb_clamp_i32(convert<i32>(/std/gpu/floor(fy)), 0, ny - 2)}
+  [i32] z0{gcb_clamp_i32(convert<i32>(/std/gpu/floor(fz)), 0, nz - 2)}
+  [f32] tx{/std/gpu/clamp(fx - convert<f32>(x0), 0.0f32, 1.0f32)}
+  [f32] ty{/std/gpu/clamp(fy - convert<f32>(y0), 0.0f32, 1.0f32)}
+  [f32] tz{/std/gpu/clamp(fz - convert<f32>(z0), 0.0f32, 1.0f32)}
+
+  [i32] b000{(z0 * ny + y0) * nx + x0}
+  [i32] b001{((z0 + 1) * ny + y0) * nx + x0}
+  [f32] d000{/std/gpu/buffer_load(inDensity, b000)}
+  [f32] d100{/std/gpu/buffer_load(inDensity, b000 + 1)}
+  [f32] d010{/std/gpu/buffer_load(inDensity, b000 + nx)}
+  [f32] d110{/std/gpu/buffer_load(inDensity, b000 + nx + 1)}
+  [f32] d001{/std/gpu/buffer_load(inDensity, b001)}
+  [f32] d101{/std/gpu/buffer_load(inDensity, b001 + 1)}
+  [f32] d011{/std/gpu/buffer_load(inDensity, b001 + nx)}
+  [f32] d111{/std/gpu/buffer_load(inDensity, b001 + nx + 1)}
+
+  [f32] c00{d000 + (d100 - d000) * tx}
+  [f32] c10{d010 + (d110 - d010) * tx}
+  [f32] c01{d001 + (d101 - d001) * tx}
+  [f32] c11{d011 + (d111 - d011) * tx}
+  [f32] c0{c00 + (c10 - c00) * ty}
+  [f32] c1{c01 + (c11 - c01) * ty}
+  /std/gpu/buffer_store(outDensity, gid, /std/gpu/max(0.0f32, c0 + (c1 - c0) * tz))
+}
+
+// ---------------------------------------------------------------------------
+// Pass 3: 5-Octave True 3D 27-Neighbor Worley Cauliflower Sculpting
+// ---------------------------------------------------------------------------
+
+[compute workgroup_size(64, 1, 1)]
+/gpu_sculpt_cloud_worley(
+  [Buffer<f32>] inDensity,
+  [Buffer<f32>] outDensity,
+  [i32] nx, [i32] ny, [i32] nz,
+  [f32] salt, [f32] carveStrength, [f32] wispStrength
+) {
+  [i32] gid{/std/gpu/global_id_x()}
+  [i32] total{nx * ny * nz}
+  if(gid >= total) { return() }
+
+  [f32] baseD{/std/gpu/buffer_load(inDensity, gid)}
+  if(baseD <= 0.0008f32) {
+    /std/gpu/buffer_store(outDensity, gid, 0.0f32)
+    return()
+  }
+
+  [i32] nxy{nx * ny}
+  [i32] iz{gid / nxy}
+  [i32] rem{gid - iz * nxy}
+  [i32] iy{rem / nx}
+  [i32] ix{rem - iy * nx}
+
+  [f32] px{(convert<f32>(ix) + 0.5f32) / convert<f32>(nx)}
+  [f32] py{(convert<f32>(iy) + 0.5f32) / convert<f32>(ny)}
+  [f32] pz{(convert<f32>(iz) + 0.5f32) / convert<f32>(nz)}
+  [f32] yAspect{convert<f32>(ny) / /std/gpu/max(1.0f32, convert<f32>(nx))}
+
+  // Light domain warp so cauliflower florets follow the curled vortex flow.
+  [f32] wx{gcb_perlin3(px * 5.2f32, py * 5.2f32 * yAspect, pz * 5.2f32, salt + 3.0f32) * 0.036f32}
+  [f32] wy{gcb_perlin3(px * 5.2f32, py * 5.2f32 * yAspect, pz * 5.2f32, salt + 23.0f32) * 0.036f32}
+  [f32] wz{gcb_perlin3(px * 5.2f32, py * 5.2f32 * yAspect, pz * 5.2f32, salt + 59.0f32) * 0.036f32}
+  [f32] sx{px + wx}
+  [f32] sy{(py + wy) * yAspect}
+  [f32] sz{pz + wz}
+
+  // 5 octaves of true 3D 27-neighbor Worley cellular noise (1 - F1: crisp spherical florets).
+  [f32] o1{gcb_worley3(sx * 8.0f32,  sy * 8.0f32,  sz * 8.0f32,  salt + 11.0f32)}
+  [f32] o2{gcb_worley3(sx * 16.0f32, sy * 16.0f32, sz * 16.0f32, salt + 29.0f32)}
+  [f32] o3{gcb_worley3(sx * 32.0f32, sy * 32.0f32, sz * 32.0f32, salt + 47.0f32)}
+  [f32] o4{gcb_worley3(sx * 64.0f32, sy * 64.0f32, sz * 64.0f32, salt + 71.0f32)}
+  [f32] o5{gcb_worley3(sx * 124.0f32, sy * 124.0f32, sz * 124.0f32, salt + 103.0f32)}
+  [f32] worleyFbm{o1 * 0.28f32 + o2 * 0.26f32 + o3 * 0.21f32 + o4 * 0.15f32 + o5 * 0.10f32}
+
+  // Wispy Perlin modulation for feathery lower / leeward tendrils.
+  [f32] pLow{gcb_perlin3(sx * 9.5f32, sy * 9.5f32, sz * 9.5f32, salt + 131.0f32) * 0.5f32 + 0.5f32}
+  [f32] pHi{gcb_perlin3(sx * 24.0f32, sy * 24.0f32, sz * 24.0f32, salt + 157.0f32) * 0.5f32 + 0.5f32}
+  [f32] wispNoise{pLow * 0.60f32 + pHi * 0.40f32}
+
+  // Higher altitude -> crisp cauliflower florets; lower edge -> soft feathery wisps.
+  [f32] hFrac{gcb_smoothstep(0.16f32, 0.44f32, py)}
+  [f32] skinNoise{worleyFbm * (0.76f32 + 0.24f32 * hFrac) + wispNoise * (1.0f32 - hFrac) * wispStrength}
+  [f32] erosion{(1.0f32 - /std/gpu/clamp(skinNoise, 0.0f32, 1.0f32)) * carveStrength}
+
+  // Protect deep interior while carving crisp spherical cauliflower lobes into outer cloud skin.
+  [f32] skinMask{1.0f32 - gcb_smoothstep(0.45f32, 0.94f32, baseD)}
+  [f32] billowLift{(worleyFbm - 0.48f32) * 0.36f32 * skinMask * (0.35f32 + 0.65f32 * hFrac)}
+  [f32] carved{baseD + billowLift - erosion * skinMask * (0.32f32 + 0.68f32 * (1.0f32 - baseD))}
+
+  // Tight crisp opacity ramp so sunlit cauliflower florets pop with sharp crevices like wdas_cloud!
+  [f32] crisp{gcb_smoothstep(0.08f32, 0.28f32, carved)}
+  // Soft floor cutoff so empty space truly compacts into sparse bricks.
+  [f32] finalD{if(crisp < 0.008f32) { 0.0f32 } else { crisp * (0.84f32 + 0.24f32 * o3) }}
+  /std/gpu/buffer_store(outDensity, gid, /std/gpu/clamp(finalD, 0.0f32, 1.0f32))
+}
+
+// ---------------------------------------------------------------------------
+// Pass 4: Sparse 8x8x8 Brick Compaction (pure CPU/VM safe helper)
+// ---------------------------------------------------------------------------
+
+[public return<SparseBrickVolume> effects(heap_alloc)]
+cloud_baker_compact_sparse(
+  [vector<f32>] dense,
+  [i32] nx, [i32] ny, [i32] nz,
+  [f32] voxelSize,
+  [f32] threshold
+) {
+  [i32] bx{nx / 8}
+  [i32] by{ny / 8}
+  [i32] bz{nz / 8}
+  [f32] bminX{-convert<f32>(nx) * voxelSize * 0.5f32}
+  [f32] bminY{0.0f32}
+  [f32] bminZ{-convert<f32>(nz) * voxelSize * 0.5f32}
+  [SparseBrickVolume mut] vol{sparse_volume_new(bx, by, bz, bminX, bminY, bminZ, voxelSize)}
+  if(!vol.valid || dense.count() < nx * ny * nz) {
+    vol.valid = false
+    return(vol)
+  }
+
+  [vector<f32> mut] brick512{vector<f32>()}
+  for([i32 mut] k{0}; k < 512; ++k) { brick512.push(0.0f32) }
+
+  for([i32 mut] izB{0}; izB < bz; ++izB) {
+    for([i32 mut] iyB{0}; iyB < by; ++iyB) {
+      for([i32 mut] ixB{0}; ixB < bx; ++ixB) {
+        [f32 mut] maxD{0.0f32}
+        [i32] z0{izB * 8}; [i32] y0{iyB * 8}; [i32] x0{ixB * 8}
+        for([i32 mut] lx{0}; lx < 8; ++lx) {
+          for([i32 mut] ly{0}; ly < 8; ++ly) {
+            for([i32 mut] lz{0}; lz < 8; ++lz) {
+              [f32] d{dense[((z0 + lz) * ny + (y0 + ly)) * nx + (x0 + lx)]}
+              brick512[lx * 64 + ly * 8 + lz] = d
+              if(d > maxD) { maxD = d }
+            }
+          }
+        }
+        if(maxD > threshold) {
+          sparse_volume_set_brick(vol, ixB, iyB, izB, brick512)
+        }
+      }
+    }
+  }
+  return(vol)
+}
+
+// ---------------------------------------------------------------------------
+// Host Orchestrator: Bake Full 3D Cloud on Metal GPU -> SparseBrickVolume
+// ---------------------------------------------------------------------------
+
+[public return<SparseBrickVolume> effects(heap_alloc, gpu_dispatch)]
+bake_procedural_cloud_gpu(
+  [i32] seed,
+  [i32] cloudType,
+  [i32] nx, [i32] ny, [i32] nz,
+  [f32] voxelSize
+) {
+  [vector<f32>] parcels{cloud_baker_generate_parcels(seed, cloudType)}
+  [i32] numParcels{parcels.count() / 4}
+  [i32] total{nx * ny * nz}
+  [f32] salt{convert<f32>((seed - (seed / 997) * 997) + 17) * 1.37f32}
+
+  [Buffer<f32>] pBuf{/std/gpu/upload(parcels)}
+  [Buffer<f32>] bufA{/std/gpu/buffer<f32>(total)}
+  [Buffer<f32>] bufB{/std/gpu/buffer<f32>(total)}
+
+  // Pass 1: Asymmetric buoyant thermal parcel cluster SDF.
+  /std/gpu/dispatch(/gpu_bake_cloud_parcels, total, 1, 1, pBuf, numParcels, bufA, nx, ny, nz, 0.21f32, 0.030f32)
+
+  // Pass 2: 4 ping-pong divergence-free 3D curl advection steps (gentle cohesive roll & overhang).
+  /std/gpu/dispatch(/gpu_advect_cloud_curl, total, 1, 1, bufA, bufB, nx, ny, nz, 2.8f32,  0.022f32, salt + 11.0f32, 0.14f32, 0.10f32)
+  /std/gpu/dispatch(/gpu_advect_cloud_curl, total, 1, 1, bufB, bufA, nx, ny, nz, 5.6f32,  0.014f32, salt + 43.0f32, 0.07f32, 0.05f32)
+  /std/gpu/dispatch(/gpu_advect_cloud_curl, total, 1, 1, bufA, bufB, nx, ny, nz, 11.0f32, 0.008f32, salt + 79.0f32, 0.03f32, 0.02f32)
+  /std/gpu/dispatch(/gpu_advect_cloud_curl, total, 1, 1, bufB, bufA, nx, ny, nz, 20.0f32, 0.005f32, salt + 113.0f32, 0.01f32, 0.01f32)
+
+  // Pass 3: 5-octave true 3D 27-neighbor Worley cauliflower sculpting + wispy tendrils.
+  /std/gpu/dispatch(/gpu_sculpt_cloud_worley, total, 1, 1, bufA, bufB, nx, ny, nz, salt + 211.0f32, 0.94f32, 0.34f32)
+
+  // Pass 4: Read back and compact into sparse 8x8x8 bricks with exact [min, max] majorants.
+  [vector<f32>] dense{/std/gpu/readback_vector(bufB)}
+  return(cloud_baker_compact_sparse(dense, nx, ny, nz, voxelSize, 0.004f32))
+}

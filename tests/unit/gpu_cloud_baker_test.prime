@@ -1,0 +1,74 @@
+// Unit tests for GPU cloud baker parcel generation and sparse 8x8x8 brick compaction.
+import /std/collections/*
+import /std/math/*
+import<"../../src/render/sparse_volume.prime">
+import<"../../src/render/gpu_cloud_baker.prime">
+
+[test return<void> effects(heap_alloc)]
+test_cloud_baker_parcel_cluster() {
+  [vector<f32>] p42{cloud_baker_generate_parcels(42, 0)}
+  [vector<f32>] p99{cloud_baker_generate_parcels(99, 0)}
+  [i32] count42{p42.count() / 4}
+  if(p42.count() != count42 * 4) { panic(1) }
+  if(count42 < 60 || count42 > 96) { panic(2) }
+  if(p99.count() != p42.count()) { panic(3) }
+
+  // Every parcel must stay inside normalized [0,1]^3 with positive radius.
+  [bool mut] differs{false}
+  for([i32 mut] i{0}; i < count42; ++i) {
+    [i32] o{i * 4}
+    [f32] cx{p42[o + 0]}
+    [f32] cy{p42[o + 1]}
+    [f32] cz{p42[o + 2]}
+    [f32] r{p42[o + 3]}
+    if(cx <= 0.0f32 || cx >= 1.0f32) { panic(4) }
+    if(cy <= 0.0f32 || cy >= 1.0f32) { panic(5) }
+    if(cz <= 0.0f32 || cz >= 1.0f32) { panic(6) }
+    if(r <= 0.01f32 || r >= 0.4f32) { panic(7) }
+    if(/std/math/abs(cx - p99[o + 0]) > 1.0e-4f32) { differs = true }
+  }
+  if(!differs) { panic(8) }
+}
+
+[test return<void> effects(heap_alloc)]
+test_cloud_baker_compact_sparse_16x16x16() {
+  // Small 16x16x16 grid (2x2x2 = 8 bricks) with density only in two diagonal bricks.
+  [i32] n{16}
+  [vector<f32> mut] dense{vector<f32>()}
+  for([i32 mut] i{0}; i < n * n * n; ++i) { dense.push(0.0f32) }
+
+  // Brick (0, 0, 0): fill a soft pocket with known min=0.0, max=0.8.
+  dense[(2 * n + 3) * n + 4] = 0.8f32
+  dense[(1 * n + 1) * n + 1] = 0.2f32
+  // Brick (1, 1, 1): single peak voxel = 0.65.
+  dense[(12 * n + 10) * n + 9] = 0.65f32
+  // Brick (1, 0, 0): sub-threshold noise = 0.001 (must be skipped!).
+  dense[(2 * n + 2) * n + 10] = 0.001f32
+
+  [SparseBrickVolume] vol{cloud_baker_compact_sparse(dense, n, n, n, 2.0f32, 0.004f32)}
+  if(!vol.valid) { panic(10) }
+  if(vol.bx != 2 || vol.by != 2 || vol.bz != 2) { panic(11) }
+  if(vol.numBricks != 2) { panic(12) }
+  if(/std/math/abs(vol.maxDensity - 0.8f32) > 1.0e-5f32) { panic(13) }
+
+  // Check exact brickIndex and [min, max] majorants.
+  [i32] c000{sparse_volume_cell(vol, 0, 0, 0)}
+  [i32] c100{sparse_volume_cell(vol, 1, 0, 0)}
+  [i32] c111{sparse_volume_cell(vol, 1, 1, 1)}
+  if(vol.brickIndex[c000] < 0) { panic(14) }
+  if(vol.brickIndex[c100] != -1) { panic(15) }
+  if(vol.brickIndex[c111] < 0) { panic(16) }
+
+  if(/std/math/abs(vol.brickMinMax[c000 * 2 + 0] - 0.0f32) > 1.0e-5f32) { panic(17) }
+  if(/std/math/abs(vol.brickMinMax[c000 * 2 + 1] - 0.8f32) > 1.0e-5f32) { panic(18) }
+  if(/std/math/abs(vol.brickMinMax[c111 * 2 + 0] - 0.0f32) > 1.0e-5f32) { panic(19) }
+  if(/std/math/abs(vol.brickMinMax[c111 * 2 + 1] - 0.65f32) > 1.0e-5f32) { panic(20) }
+
+  // Verify world-space bounds centered in X/Z and grounded at Y=0.
+  if(/std/math/abs(vol.bminX + 16.0f32) > 1.0e-4f32) { panic(21) }
+  if(/std/math/abs(vol.bminY - 0.0f32) > 1.0e-4f32) { panic(22) }
+  if(/std/math/abs(vol.bminZ + 16.0f32) > 1.0e-4f32) { panic(23) }
+  if(/std/math/abs(vol.bmaxX - 16.0f32) > 1.0e-4f32) { panic(24) }
+  if(/std/math/abs(vol.bmaxY - 32.0f32) > 1.0e-4f32) { panic(25) }
+  if(/std/math/abs(vol.bmaxZ - 16.0f32) > 1.0e-4f32) { panic(26) }
+}
