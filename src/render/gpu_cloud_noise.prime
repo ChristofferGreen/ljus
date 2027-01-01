@@ -101,19 +101,18 @@ gcn_perlin3_tileable([f32] ux, [f32] uy, [f32] uz, [i32] freq, [f32] salt) {
   return(/std/gpu/clamp((y0 + (y1 - y0) * fz) * 0.5f32 + 0.5f32, 0.0f32, 1.0f32))
 }
 
+// Clean 3-octave tileable 3D Perlin fBM (freq 2, 4, 8), contrast-expanded to [0.04, 0.96].
 [private return<f32> effects(none)]
 gcn_perlin_fbm3([f32] ux, [f32] uy, [f32] uz, [i32] baseFreq, [f32] salt) {
   [f32] o0{gcn_perlin3_tileable(ux, uy, uz, baseFreq, salt)}
   [f32] o1{gcn_perlin3_tileable(ux, uy, uz, baseFreq * 2, salt + 31.0f32)}
   [f32] o2{gcn_perlin3_tileable(ux, uy, uz, baseFreq * 4, salt + 67.0f32)}
-  [f32] o3{gcn_perlin3_tileable(ux, uy, uz, baseFreq * 8, salt + 113.0f32)}
-  [f32] sum{(o0 * 0.50f32 + o1 * 0.25f32 + o2 * 0.125f32 + o3 * 0.0625f32) / 0.9375f32}
-  // Gently expand mid-range contrast so Perlin-Worley carves crisp billowy domes.
-  return(/std/gpu/clamp((sum - 0.5f32) * 1.65f32 + 0.55f32, 0.0f32, 1.0f32))
+  [f32] sum{0.50f32 * o0 + 0.30f32 * o1 + 0.20f32 * o2}
+  return(/std/gpu/clamp((sum - 0.5f32) * 2.60f32 + 0.5f32, 0.04f32, 0.96f32))
 }
 
-// Kernel: Generate tileable 64^3 4-channel Perlin-Worley shape texture.
-// R = Perlin-Worley base, G = Worley freq 4, B = Worley freq 8, A = Worley freq 16.
+// Kernel: Generate alias-free tileable 64^3 4-channel Perlin & Worley shape texture.
+// R = Perlin fBM (2/4/8) in [0.04, 0.96], G = Worley F1 freq 4, B = Worley F1 freq 8, A = Worley F1 freq 12.
 [compute workgroup_size(64, 1, 1)]
 /gpu_gen_cloud_shape_3d([Buffer<f32>] outShapeF32, [i32] size) {
   [i32] gid{/std/gpu/global_id_x()}
@@ -129,23 +128,20 @@ gcn_perlin_fbm3([f32] ux, [f32] uy, [f32] uz, [i32] baseFreq, [f32] salt) {
   [f32] uy{(convert<f32>(iy) + 0.5f32) * invN}
   [f32] uz{(convert<f32>(iz) + 0.5f32) * invN}
 
+  [f32] pFbm{gcn_perlin_fbm3(ux, uy, uz, 2, 7.0f32)}
   [f32] w4{gcn_worley3_tileable(ux, uy, uz, 4, 11.0f32)}
   [f32] w8{gcn_worley3_tileable(ux, uy, uz, 8, 29.0f32)}
-  [f32] w16{gcn_worley3_tileable(ux, uy, uz, 16, 53.0f32)}
-  [f32] pFbm{gcn_perlin_fbm3(ux, uy, uz, 4, 7.0f32)}
-  // Schneider (2015) / Hillaire (2016 Fig. 32) / Ford (2024 Eq. 4.3): w4 - 1.0 <= 0 dilates
-  // Perlin into plump, rounded, connected cumulus domes instead of punching holes.
-  [f32] pw{/std/gpu/clamp(gcn_remap(pFbm, w4 - 1.0f32, 1.0f32, 0.0f32, 1.0f32), 0.0f32, 1.0f32)}
+  [f32] w12{gcn_worley3_tileable(ux, uy, uz, 12, 53.0f32)}
 
   [i32] o{gid * 4}
-  /std/gpu/buffer_store(outShapeF32, o, pw)
+  /std/gpu/buffer_store(outShapeF32, o, pFbm)
   /std/gpu/buffer_store(outShapeF32, o + 1, w4)
   /std/gpu/buffer_store(outShapeF32, o + 2, w8)
-  /std/gpu/buffer_store(outShapeF32, o + 3, w16)
+  /std/gpu/buffer_store(outShapeF32, o + 3, w12)
 }
 
-// Kernel: Generate tileable 32^3 3-channel inverted Worley erosion detail texture.
-// R = Worley freq 4, G = Worley freq 8, B = Worley freq 16.
+// Kernel: Generate alias-free tileable 32^3 3-channel Worley + Perlin detail texture.
+// R = Worley F1 freq 4, G = Worley F1 freq 6, B = Perlin freq 4 (wispy).
 [compute workgroup_size(64, 1, 1)]
 /gpu_gen_cloud_detail_3d([Buffer<f32>] outDetailF32, [i32] size) {
   [i32] gid{/std/gpu/global_id_x()}
@@ -162,13 +158,13 @@ gcn_perlin_fbm3([f32] ux, [f32] uy, [f32] uz, [i32] baseFreq, [f32] salt) {
   [f32] uz{(convert<f32>(iz) + 0.5f32) * invN}
 
   [f32] w4{gcn_worley3_tileable(ux, uy, uz, 4, 101.0f32)}
-  [f32] w8{gcn_worley3_tileable(ux, uy, uz, 8, 149.0f32)}
-  [f32] w16{gcn_worley3_tileable(ux, uy, uz, 16, 197.0f32)}
+  [f32] w6{gcn_worley3_tileable(ux, uy, uz, 6, 149.0f32)}
+  [f32] p4{/std/gpu/clamp((gcn_perlin3_tileable(ux, uy, uz, 4, 197.0f32) - 0.5f32) * 2.40f32 + 0.5f32, 0.04f32, 0.96f32)}
 
   [i32] o{gid * 3}
   /std/gpu/buffer_store(outDetailF32, o, w4)
-  /std/gpu/buffer_store(outDetailF32, o + 1, w8)
-  /std/gpu/buffer_store(outDetailF32, o + 2, w16)
+  /std/gpu/buffer_store(outDetailF32, o + 1, w6)
+  /std/gpu/buffer_store(outDetailF32, o + 2, p4)
 }
 
 // Host helper: generate both 3D noise textures on Metal GPU and read back for tests/inspection.
