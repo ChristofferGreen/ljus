@@ -635,8 +635,8 @@ build_god_rays_clouds_scene([f32] aspect) {
   sc.envIntensity = 1.0f32
   sc.sky = NishitaSkyConfig{
     [enabled] true,
-    [sunElevationDeg] 17.5f32,
-    [sunAzimuthDeg] 172.0f32,
+    [sunElevationDeg] 15.0f32,
+    [sunAzimuthDeg] 174.0f32,
     [turbidity] 2.9f32,
     [ozone] 1.15f32,
     [altitudeMeters] 100.0f32,

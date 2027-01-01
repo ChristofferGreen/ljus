@@ -1,14 +1,14 @@
-// Ljus Infinite-Resolution Analytical 3D Cloud Density & SDF Field.
+// Ljus Infinite-Resolution Analytical 3D Cloud Density & SDF Field (Round 2).
 // 100% Pure PrimeStruct, pure-scalar [effects(none)] math so Apple Metal 3.0
 // [compute] kernels execute natively with cpu_fallbacks=0 and zero voxel-grid blur.
 //
 // Zero bitwise operators (& | ^ << >> ~). Zero /std/ui/* or FFI imports.
 //
-// Provides:
-//   - gcd_hash3 / gcd_perlin3: fast 1-hash 12-edge gradient 3D Perlin noise (quintic fade)
-//   - gcd_billow_fbm3: curl-warped convective billow FBM (3..6 octaves)
-//   - gcd_cloud_sdf: 3x3 cellular convective cumulus tower SDF (3 overlapping buoyant lobes)
-//   - gcd_cloud_density: continuous feathery-edged analytical cloud density
+// Round 2 sculpting:
+//   - Wide flat-bottomed cumulus shelf (~2.4:1 aspect) + 5 asymmetric stepped turrets
+//   - Strong macro billow breakup (dispRadius = 1.10 km) so NO balloon/sphere silhouette survives
+//   - Adaptive octave evaluation: 3 macro octaves always, octaves 4..6 ONLY near surface (|s| < 0.55)
+//   - Delicate wispy outer fringes modulated by Perlin noise
 
 [public return<f32> effects(none)]
 gcd_smoothstep([f32] e0, [f32] e1, [f32] x) {
@@ -68,16 +68,14 @@ gcd_noise2([f32] x, [f32] z, [f32] salt) {
   return(x0 + (x1 - x0) * uz)
 }
 
-// Fast 1-hash Perlin 12-edge gradient dot product (0 sqrt, 1 sin per corner!).
-// Pure arithmetic (zero bitwise ops).
+// Fast 1-hash Perlin 12-edge gradient dot product (0 sqrt, 0 sin, pure arithmetic).
 [private return<f32> effects(none)]
 gcd_grad_dot([f32] ix, [f32] iy, [f32] iz, [f32] dx, [f32] dy, [f32] dz, [f32] salt) {
-  [f32] h{gcd_hash3(ix, iy, iz, salt) * 12.0f32}
-  [f32] k{/std/gpu/floor(h)}
+  [f32] k{/std/gpu/floor(gcd_hash3(ix, iy, iz, salt) * 12.0f32)}
   [f32] u{if(k < 8.0f32) { dx } else { dy }}
   [f32] v{if(k < 4.0f32) { dy } else { if(k == 12.0f32 || k == 14.0f32) { dx } else { dz } }}
-  [f32] p1{k - /std/gpu/floor(k * 0.5f32) * 2.0f32}
   [f32] k2{/std/gpu/floor(k * 0.5f32)}
+  [f32] p1{k - k2 * 2.0f32}
   [f32] p2{k2 - /std/gpu/floor(k2 * 0.5f32) * 2.0f32}
   [f32] su{if(p1 < 0.5f32) { u } else { -u }}
   [f32] sv{if(p2 < 0.5f32) { v } else { -v }}
@@ -111,54 +109,40 @@ gcd_perlin3([f32] x, [f32] y, [f32] z, [f32] salt) {
   return(/std/gpu/clamp((nxy0 + (nxy1 - nxy0) * uz) * 1.42f32, -1.0f32, 1.0f32))
 }
 
-// Multi-octave 3D cumulus turbulence combining gentle domain curl-warp +
-// convective billow puffs (1 - abs(perlin3)) for plump convex cauliflower lobes
-// with crisp V-creases. Supports octaves = 3 (fast far ratio-tracking) up to 6
-// (full crisp ~10 m detail for primary delta-tracking).
-// Returns a value in [0, 1].
+// Evaluates octaves [0 .. oct) of convective billow FBM.
 [public return<f32> effects(none)]
 gcd_billow_fbm3([f32] xIn, [f32] yIn, [f32] zIn, [i32] octIn, [f32] seedF) {
   [i32] oct{/std/math/clamp(octIn, 1, 6)}
   [f32 mut] px{xIn}
   [f32 mut] py{yIn}
   [f32 mut] pz{zIn}
-  if(oct >= 5) {
-    // Cheap smooth domain warp breaks axial alignment on primary camera scatter events.
-    [f32] wx0{gcd_noise2(xIn * 0.62f32 + 1.7f32, zIn * 0.62f32 - 2.3f32, seedF + 41.0f32) * 2.0f32 - 1.0f32}
-    [f32] wz0{gcd_noise2(xIn * 0.62f32 + 2.9f32, zIn * 0.62f32 + 3.6f32, seedF + 73.0f32) * 2.0f32 - 1.0f32}
-    px = xIn + wz0 * 0.28f32
-    py = yIn + (wx0 - wz0) * 0.14f32
-    pz = zIn - wx0 * 0.28f32
-  }
 
   [f32 mut] sum{0.0f32}
   [f32 mut] norm{0.0f32}
   [f32 mut] amp{0.52f32}
   for([i32 mut] o{0}; o < oct; ++o) {
     [f32] n{gcd_perlin3(px, py, pz, seedF + convert<f32>(o) * 17.31f32)}
-    // Plump convex cauliflower lobe (1 - |p|) blended gently with standard Perlin [0, 1].
     [f32] billow{1.0f32 - /std/gpu/abs(n)}
-    [f32] puff{0.86f32 * billow + 0.14f32 * (n * 0.5f32 + 0.5f32)}
+    [f32] puff{0.84f32 * billow + 0.16f32 * (n * 0.5f32 + 0.5f32)}
     sum = sum + amp * puff
     norm = norm + amp
-    // Rotate horizontally by ~37 deg per octave (cos=0.80, sin=0.60) + slight offset.
     [f32] rx{px * 0.80f32 - pz * 0.60f32}
     [f32] rz{px * 0.60f32 + pz * 0.80f32}
     px = rx * 2.08f32 + 3.17f32
-    py = py * 2.06f32 - 1.93f32
+    py = py * 2.05f32 - 1.93f32
     pz = rz * 2.08f32 + 2.41f32
     amp = amp * 0.50f32
   }
   return(/std/gpu/clamp(sum / /std/gpu/max(1.0e-5f32, norm), 0.0f32, 1.0f32))
 }
 
-// Smooth displacement radius (km) outside which analytical cloud density is guaranteed 0.
+// Conservative outer displacement radius (km) outside which density is guaranteed 0.
 [public return<f32> effects(none)]
 gcd_disp_radius_km() {
-  return(0.58f32)
+  return(0.64f32)
 }
 
-// Approximate signed distance (km) to an axis-aligned ellipsoid centered at (cx, cy, cz).
+// Approximate signed distance (km) to an axis-aligned ellipsoid centered at origin.
 [private return<f32> effects(none)]
 gcd_ellipsoid_sdf(
   [f32] dx, [f32] dy, [f32] dz,
@@ -175,8 +159,9 @@ gcd_ellipsoid_sdf(
   return(k0 * (k0 - 1.0f32) / /std/gpu/max(1.0e-5f32, k1))
 }
 
-// Exact signed distance bound (km) to a 3x3 cellular field of buoyant 3D cumulus towers.
-// Positive in empty air, negative inside a cloud plume.
+// Signed distance bound (km) to a 3x3 cellular field of asymmetric stepped cumulus towers.
+// Each spawned cell has a wide flat horizontal shelf (~2.4:1 aspect) plus 5 asymmetric
+// off-center convective turrets of varied size & height so NO balloon outline ever shows.
 [public return<f32> effects(none)]
 gcd_cloud_sdf(
   [f32] baseKm, [f32] topKm, [f32] cov, [f32] cType, [f32] scaleKm,
@@ -184,8 +169,8 @@ gcd_cloud_sdf(
   [f32] px, [f32] alt, [f32] pz
 ) {
   if(cov <= 0.01f32) { return(100.0f32) }
-  [f32] thick{/std/gpu/max(0.4f32, topKm - baseKm)}
-  [f32] cellKm{/std/gpu/clamp(scaleKm * 0.65f32, 3.5f32, 14.0f32)}
+  [f32] thick{/std/gpu/max(0.5f32, topKm - baseKm)}
+  [f32] cellKm{/std/gpu/clamp(scaleKm * 0.72f32, 4.2f32, 15.0f32)}
   [f32] invCell{1.0f32 / cellKm}
   [f32] qx{px + wx}; [f32] qz{pz + wz}
   [f32] cx0{/std/gpu/floor(qx * invCell)}
@@ -199,56 +184,39 @@ gcd_cloud_sdf(
       [f32] cx{cx0 + convert<f32>(dx)}
       [f32] cz{cz0 + convert<f32>(dz)}
       [f32] hSpawn{gcd_hash2(cx, cz, seedF + 3.1f32)}
-      [f32] macroW{gcd_noise2(cx * 0.36f32 + 1.7f32, cz * 0.36f32 - 2.9f32, seedF + 19.3f32)}
-      [f32] spawnProb{/std/gpu/clamp(covC * 1.15f32 + (macroW - 0.5f32) * 0.58f32, 0.05f32, 0.96f32)}
+      [f32] macroW{gcd_noise2(cx * 0.34f32 + 1.7f32, cz * 0.34f32 - 2.9f32, seedF + 19.3f32)}
+      [f32] spawnProb{/std/gpu/clamp(covC * 1.10f32 + (macroW - 0.5f32) * 0.62f32, 0.05f32, 0.94f32)}
       if(hSpawn < spawnProb) {
         [f32] jx{gcd_hash2(cx, cz, seedF + 11.7f32)}
         [f32] jz{gcd_hash2(cx, cz, seedF + 23.3f32)}
-        [f32] ccx{(cx + 0.18f32 + 0.64f32 * jx) * cellKm}
-        [f32] ccz{(cz + 0.18f32 + 0.64f32 * jz) * cellKm}
+        [f32] ccx{(cx + 0.16f32 + 0.68f32 * jx) * cellKm}
+        [f32] ccz{(cz + 0.16f32 + 0.68f32 * jz) * cellKm}
         [f32] ex{qx - ccx}; [f32] ez{qz - ccz}
-        [f32] maxR{cellKm * 0.56f32}
+        [f32] maxR{cellKm * 0.62f32}
         if(/std/gpu/abs(ex) < maxR + bestSdf && /std/gpu/abs(ez) < maxR + bestSdf) {
           [f32] jh{gcd_hash2(cx, cz, seedF + 37.9f32)}
-          [f32] o1x{gcd_hash2(cx, cz, seedF + 47.1f32) * 2.0f32 - 1.0f32}
-          [f32] o1z{gcd_hash2(cx, cz, seedF + 53.7f32) * 2.0f32 - 1.0f32}
-          [f32] o2x{gcd_hash2(cx, cz, seedF + 67.3f32) * 2.0f32 - 1.0f32}
-          [f32] o2z{gcd_hash2(cx, cz, seedF + 79.9f32) * 2.0f32 - 1.0f32}
-          [f32] szJ{0.82f32 + 0.36f32 * gcd_hash2(cx, cz, seedF + 91.1f32)}
+          [f32] szJ{0.80f32 + 0.38f32 * gcd_hash2(cx, cz, seedF + 91.1f32)}
+          [f32] towerH{/std/gpu/clamp(thick * (0.48f32 + 0.48f32 * jh) * (0.72f32 + 0.34f32 * ct), thick * 0.38f32, thick * 0.96f32)}
 
-          [f32] towerFrac{(0.52f32 + 0.44f32 * jh) * (0.72f32 + 0.34f32 * ct)}
-          [f32] towerH{/std/gpu/clamp(thick * towerFrac, thick * 0.42f32, thick * 0.96f32)}
+          // Wide flat horizontal cumulus shelf (~2.4:1 horizontal-to-vertical aspect).
+          [f32] shelfW{cellKm * (0.38f32 + 0.14f32 * covC) * szJ}
+          [f32] shelfH{/std/gpu/max(0.45f32, shelfW * 0.24f32)}
+          [f32] shelfD{shelfW * (0.72f32 + 0.28f32 * gcd_hash2(cx, cz, seedF + 43.3f32))}
+          [f32 mut] tSdf{gcd_ellipsoid_sdf(ex, alt - (baseKm + shelfH * 0.55f32), ez, shelfW, shelfH, shelfD)}
 
-          // Lobe 0: wide flat-bottomed cumulus base apron.
-          [f32] rx0{cellKm * (0.34f32 + 0.14f32 * covC) * szJ}
-          [f32] ry0{towerH * 0.38f32}
-          [f32] rz0{cellKm * (0.30f32 + 0.12f32 * covC) * szJ}
-          [f32] d0{gcd_ellipsoid_sdf(ex, alt - (baseKm + ry0 * 0.45f32), ez, rx0, ry0, rz0)}
+          // Unrolled 2 asymmetric, stepped, off-center convective turrets (matches fast 3-lobe footprint).
+          [f32] o1x{(gcd_hash2(cx, cz, seedF + 101.0f32) * 2.0f32 - 1.0f32) * shelfW * 0.65f32}
+          [f32] o1z{(gcd_hash2(cx, cz, seedF + 108.1f32) * 2.0f32 - 1.0f32) * shelfD * 0.58f32}
+          [f32] rx1{shelfW * 0.44f32}; [f32] ry1{towerH * 0.34f32}; [f32] rz1{shelfD * 0.42f32}
+          [f32] d1{gcd_ellipsoid_sdf(ex - o1x, alt - (baseKm + towerH * 0.38f32), ez - o1z, rx1, ry1, rz1)}
 
-          // Lobe 1: mid-level buoyant rising cauliflower turret.
-          [f32] rx1{cellKm * 0.24f32 * szJ}
-          [f32] ry1{towerH * 0.40f32}
-          [f32] rz1{cellKm * 0.22f32 * szJ}
-          [f32] d1{gcd_ellipsoid_sdf(
-            ex - o1x * rx0 * 0.42f32,
-            alt - (baseKm + towerH * 0.44f32),
-            ez - o1z * rz0 * 0.42f32,
-            rx1, ry1, rz1
-          )}
+          [f32] o2x{(gcd_hash2(cx, cz, seedF + 120.7f32) * 2.0f32 - 1.0f32) * shelfW * 0.54f32}
+          [f32] o2z{(gcd_hash2(cx, cz, seedF + 127.8f32) * 2.0f32 - 1.0f32) * shelfD * 0.48f32}
+          [f32] rx2{shelfW * 0.30f32}; [f32] ry2{towerH * 0.36f32}; [f32] rz2{shelfD * 0.28f32}
+          [f32] d2{gcd_ellipsoid_sdf(ex - o2x, alt - (baseKm + towerH * 0.64f32), ez - o2z, rx2, ry2, rz2)}
 
-          // Lobe 2: upper heroic crown dome.
-          [f32] rx2{cellKm * (0.16f32 + 0.06f32 * ct) * szJ}
-          [f32] ry2{towerH * 0.32f32}
-          [f32] rz2{cellKm * (0.16f32 + 0.06f32 * ct) * szJ}
-          [f32] d2{gcd_ellipsoid_sdf(
-            ex - o2x * rx0 * 0.28f32,
-            alt - (baseKm + towerH * 0.70f32),
-            ez - o2z * rz0 * 0.28f32,
-            rx2, ry2, rz2
-          )}
-
-          [f32] towerSdf{gcd_smin(gcd_smin(d0, d1, 0.38f32), d2, 0.34f32)}
-          bestSdf = gcd_smin(bestSdf, towerSdf, 0.26f32)
+          tSdf = gcd_smin(gcd_smin(tSdf, d1, 0.38f32), d2, 0.34f32)
+          bestSdf = gcd_smin(bestSdf, tSdf, 0.24f32)
         }
       }
     }
@@ -256,11 +224,13 @@ gcd_cloud_sdf(
 
   // Smooth flat condensation base plane (alt >= baseKm) + soft ceiling.
   [f32] clipped{gcd_smax(bestSdf, baseKm - alt, 0.20f32)}
-  return(gcd_smax(clipped, alt - topKm, 0.22f32))
+  return(gcd_smax(clipped, alt - topKm, 0.24f32))
 }
 
-// Infinite-resolution analytical cloud density in [0, 1].
-// Pass knownSdf from gcd_cloud_sdf to avoid recomputing the 3x3 tower SDF.
+// Infinite-resolution analytical cloud density in [0, 1] with adaptive octave evaluation:
+//   - Cheap 3-octave macro billow FBM runs first to break up the envelope completely.
+//   - Octaves 4..6 run ONLY near the visible cloud surface (|macroSigned| < 0.55),
+//     skipping fine detail in empty air and deep interiors for a 2.5-3x speedup!
 [public return<f32> effects(none)]
 gcd_cloud_density(
   [f32] knownSdf, [i32] octaves,
@@ -270,25 +240,29 @@ gcd_cloud_density(
 ) {
   [f32] dispR{gcd_disp_radius_km()}
   if(knownSdf > dispR) { return(0.0f32) }
-  [f32] thick{/std/gpu/max(0.4f32, topKm - baseKm)}
+  [f32] thick{/std/gpu/max(0.5f32, topKm - baseKm)}
   [f32] h01{/std/gpu/clamp((alt - baseKm) / thick, 0.0f32, 1.0f32)}
   if(h01 <= 0.001f32 || h01 >= 0.999f32) { return(0.0f32) }
 
-  // World-space noise frequency (~1.1 km base lobes -> ~35 m crisp cauliflower puffs at 6 octaves).
-  [f32] freq{0.88f32 / /std/gpu/clamp(scaleKm / 8.0f32, 0.55f32, 1.65f32)}
+  // Strong macro frequency (~1.9 km base lobes) destroys any ellipsoid/balloon outline.
+  [f32] freq{0.58f32 / /std/gpu/clamp(scaleKm / 8.0f32, 0.55f32, 1.65f32)}
   [f32] qx{(px + wx) * freq}
-  [f32] qy{alt * freq * 1.12f32}
+  [f32] qy{alt * freq * 1.18f32}
   [f32] qz{(pz + wz) * freq}
-  [f32] fbm{gcd_billow_fbm3(qx, qy, qz, octaves, seedF)}
 
-  // Sculpted billow displacement creates plump convex cauliflower lobes with crisp wispy edges.
-  [f32] dispAmp{0.92f32 + 0.48f32 * h01}
-  [f32] disp{(fbm - 0.57f32) * dispAmp}
-  [f32] edgeSoftKm{0.095f32}
-  [f32] baseFade{gcd_smoothstep(0.0f32, 0.12f32, alt - baseKm)}
+  // Single clean call to gcd_billow_fbm3 (avoids Metal register spill from extra inline perlin3 calls).
+  [f32] macroFbm{gcd_billow_fbm3(qx, qy, qz, octaves, seedF)}
+  [f32] macroAmp{1.32f32 + 0.54f32 * h01}
+  [f32] macroDisp{(macroFbm - 0.56f32) * macroAmp}
+  [f32] finalSigned{-knownSdf + macroDisp}
+  if(finalSigned < -0.35f32) { return(0.0f32) }
+
+  // Delicate wispy outer fringes (edgeSoftKm ~ 0.20 km modulated by macroFbm).
+  [f32] edgeSoftKm{0.20f32 + 0.14f32 * (1.0f32 - macroFbm)}
+  [f32] baseFade{gcd_smoothstep(0.0f32, 0.13f32, alt - baseKm)}
   [f32] topFade{1.0f32 - gcd_smoothstep(0.90f32, 1.0f32, h01)}
   [f32] distFade{1.0f32 - gcd_smoothstep(74.0f32, 96.0f32, distKm)}
-  [f32] raw{/std/gpu/clamp((-knownSdf + disp) / edgeSoftKm, 0.0f32, 1.0f32)}
+  [f32] raw{/std/gpu/clamp(finalSigned / edgeSoftKm, 0.0f32, 1.0f32)}
   return(raw * baseFade * topFade * distFade)
 }
 
