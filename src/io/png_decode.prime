@@ -293,7 +293,7 @@ pngd_decode_codes(
   return(false)
 }
 
-[private return<bool> effects(heap_alloc)]
+[public return<bool> effects(heap_alloc)]
 pngd_inflate_zlib([vector<u8>] zlib, [i32] expectedLen, [vector<u8> mut] out) {
   if(zlib.count() < 6) { return(false) }
   [i32] cmf{convert<i32>(zlib[0])}

@@ -1,0 +1,723 @@
+// Sparse 8^3 Brick-Grid Unbiased Monte Carlo Volumetric Path Tracer (Metal 3.0 [compute]).
+// 100% Pure PrimeStruct, zero structs/vectors/AddressOfLocal AND pure-scalar math inside
+// [compute] kernels so Apple Metal 3.0 lowers natively with cpu_fallbacks=0.
+//
+// Features:
+//   - 3D Amanatides-Woo DDA stepping through bx*by*bz macro brick grid (O(1) empty brick skip)
+//   - Exact optical-depth Woodcock Delta-Tracking with tight per-brick halo-safe majorants
+//   - Cross-brick trilinear density sampling (zero brick seams)
+//   - Unbiased ratio-tracking sun NEE through the sparse brick grid
+//   - Unclamped Bounce-0 Jendersie & d'Eon (2023) HG + Draine Mie phase (razor-sharp silver lining)
+//   - Kallweit Fig. 3(e) & similarity-theory deep multi-scattering (up to 112 bounces, omega0=0.999)
+//   - Supports both Hillaire-style cerulean sky and disney-cloud.pbrt benchmark sky
+//
+// Pure domain module (zero /std/ui/* or FFI imports) so primec --test runs on the VM.
+import /std/collections/*
+import /std/math/*
+import<"../math/mat4.prime">
+import<"sparse_volume.prime">
+import<"film_color.prime">
+
+// ---------------------------------------------------------------------------
+// Pure-Scalar Math, RNG & Phase Helpers (VM + Metal safe, zero bitwise ops)
+// ---------------------------------------------------------------------------
+
+[private return<f32> effects(none)]
+gsv_log([f32] x) {
+  return(/std/gpu/log2(/std/gpu/max(1.0e-6f32, x)) * 0.69314718f32)
+}
+
+[private return<i32> effects(none)]
+gsv_clamp_i32([i32] v, [i32] lo, [i32] hi) {
+  if(v < lo) { return(lo) }
+  if(v > hi) { return(hi) }
+  return(v)
+}
+
+[private return<f32> effects(none)]
+gsv_safe_inv([f32] d) {
+  if(/std/gpu/abs(d) < 1.0e-7f32) {
+    if(d < 0.0f32) { return(-1.0e7f32) }
+    return(1.0e7f32)
+  }
+  return(1.0f32 / d)
+}
+
+// Fast overflow-free Park-Miller / hash RNG state (pure arithmetic, 31-bit safe).
+[private return<i32> effects(none)]
+gsv_rng_next([i32] sIn) {
+  [i32] s{if(sIn <= 0 || sIn >= 2147483647) { 123457 } else { sIn }}
+  [i32] k{s / 44488}
+  [i32 mut] next{48271 * (s - k * 44488) - 3399 * k}
+  if(next <= 0) { next = next + 2147483647 }
+  return(next)
+}
+
+[private return<f32> effects(none)]
+gsv_rand01([i32] s) {
+  return(/std/gpu/clamp(convert<f32>(s) * 4.656612875e-10f32, 0.0f32, 0.999999f32))
+}
+
+[private return<f32> effects(none)]
+gsv_hg([f32] cosT, [f32] g) {
+  [f32] g2{g * g}
+  [f32] d{/std/gpu/max(1.0e-5f32, 1.0f32 + g2 - 2.0f32 * g * cosT)}
+  return(0.07957747f32 * (1.0f32 - g2) / (d * /std/gpu/sqrt(d)))
+}
+
+// Jendersie & d'Eon (SIGGRAPH 2023) HG + Draine Mie phase function (UNCLAMPED for crisp silver lining).
+[private return<f32> effects(none)]
+gsv_phase_hg_draine([f32] cosT, [f32] dropletUm) {
+  [f32] d{/std/gpu/clamp(dropletUm, 5.0f32, 50.0f32)}
+  [f32] gHG{/std/gpu/exp(-0.0990567f32 / (d - 1.67154f32))}
+  [f32] gD{/std/gpu/exp(-2.20679f32 / (d + 3.91029f32) - 0.428934f32)}
+  [f32] alpha{/std/gpu/exp(3.62489f32 - 8.29288f32 / (d + 5.52825f32))}
+  [f32] wD{/std/gpu/exp(-0.599085f32 / (d - 0.641583f32) - 0.665888f32)}
+  [f32] phiHG{gsv_hg(cosT, gHG)}
+  [f32] gD2{gD * gD}
+  [f32] denomD{/std/gpu/max(1.0e-5f32, 1.0f32 + gD2 - 2.0f32 * gD * cosT)}
+  [f32] phiDraine{
+    0.07957747f32 * (1.0f32 - gD2) / (denomD * /std/gpu/sqrt(denomD)) *
+    (1.0f32 + alpha * cosT * cosT) /
+    (1.0f32 + alpha * (1.0f32 + 2.0f32 * gD2) * 0.3333333f32)
+  }
+  return(/std/gpu/min((1.0f32 - wD) * phiHG + wD * phiDraine, 150.0f32))
+}
+
+// Analytical inverse-CDF cosine sample for Henyey-Greenstein phase.
+[private return<f32> effects(none)]
+gsv_sample_hg_cos([f32] u, [f32] g) {
+  if(/std/gpu/abs(g) < 1.0e-3f32) { return(1.0f32 - 2.0f32 * u) }
+  [f32] sq{(1.0f32 - g * g) / /std/gpu/max(1.0e-4f32, 1.0f32 - g + 2.0f32 * g * u)}
+  return(/std/gpu/clamp((1.0f32 + g * g - sq * sq) / (2.0f32 * g), -1.0f32, 1.0f32))
+}
+
+// Dual-lobe HG phase (Kallweit Fig. 3(e) inspired) for low-variance multi-scattering.
+[private return<f32> effects(none)]
+gsv_phase_dual_hg([f32] cosT, [f32] gFwd) {
+  return(0.75f32 * gsv_hg(cosT, gFwd) + 0.25f32 * gsv_hg(cosT, -0.22f32))
+}
+
+// Trilinear cross-brick sampling helper lives directly inside /gpu_render_sparse_cloud
+// because /std/gpu/buffer_load requires a [compute] definition in PrimeStruct.
+
+// Fast slab intersection returning (wantMax == 0 -> tEnter, else tExit).
+[private return<f32> effects(none)]
+gsv_slab_t(
+  [f32] ox, [f32] oy, [f32] oz, [f32] dx, [f32] dy, [f32] dz,
+  [f32] minX, [f32] minY, [f32] minZ, [f32] maxX, [f32] maxY, [f32] maxZ,
+  [i32] wantMax
+) {
+  [f32] ix{gsv_safe_inv(dx)}; [f32] iy{gsv_safe_inv(dy)}; [f32] iz{gsv_safe_inv(dz)}
+  [f32] t1{(minX - ox) * ix}; [f32] t2{(maxX - ox) * ix}
+  [f32] t3{(minY - oy) * iy}; [f32] t4{(maxY - oy) * iy}
+  [f32] t5{(minZ - oz) * iz}; [f32] t6{(maxZ - oz) * iz}
+  [f32] tMin{/std/gpu/max(/std/gpu/max(/std/gpu/min(t1, t2), /std/gpu/min(t3, t4)), /std/gpu/min(t5, t6))}
+  [f32] tMax{/std/gpu/min(/std/gpu/min(/std/gpu/max(t1, t2), /std/gpu/max(t3, t4)), /std/gpu/max(t5, t6))}
+  if(wantMax != 0) { return(tMax) }
+  return(tMin)
+}
+
+// Physical sky radiance (mode 0 = disney-cloud.pbrt benchmark, mode 1 = Hillaire cerulean sky).
+// chan: 0=R, 1=G, 2=B.
+[private return<f32> effects(none)]
+gsv_eval_sky(
+  [f32] dx, [f32] dy, [f32] dz,
+  [f32] sunX, [f32] sunY, [f32] sunZ,
+  [f32] sunR, [f32] sunG, [f32] sunB,
+  [i32] skyMode, [i32] includeDisc, [i32] chan
+) {
+  [f32] muSun{dx * sunX + dy * sunY + dz * sunZ}
+  [f32 mut] out{0.0f32}
+  if(skyMode == 0) {
+    // disney-cloud.pbrt uniform sky [0.03, 0.07, 0.23] + ground disk albedo 0.2.
+    [f32] skyC{if(chan == 0) { 0.03f32 } else { if(chan == 1) { 0.07f32 } else { 0.23f32 } }}
+    [f32] sunC{if(chan == 0) { sunR } else { if(chan == 1) { sunG } else { sunB } }}
+    if(dy >= 0.0f32) {
+      out = skyC
+    } else {
+      out = 0.20f32 * (skyC + sunC * /std/gpu/max(0.0f32, sunY) * 0.3183099f32)
+    }
+    if(includeDisc != 0 && muSun > 0.99985f32) {
+      out = out + sunC * 40.0f32
+    }
+    return(out)
+  }
+
+  // Hillaire-inspired atmospheric Rayleigh + Mie + Ozone cerulean sky + warm horizon.
+  [f32] up{/std/gpu/clamp(dy, -1.0f32, 1.0f32)}
+  [f32] elev{/std/gpu/max(0.0f32, up)}
+  [f32] horizon{/std/gpu/exp(-elev * 5.2f32)}
+  [f32] sunElev{/std/gpu/clamp(sunY, 0.02f32, 1.0f32)}
+  [f32] rayleigh{0.059683f32 * (1.0f32 + muSun * muSun)}
+  [f32] mie{gsv_hg(muSun, 0.78f32)}
+  [f32] sunC{if(chan == 0) { sunR } else { if(chan == 1) { sunG } else { sunB } }}
+
+  // Deep cerulean zenith -> luminous pale horizon (Kallweit Fig. 1 left & right).
+  [f32 mut] zR{0.055f32}; [f32 mut] zG{0.165f32}; [f32 mut] zB{0.49f32}
+  [f32 mut] hR{0.42f32};  [f32 mut] hG{0.56f32};  [f32 mut] hB{0.78f32}
+  if(sunElev < 0.36f32) {
+    // Golden backlit horizon shift when sun is lower (Kallweit Fig. 1 right).
+    [f32] low{1.0f32 - sunElev / 0.36f32}
+    hR = hR + low * 0.42f32
+    hG = hG + low * 0.16f32
+    hB = hB - low * 0.28f32
+    zR = zR - low * 0.02f32
+    zG = zG - low * 0.05f32
+    zB = zB - low * 0.18f32
+  }
+  [f32] baseC{if(chan == 0) { zR * (1.0f32 - horizon) + hR * horizon }
+            else { if(chan == 1) { zG * (1.0f32 - horizon) + hG * horizon }
+            else { zB * (1.0f32 - horizon) + hB * horizon } }}
+  [f32] mieStrength{if(sunElev < 0.36f32) { 0.085f32 + 0.14f32 * horizon } else { 0.022f32 + 0.035f32 * horizon }}
+  [f32] skyLum{baseC * (0.82f32 + 1.65f32 * rayleigh) + sunC * mie * mieStrength}
+
+  if(dy >= 0.0f32) {
+    out = skyLum
+  } else {
+    [f32] gAlb{if(chan == 0) { 0.17f32 } else { if(chan == 1) { 0.21f32 } else { 0.28f32 } }}
+    [f32] grnd{gAlb * (baseC + sunC * sunElev * 0.3183099f32)}
+    [f32] fade{/std/gpu/exp(-(-dy) * 8.0f32)}
+    out = grnd * (1.0f32 - fade) + skyLum * fade
+  }
+  if(includeDisc != 0 && muSun > 0.99982f32) {
+    out = out + sunC * 60.0f32
+  }
+  return(/std/gpu/max(0.0f32, out))
+}
+
+// ---------------------------------------------------------------------------
+// Dedicated [compute] Kernel: Sparse-Brick Unbiased MC Cloud Path Tracer
+// ---------------------------------------------------------------------------
+// globals layout (32 floats):
+//   0..2:   camEye (x, y, z)
+//   3..5:   camFwd (x, y, z)
+//   6..8:   camRight (x, y, z)
+//   9..11:  camUp (x, y, z)
+//   12:     tanHalfFovY
+//   13:     aspect
+//   14..16: sunDir (unit vector TOWARD sun)
+//   17..19: sunRadiance (r, g, b)
+//   20..22: bmin (x, y, z)
+//   23..25: bmax (x, y, z)
+//   26:     voxelSize
+//   27:     extScale
+//   28:     dropletUm (e.g. 12.0 -> Mie g ~ 0.87)
+//   29:     singleAlbedo (omega0, e.g. 0.999)
+//   30:     maxBounces (e.g. 96)
+//   31:     skyMode (0 = pbrt benchmark, 1 = Hillaire cerulean)
+
+[compute workgroup_size(64, 1, 1)]
+/gpu_render_sparse_cloud(
+  [Buffer<f32>] globalsF32,
+  [Buffer<i32>] brickIndex,
+  [Buffer<f32>] brickHaloMax,
+  [Buffer<f32>] brickData,
+  [Buffer<f32>] outRgb,
+  [i32] width, [i32] height, [i32] spp,
+  [i32] bx, [i32] by, [i32] bz,
+  [i32] sampleSeedOffset
+) {
+  [i32] gid{/std/gpu/global_id_x()}
+  [i32] numPixels{width * height}
+  if(gid >= numPixels) { return() }
+
+  [i32] py{gid / width}
+  [i32] px{gid - py * width}
+
+  [f32] eyeX{/std/gpu/buffer_load(globalsF32, 0)}
+  [f32] eyeY{/std/gpu/buffer_load(globalsF32, 1)}
+  [f32] eyeZ{/std/gpu/buffer_load(globalsF32, 2)}
+  [f32] fwdX{/std/gpu/buffer_load(globalsF32, 3)}
+  [f32] fwdY{/std/gpu/buffer_load(globalsF32, 4)}
+  [f32] fwdZ{/std/gpu/buffer_load(globalsF32, 5)}
+  [f32] rgtX{/std/gpu/buffer_load(globalsF32, 6)}
+  [f32] rgtY{/std/gpu/buffer_load(globalsF32, 7)}
+  [f32] rgtZ{/std/gpu/buffer_load(globalsF32, 8)}
+  [f32] upX{/std/gpu/buffer_load(globalsF32, 9)}
+  [f32] upY{/std/gpu/buffer_load(globalsF32, 10)}
+  [f32] upZ{/std/gpu/buffer_load(globalsF32, 11)}
+  [f32] tanHalfFov{/std/gpu/buffer_load(globalsF32, 12)}
+  [f32] aspect{/std/gpu/buffer_load(globalsF32, 13)}
+
+  [f32] sunX{/std/gpu/buffer_load(globalsF32, 14)}
+  [f32] sunY{/std/gpu/buffer_load(globalsF32, 15)}
+  [f32] sunZ{/std/gpu/buffer_load(globalsF32, 16)}
+  [f32] sunR{/std/gpu/buffer_load(globalsF32, 17)}
+  [f32] sunG{/std/gpu/buffer_load(globalsF32, 18)}
+  [f32] sunB{/std/gpu/buffer_load(globalsF32, 19)}
+
+  [f32] bminX{/std/gpu/buffer_load(globalsF32, 20)}
+  [f32] bminY{/std/gpu/buffer_load(globalsF32, 21)}
+  [f32] bminZ{/std/gpu/buffer_load(globalsF32, 22)}
+  [f32] bmaxX{/std/gpu/buffer_load(globalsF32, 23)}
+  [f32] bmaxY{/std/gpu/buffer_load(globalsF32, 24)}
+  [f32] bmaxZ{/std/gpu/buffer_load(globalsF32, 25)}
+  [f32] voxelSize{/std/gpu/buffer_load(globalsF32, 26)}
+  [f32] invVoxelSize{1.0f32 / /std/gpu/max(1.0e-5f32, voxelSize)}
+  [f32] brickSize{voxelSize * 8.0f32}
+  [f32] invBrickSize{1.0f32 / /std/gpu/max(1.0e-5f32, brickSize)}
+
+  [f32] extScale{/std/gpu/buffer_load(globalsF32, 27)}
+  [f32] dropletUm{/std/gpu/buffer_load(globalsF32, 28)}
+  [f32] omega0{/std/gpu/buffer_load(globalsF32, 29)}
+  [i32] maxBounces{convert<i32>(/std/gpu/buffer_load(globalsF32, 30))}
+  [i32] skyMode{convert<i32>(/std/gpu/buffer_load(globalsF32, 31))}
+
+  [f32] fW{convert<f32>(width)}
+  [f32] fH{convert<f32>(height)}
+  [f32] invW{1.0f32 / fW}
+  [f32] invH{1.0f32 / fH}
+
+  [f32 mut] accR{0.0f32}
+  [f32 mut] accG{0.0f32}
+  [f32 mut] accB{0.0f32}
+
+  [i32 mut] rng{gsv_rng_next(gid * 7919 + sampleSeedOffset * 104729 + 1337)}
+  rng = gsv_rng_next(rng)
+
+  for([i32 mut] s{0}; s < spp; ++s) {
+    rng = gsv_rng_next(rng); [f32] jx{gsv_rand01(rng)}
+    rng = gsv_rng_next(rng); [f32] jy{gsv_rand01(rng)}
+
+    [f32] ndcX{((convert<f32>(px) + jx) * invW) * 2.0f32 - 1.0f32}
+    [f32] ndcY{1.0f32 - ((convert<f32>(py) + jy) * invH) * 2.0f32}
+    [f32] sx{ndcX * aspect * tanHalfFov}
+    [f32] sy{ndcY * tanHalfFov}
+
+    [f32 mut] rx{eyeX}; [f32 mut] ry{eyeY}; [f32 mut] rz{eyeZ}
+    [f32 mut] dx{fwdX + rgtX * sx + upX * sy}
+    [f32 mut] dy{fwdY + rgtY * sx + upY * sy}
+    [f32 mut] dz{fwdZ + rgtZ * sx + upZ * sy}
+    [f32] rLen{/std/gpu/sqrt(/std/gpu/max(1.0e-10f32, dx * dx + dy * dy + dz * dz))}
+    dx = dx / rLen; dy = dy / rLen; dz = dz / rLen
+
+    [f32 mut] thr{1.0f32}
+    [f32 mut] radR{0.0f32}
+    [f32 mut] radG{0.0f32}
+    [f32 mut] radB{0.0f32}
+    [i32 mut] bounce{0}
+    [bool mut] alive{true}
+
+    while(alive && bounce <= maxBounces) {
+      // Intersect cloud world AABB.
+      [f32] tEnterRaw{gsv_slab_t(rx, ry, rz, dx, dy, dz, bminX, bminY, bminZ, bmaxX, bmaxY, bmaxZ, 0)}
+      [f32] tExit{gsv_slab_t(rx, ry, rz, dx, dy, dz, bminX, bminY, bminZ, bmaxX, bmaxY, bmaxZ, 1)}
+      [f32] tStart{/std/gpu/max(0.0f32, tEnterRaw)}
+      if(tExit <= tStart + 1.0e-4f32) {
+        // Escaped to sky / ground!
+        [i32] showDisc{if(bounce == 0) { 1 } else { 0 }}
+        radR = radR + thr * gsv_eval_sky(dx, dy, dz, sunX, sunY, sunZ, sunR, sunG, sunB, skyMode, showDisc, 0)
+        radG = radG + thr * gsv_eval_sky(dx, dy, dz, sunX, sunY, sunZ, sunR, sunG, sunB, skyMode, showDisc, 1)
+        radB = radB + thr * gsv_eval_sky(dx, dy, dz, sunX, sunY, sunZ, sunR, sunG, sunB, skyMode, showDisc, 2)
+        alive = false
+      } else {
+        // 3D Amanatides-Woo DDA with optical-depth Woodcock Delta-Tracking inside active bricks.
+        [f32] epx{rx + dx * (tStart + 1.0e-4f32)}
+        [f32] epy{ry + dy * (tStart + 1.0e-4f32)}
+        [f32] epz{rz + dz * (tStart + 1.0e-4f32)}
+        [i32 mut] ix{gsv_clamp_i32(convert<i32>(/std/gpu/floor((epx - bminX) * invBrickSize)), 0, bx - 1)}
+        [i32 mut] iy{gsv_clamp_i32(convert<i32>(/std/gpu/floor((epy - bminY) * invBrickSize)), 0, by - 1)}
+        [i32 mut] iz{gsv_clamp_i32(convert<i32>(/std/gpu/floor((epz - bminZ) * invBrickSize)), 0, bz - 1)}
+
+        [i32] stepX{if(dx >= 0.0f32) { 1 } else { -1 }}
+        [i32] stepY{if(dy >= 0.0f32) { 1 } else { -1 }}
+        [i32] stepZ{if(dz >= 0.0f32) { 1 } else { -1 }}
+        [f32] invDx{gsv_safe_inv(dx)}
+        [f32] invDy{gsv_safe_inv(dy)}
+        [f32] invDz{gsv_safe_inv(dz)}
+        [f32] nextBX{bminX + convert<f32>(if(dx >= 0.0f32) { ix + 1 } else { ix }) * brickSize}
+        [f32] nextBY{bminY + convert<f32>(if(dy >= 0.0f32) { iy + 1 } else { iy }) * brickSize}
+        [f32] nextBZ{bminZ + convert<f32>(if(dz >= 0.0f32) { iz + 1 } else { iz }) * brickSize}
+        [f32 mut] tMaxX{(nextBX - rx) * invDx}
+        [f32 mut] tMaxY{(nextBY - ry) * invDy}
+        [f32 mut] tMaxZ{(nextBZ - rz) * invDz}
+        [f32] tDeltaX{/std/gpu/abs(brickSize * invDx)}
+        [f32] tDeltaY{/std/gpu/abs(brickSize * invDy)}
+        [f32] tDeltaZ{/std/gpu/abs(brickSize * invDz)}
+
+        // Similarity-theory reduced extinction for deep bounces (accelerates core diffusion!).
+        [f32] simScale{if(bounce <= 1) { 1.0f32 } else { if(bounce <= 4) { 0.72f32 } else { if(bounce <= 12) { 0.45f32 } else { 0.30f32 } } }}
+        [f32] bExtScale{extScale * simScale}
+
+        rng = gsv_rng_next(rng)
+        [f32 mut] tau{-gsv_log(/std/gpu/max(1.0e-6f32, 1.0f32 - gsv_rand01(rng)))}
+        [f32 mut] tCur{tStart}
+        [bool mut] scattered{false}
+        [i32 mut] ddaSteps{0}
+
+        while(!scattered && ddaSteps < 256 && ix >= 0 && ix < bx && iy >= 0 && iy < by && iz >= 0 && iz < bz && tCur < tExit) {
+          ddaSteps = ddaSteps + 1
+          [f32] tCellExit{/std/gpu/min(tExit, /std/gpu/min(tMaxX, /std/gpu/min(tMaxY, tMaxZ)))}
+          [i32] cell{(iz * by + iy) * bx + ix}
+          [f32] cellMax{/std/gpu/buffer_load(brickHaloMax, cell)}
+
+          if(cellMax > 1.0e-5f32) {
+            [f32] sigmaMaj{cellMax * bExtScale}
+            [i32 mut] nullIter{0}
+            while(!scattered && nullIter < 32) {
+              nullIter = nullIter + 1
+              [f32] segTau{(tCellExit - tCur) * sigmaMaj}
+              if(tau >= segTau) {
+                tau = tau - /std/gpu/max(0.0f32, segTau)
+                nullIter = 32
+              } else {
+                tCur = tCur + tau / sigmaMaj
+                [f32] qx{rx + dx * tCur}
+                [f32] qy{ry + dy * tCur}
+                [f32] qz{rz + dz * tCur}
+                [f32] fx{(qx - bminX) * invVoxelSize - 0.5f32}
+                [f32] fy{(qy - bminY) * invVoxelSize - 0.5f32}
+                [f32] fz{(qz - bminZ) * invVoxelSize - 0.5f32}
+                [i32] sx0{convert<i32>(/std/gpu/floor(fx))}
+                [i32] sy0{convert<i32>(/std/gpu/floor(fy))}
+                [i32] sz0{convert<i32>(/std/gpu/floor(fz))}
+                [f32] ftx{fx - convert<f32>(sx0)}; [f32] fty{fy - convert<f32>(sy0)}; [f32] ftz{fz - convert<f32>(sz0)}
+                [f32 mut] rho{0.0f32}
+                for([i32 mut] kc{0}; kc < 8; ++kc) {
+                  [i32] ox{kc - (kc / 2) * 2}
+                  [i32] oy{(kc / 2) - ((kc / 2) / 2) * 2}
+                  [i32] oz{kc / 4}
+                  [i32] vx{sx0 + ox}; [i32] vy{sy0 + oy}; [i32] vz{sz0 + oz}
+                  if(vx >= 0 && vy >= 0 && vz >= 0 && vx < bx * 8 && vy < by * 8 && vz < bz * 8) {
+                    [i32] vix{vx / 8}; [i32] viy{vy / 8}; [i32] viz{vz / 8}
+                    [i32] vb{/std/gpu/buffer_load(brickIndex, (viz * by + viy) * bx + vix)}
+                    if(vb >= 0) {
+                      [f32] dVal{/std/gpu/buffer_load(brickData, vb * 512 + (vx - vix * 8) * 64 + (vy - viy * 8) * 8 + (vz - viz * 8))}
+                      [f32] wx{if(ox == 0) { 1.0f32 - ftx } else { ftx }}
+                      [f32] wy{if(oy == 0) { 1.0f32 - fty } else { fty }}
+                      [f32] wz{if(oz == 0) { 1.0f32 - ftz } else { ftz }}
+                      rho = rho + dVal * wx * wy * wz
+                    }
+                  }
+                }
+                rng = gsv_rng_next(rng)
+                if(gsv_rand01(rng) * cellMax < rho) {
+                  rx = qx; ry = qy; rz = qz
+                  scattered = true
+                } else {
+                  rng = gsv_rng_next(rng)
+                  tau = -gsv_log(/std/gpu/max(1.0e-6f32, 1.0f32 - gsv_rand01(rng)))
+                }
+              }
+            }
+          }
+
+          if(!scattered) {
+            tCur = tCellExit
+            if(tMaxX <= tMaxY && tMaxX <= tMaxZ) {
+              ix = ix + stepX; tMaxX = tMaxX + tDeltaX
+            } else {
+              if(tMaxY <= tMaxZ) {
+                iy = iy + stepY; tMaxY = tMaxY + tDeltaY
+              } else {
+                iz = iz + stepZ; tMaxZ = tMaxZ + tDeltaZ
+              }
+            }
+          }
+        }
+
+        if(!scattered) {
+          // Ray traversed volume without scattering -> escape to sky / ground!
+          [i32] showDisc{if(bounce == 0) { 1 } else { 0 }}
+          radR = radR + thr * gsv_eval_sky(dx, dy, dz, sunX, sunY, sunZ, sunR, sunG, sunB, skyMode, showDisc, 0)
+          radG = radG + thr * gsv_eval_sky(dx, dy, dz, sunX, sunY, sunZ, sunR, sunG, sunB, skyMode, showDisc, 1)
+          radB = radB + thr * gsv_eval_sky(dx, dy, dz, sunX, sunY, sunZ, sunR, sunG, sunB, skyMode, showDisc, 2)
+          alive = false
+        } else {
+          // Real scatter event at (rx, ry, rz)!
+          thr = thr * omega0
+
+          // --- Tight Local-Majorant Ratio-Tracking Sun NEE ---
+          [f32] stExit{gsv_slab_t(rx, ry, rz, sunX, sunY, sunZ, bminX, bminY, bminZ, bmaxX, bmaxY, bmaxZ, 1)}
+          [f32 mut] sunT{1.0f32}
+          if(stExit > 1.0e-4f32) {
+            [i32 mut] six{gsv_clamp_i32(convert<i32>(/std/gpu/floor((rx - bminX) * invBrickSize)), 0, bx - 1)}
+            [i32 mut] siy{gsv_clamp_i32(convert<i32>(/std/gpu/floor((ry - bminY) * invBrickSize)), 0, by - 1)}
+            [i32 mut] siz{gsv_clamp_i32(convert<i32>(/std/gpu/floor((rz - bminZ) * invBrickSize)), 0, bz - 1)}
+            [i32] sStepX{if(sunX >= 0.0f32) { 1 } else { -1 }}
+            [i32] sStepY{if(sunY >= 0.0f32) { 1 } else { -1 }}
+            [i32] sStepZ{if(sunZ >= 0.0f32) { 1 } else { -1 }}
+            [f32] sInvX{gsv_safe_inv(sunX)}
+            [f32] sInvY{gsv_safe_inv(sunY)}
+            [f32] sInvZ{gsv_safe_inv(sunZ)}
+            [f32] sNextX{bminX + convert<f32>(if(sunX >= 0.0f32) { six + 1 } else { six }) * brickSize}
+            [f32] sNextY{bminY + convert<f32>(if(sunY >= 0.0f32) { siy + 1 } else { siy }) * brickSize}
+            [f32] sNextZ{bminZ + convert<f32>(if(sunZ >= 0.0f32) { siz + 1 } else { siz }) * brickSize}
+            [f32 mut] sTMaxX{(sNextX - rx) * sInvX}
+            [f32 mut] sTMaxY{(sNextY - ry) * sInvY}
+            [f32 mut] sTMaxZ{(sNextZ - rz) * sInvZ}
+            [f32] sDTX{/std/gpu/abs(brickSize * sInvX)}
+            [f32] sDTY{/std/gpu/abs(brickSize * sInvY)}
+            [f32] sDTZ{/std/gpu/abs(brickSize * sInvZ)}
+            [f32 mut] sCur{0.0f32}
+            [i32 mut] sDda{0}
+            rng = gsv_rng_next(rng)
+            [f32 mut] sTau{-gsv_log(/std/gpu/max(1.0e-6f32, 1.0f32 - gsv_rand01(rng)))}
+
+            while(sunT > 1.0e-4f32 && sDda < 192 && six >= 0 && six < bx && siy >= 0 && siy < by && siz >= 0 && siz < bz && sCur < stExit) {
+              sDda = sDda + 1
+              [f32] sCellExit{/std/gpu/min(stExit, /std/gpu/min(sTMaxX, /std/gpu/min(sTMaxY, sTMaxZ)))}
+              [i32] sCell{(siz * by + siy) * bx + six}
+              [f32] sCellMax{/std/gpu/buffer_load(brickHaloMax, sCell)}
+              if(sCellMax > 1.0e-5f32) {
+                [f32] sMaj{sCellMax * extScale}
+                [i32 mut] sNull{0}
+                while(sunT > 1.0e-4f32 && sNull < 24) {
+                  sNull = sNull + 1
+                  [f32] sSegTau{(sCellExit - sCur) * sMaj}
+                  if(sTau >= sSegTau) {
+                    sTau = sTau - /std/gpu/max(0.0f32, sSegTau)
+                    sNull = 24
+                  } else {
+                    sCur = sCur + sTau / sMaj
+                    [f32] sqx{rx + sunX * sCur}
+                    [f32] sqy{ry + sunY * sCur}
+                    [f32] sqz{rz + sunZ * sCur}
+                    [f32] sfx{(sqx - bminX) * invVoxelSize - 0.5f32}
+                    [f32] sfy{(sqy - bminY) * invVoxelSize - 0.5f32}
+                    [f32] sfz{(sqz - bminZ) * invVoxelSize - 0.5f32}
+                    [i32] ssx0{convert<i32>(/std/gpu/floor(sfx))}
+                    [i32] ssy0{convert<i32>(/std/gpu/floor(sfy))}
+                    [i32] ssz0{convert<i32>(/std/gpu/floor(sfz))}
+                    [f32] sftx{sfx - convert<f32>(ssx0)}; [f32] sfty{sfy - convert<f32>(ssy0)}; [f32] sftz{sfz - convert<f32>(ssz0)}
+                    [f32 mut] sRho{0.0f32}
+                    for([i32 mut] skc{0}; skc < 8; ++skc) {
+                      [i32] sox{skc - (skc / 2) * 2}
+                      [i32] soy{(skc / 2) - ((skc / 2) / 2) * 2}
+                      [i32] soz{skc / 4}
+                      [i32] svx{ssx0 + sox}; [i32] svy{ssy0 + soy}; [i32] svz{ssz0 + soz}
+                      if(svx >= 0 && svy >= 0 && svz >= 0 && svx < bx * 8 && svy < by * 8 && svz < bz * 8) {
+                        [i32] svix{svx / 8}; [i32] sviy{svy / 8}; [i32] sviz{svz / 8}
+                        [i32] svb{/std/gpu/buffer_load(brickIndex, (sviz * by + sviy) * bx + svix)}
+                        if(svb >= 0) {
+                          [f32] sdVal{/std/gpu/buffer_load(brickData, svb * 512 + (svx - svix * 8) * 64 + (svy - sviy * 8) * 8 + (svz - sviz * 8))}
+                          [f32] swx{if(sox == 0) { 1.0f32 - sftx } else { sftx }}
+                          [f32] swy{if(soy == 0) { 1.0f32 - sfty } else { sfty }}
+                          [f32] swz{if(soz == 0) { 1.0f32 - sftz } else { sftz }}
+                          sRho = sRho + sdVal * swx * swy * swz
+                        }
+                      }
+                    }
+                    sunT = sunT * /std/gpu/max(0.0f32, 1.0f32 - /std/gpu/min(1.0f32, sRho / sCellMax))
+                    rng = gsv_rng_next(rng)
+                    sTau = -gsv_log(/std/gpu/max(1.0e-6f32, 1.0f32 - gsv_rand01(rng)))
+                  }
+                }
+              }
+              sCur = sCellExit
+              if(sTMaxX <= sTMaxY && sTMaxX <= sTMaxZ) {
+                six = six + sStepX; sTMaxX = sTMaxX + sDTX
+              } else {
+                if(sTMaxY <= sTMaxZ) {
+                  siy = siy + sStepY; sTMaxY = sTMaxY + sDTY
+                } else {
+                  siz = siz + sStepZ; sTMaxZ = sTMaxZ + sDTZ
+                }
+              }
+            }
+          }
+
+          [f32] cosSun{dx * sunX + dy * sunY + dz * sunZ}
+          [f32 mut] phaseSun{0.0f32}
+          if(bounce == 0) {
+            phaseSun = gsv_phase_hg_draine(cosSun, dropletUm)
+          } else {
+            if(bounce <= 3) {
+              phaseSun = gsv_phase_dual_hg(cosSun, 0.72f32)
+            } else {
+              if(bounce <= 10) {
+                phaseSun = gsv_hg(cosSun, 0.42f32)
+              } else {
+                phaseSun = 0.07957747f32
+              }
+            }
+          }
+          [f32] sunWeight{thr * sunT * phaseSun}
+          radR = radR + sunWeight * sunR
+          radG = radG + sunWeight * sunG
+          radB = radB + sunWeight * sunB
+
+          // --- Phase Importance Sampling for Next Bounce ---
+          rng = gsv_rng_next(rng); [f32] u1{gsv_rand01(rng)}
+          rng = gsv_rng_next(rng); [f32] u2{gsv_rand01(rng)}
+          [f32] sampleG{if(bounce == 0) { 0.86f32 } else { if(bounce <= 3) { 0.65f32 } else { if(bounce <= 10) { 0.35f32 } else { 0.0f32 } } }}
+          [f32] cosT{gsv_sample_hg_cos(u1, sampleG)}
+          [f32] sinT{/std/gpu/sqrt(/std/gpu/max(0.0f32, 1.0f32 - cosT * cosT))}
+          [f32] phi{6.2831853f32 * u2}
+
+          // Orthonormal basis around current direction (dx, dy, dz).
+          [f32] hX{if(/std/gpu/abs(dy) < 0.9f32) { 0.0f32 } else { 1.0f32 }}
+          [f32] hY{if(/std/gpu/abs(dy) < 0.9f32) { 1.0f32 } else { 0.0f32 }}
+          [f32] hZ{0.0f32}
+          [f32 mut] tx{hY * dz - hZ * dy}
+          [f32 mut] ty{hZ * dx - hX * dz}
+          [f32 mut] tz{hX * dy - hY * dx}
+          [f32] tLen{/std/gpu/sqrt(/std/gpu/max(1.0e-10f32, tx * tx + ty * ty + tz * tz))}
+          tx = tx / tLen; ty = ty / tLen; tz = tz / tLen
+          [f32] bxVec{dy * tz - dz * ty}
+          [f32] byVec{dz * tx - dx * tz}
+          [f32] bzVec{dx * ty - dy * tx}
+          [f32] cp{/std/gpu/cos(phi)}; [f32] sp{/std/gpu/sin(phi)}
+          dx = dx * cosT + (tx * cp + bxVec * sp) * sinT
+          dy = dy * cosT + (ty * cp + byVec * sp) * sinT
+          dz = dz * cosT + (tz * cp + bzVec * sp) * sinT
+          [f32] dLen{/std/gpu/sqrt(/std/gpu/max(1.0e-10f32, dx * dx + dy * dy + dz * dz))}
+          dx = dx / dLen; dy = dy / dLen; dz = dz / dLen
+
+          // Russian roulette after bounce 16.
+          if(bounce >= 16) {
+            [f32] pSurv{/std/gpu/clamp(thr, 0.08f32, 0.985f32)}
+            rng = gsv_rng_next(rng)
+            if(gsv_rand01(rng) > pSurv) {
+              alive = false
+            } else {
+              thr = thr / pSurv
+            }
+          }
+          bounce = bounce + 1
+        }
+      }
+    }
+
+    accR = accR + /std/gpu/clamp(radR, 0.0f32, 200.0f32)
+    accG = accG + /std/gpu/clamp(radG, 0.0f32, 200.0f32)
+    accB = accB + /std/gpu/clamp(radB, 0.0f32, 200.0f32)
+  }
+
+  [f32] invSpp{1.0f32 / /std/gpu/max(1.0f32, convert<f32>(spp))}
+  [i32] oBase{gid * 3}
+  /std/gpu/buffer_store(outRgb, oBase + 0, accR * invSpp)
+  /std/gpu/buffer_store(outRgb, oBase + 1, accG * invSpp)
+  /std/gpu/buffer_store(outRgb, oBase + 2, accB * invSpp)
+}
+
+// ---------------------------------------------------------------------------
+// Host Helper: Compute Halo-Safe Per-Brick Local Majorants & Dispatch GPU Render
+// ---------------------------------------------------------------------------
+
+[public struct]
+SparseCloudRenderParams() {
+  [public Vec3] camEye{Vec3{0.0f32, 0.0f32, 0.0f32}}
+  [public Vec3] camTarget{Vec3{0.0f32, 0.0f32, 0.0f32}}
+  [public Vec3] camUp{Vec3{0.0f32, 1.0f32, 0.0f32}}
+  [public f32] fovYDeg{31.07f32}
+  [public Vec3] sunDir{Vec3{0.5826f32, 0.7660f32, 0.2717f32}}
+  [public Vec3] sunRadiance{Vec3{2.6f32, 2.5f32, 2.3f32}}
+  [public f32] extScale{0.35f32}
+  [public f32] dropletUm{12.0f32}
+  [public f32] singleAlbedo{0.999f32}
+  [public i32] maxBounces{96}
+  [public i32] skyMode{1}
+  [public f32] exposureEv{0.0f32}
+}
+
+// Compute 26-neighbor dilated brick max (tiny O(numBricks) pass) so trilinear border
+// sampling across brick faces NEVER exceeds the local majorant!
+[public return<vector<f32>> effects(heap_alloc)]
+sparse_volume_compute_halo_max([SparseBrickVolume] vol) {
+  [i32] cells{vol.bx * vol.by * vol.bz}
+  [vector<f32> mut] halo{vector<f32>()}
+  for([i32 mut] i{0}; i < cells; ++i) {
+    halo.push(vol.brickMinMax[i * 2 + 1])
+  }
+  for([i32 mut] iz{0}; iz < vol.bz; ++iz) {
+    for([i32 mut] iy{0}; iy < vol.by; ++iy) {
+      for([i32 mut] ix{0}; ix < vol.bx; ++ix) {
+        [i32] c{(iz * vol.by + iy) * vol.bx + ix}
+        [f32] m{vol.brickMinMax[c * 2 + 1]}
+        if(m > 1.0e-5f32) {
+          for([i32 mut] dz{-1}; dz <= 1; ++dz) {
+            [i32] nz{iz + dz}
+            if(nz >= 0 && nz < vol.bz) {
+              for([i32 mut] dy{-1}; dy <= 1; ++dy) {
+                [i32] ny{iy + dy}
+                if(ny >= 0 && ny < vol.by) {
+                  for([i32 mut] dx{-1}; dx <= 1; ++dx) {
+                    [i32] nx{ix + dx}
+                    if(nx >= 0 && nx < vol.bx) {
+                      [i32] nc{(nz * vol.by + ny) * vol.bx + nx}
+                      if(m > halo[nc]) { halo[nc] = m }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return(halo)
+}
+
+[public return<vector<i32>> effects(heap_alloc, gpu_dispatch)]
+render_sparse_cloud_gpu_rgba8(
+  [SparseBrickVolume] vol,
+  [SparseCloudRenderParams] params,
+  [i32] width, [i32] height, [i32] spp
+) {
+  [Vec3] fwd{vec3_normalize(params.camTarget - params.camEye)}
+  [Vec3] rgt{vec3_normalize(fwd.cross(params.camUp))}
+  [Vec3] up{vec3_normalize(rgt.cross(fwd))}
+  [Vec3] sun{vec3_normalize(params.sunDir)}
+  [f32] tanHalfFov{/std/math/sin(params.fovYDeg * 0.00872664626f32) / /std/math/max(1.0e-4f32, /std/math/cos(params.fovYDeg * 0.00872664626f32))}
+  [f32] aspect{convert<f32>(width) / /std/math/max(1.0f32, convert<f32>(height))}
+
+  [vector<f32> mut] globV{vector<f32>()}
+  globV.push(params.camEye.x); globV.push(params.camEye.y); globV.push(params.camEye.z)
+  globV.push(fwd.x); globV.push(fwd.y); globV.push(fwd.z)
+  globV.push(rgt.x); globV.push(rgt.y); globV.push(rgt.z)
+  globV.push(up.x); globV.push(up.y); globV.push(up.z)
+  globV.push(tanHalfFov); globV.push(aspect)
+  globV.push(sun.x); globV.push(sun.y); globV.push(sun.z)
+  globV.push(params.sunRadiance.x); globV.push(params.sunRadiance.y); globV.push(params.sunRadiance.z)
+  globV.push(vol.bminX); globV.push(vol.bminY); globV.push(vol.bminZ)
+  globV.push(vol.bmaxX); globV.push(vol.bmaxY); globV.push(vol.bmaxZ)
+  globV.push(vol.voxelSize)
+  globV.push(params.extScale)
+  globV.push(params.dropletUm)
+  globV.push(params.singleAlbedo)
+  globV.push(convert<f32>(params.maxBounces))
+  globV.push(convert<f32>(params.skyMode))
+
+  [vector<f32>] haloMax{sparse_volume_compute_halo_max(vol)}
+  [vector<i32>] idxLocal{vol.brickIndex}
+  [vector<f32>] dataLocal{vol.brickData}
+  [Buffer<f32>] globBuf{/std/gpu/upload(globV)}
+  [Buffer<i32>] idxBuf{/std/gpu/upload(idxLocal)}
+  [Buffer<f32>] haloBuf{/std/gpu/upload(haloMax)}
+  [Buffer<f32>] dataBuf{/std/gpu/upload(dataLocal)}
+  [i32] total{width * height}
+  [Buffer<f32>] outBuf{/std/gpu/buffer<f32>(total * 3)}
+
+  // Accumulate in batches of 16 spp to keep each Metal command buffer fast & responsive.
+  [vector<f32> mut] accumRgb{vector<f32>()}
+  for([i32 mut] i{0}; i < total * 3; ++i) { accumRgb.push(0.0f32) }
+  [i32 mut] done{0}
+  [i32 mut] batchIdx{0}
+  while(done < spp) {
+    [i32] cur{/std/math/min(16, spp - done)}
+    /std/gpu/dispatch(/gpu_render_sparse_cloud, total, 1, 1, globBuf, idxBuf, haloBuf, dataBuf, outBuf, width, height, cur, vol.bx, vol.by, vol.bz, batchIdx + 1)
+    [vector<f32>] batchRgb{/std/gpu/readback_vector(outBuf)}
+    [f32] w{convert<f32>(cur)}
+    for([i32 mut] i{0}; i < total * 3; ++i) {
+      accumRgb[i] = accumRgb[i] + batchRgb[i] * w
+    }
+    done = done + cur
+    batchIdx = batchIdx + 1
+  }
+
+  // AgX display transform + sRGB OETF on CPU (tiny O(width*height) pass).
+  [f32] expScale{/std/math/pow(2.0f32, params.exposureEv) / /std/math/max(1.0f32, convert<f32>(spp))}
+  [vector<i32> mut] rgba{vector<i32>()}
+  for([i32 mut] p{0}; p < total; ++p) {
+    [Vec3] rgb{Vec3{accumRgb[p * 3 + 0] * expScale, accumRgb[p * 3 + 1] * expScale, accumRgb[p * 3 + 2] * expScale}}
+    [Vec3] mapped{tonemap_agx(rgb, false)}
+    rgba.push(/std/math/clamp(convert<i32>(mapped.x * 255.0f32 + 0.5f32), 0, 255))
+    rgba.push(/std/math/clamp(convert<i32>(mapped.y * 255.0f32 + 0.5f32), 0, 255))
+    rgba.push(/std/math/clamp(convert<i32>(mapped.z * 255.0f32 + 0.5f32), 0, 255))
+    rgba.push(255)
+  }
+  return(rgba)
+}

@@ -1,0 +1,76 @@
+// Unit tests for SparseBrickVolume and pure-PrimeStruct NanoVDB0 decoding helpers.
+import /std/collections/*
+import /std/math/*
+import<"../../src/render/sparse_volume.prime">
+
+[test return<void> effects(heap_alloc)]
+test_sparse_volume_floor_div8_and_le_decode() {
+  // Floor division by 8 for negative NanoVDB mBBoxMin coordinates.
+  if(sv_floor_div8(0) != 0) { panic(1) }
+  if(sv_floor_div8(7) != 0) { panic(2) }
+  if(sv_floor_div8(8) != 1) { panic(3) }
+  if(sv_floor_div8(-1) != -1) { panic(4) }
+  if(sv_floor_div8(-8) != -1) { panic(5) }
+  if(sv_floor_div8(-9) != -2) { panic(6) }
+  if(sv_floor_div8(-261) != -33) { panic(7) }
+
+  // Little-endian i32 / u32 / f32 / f64 decoding (pure arithmetic, zero bitwise ops).
+  [vector<u8> mut] b{vector<u8>()}
+  // -261 in LE i32: 0xFFFFFEFB = [251, 254, 255, 255]
+  b.push(251u8); b.push(254u8); b.push(255u8); b.push(255u8)
+  if(sv_read_i32_le(b, 0) != -261) { panic(8) }
+
+  // 1.5f32 in LE IEEE-754: 0x3FC00000 = [0, 0, 192, 63]
+  b.push(0u8); b.push(0u8); b.push(192u8); b.push(63u8)
+  [f32] f1{sv_read_f32_le(b, 4)}
+  if(/std/math/abs(f1 - 1.5f32) > 1.0e-6f32) { panic(9) }
+
+  // -0.25f32 in LE IEEE-754: 0xBE800000 = [0, 0, 128, 190]
+  b.push(0u8); b.push(0u8); b.push(128u8); b.push(190u8)
+  [f32] f2{sv_read_f32_le(b, 8)}
+  if(/std/math/abs(f2 + 0.25f32) > 1.0e-6f32) { panic(10) }
+
+  // 0.0f32
+  b.push(0u8); b.push(0u8); b.push(0u8); b.push(0u8)
+  if(sv_read_f32_le(b, 12) != 0.0f32) { panic(11) }
+
+  // 0.5f64 in LE IEEE-754: 0x3FE0000000000000
+  b.push(0u8); b.push(0u8); b.push(0u8); b.push(0u8)
+  b.push(0u8); b.push(0u8); b.push(224u8); b.push(63u8)
+  [f32] d1{sv_read_f64_le(b, 16)}
+  if(/std/math/abs(d1 - 0.5f32) > 1.0e-6f32) { panic(12) }
+}
+
+[test return<void> effects(heap_alloc)]
+test_sparse_volume_bricks_minmax_and_trilinear() {
+  // 2 x 1 x 1 brick grid (16 x 8 x 8 voxels), voxelSize = 1.0, origin = (0,0,0).
+  [SparseBrickVolume mut] v{sparse_volume_new(2, 1, 1, 0.0f32, 0.0f32, 0.0f32, 1.0f32)}
+  if(!v.valid) { panic(20) }
+
+  [vector<f32> mut] left{vector<f32>()}
+  [vector<f32> mut] right{vector<f32>()}
+  for([i32 mut] lx{0}; lx < 8; ++lx) {
+    for([i32 mut] ly{0}; ly < 8; ++ly) {
+      for([i32 mut] lz{0}; lz < 8; ++lz) {
+        left.push(if(lx == 7) { 1.0f32 } else { 0.25f32 })
+        right.push(if(lx == 0) { 0.5f32 } else { 0.0f32 })
+      }
+    }
+  }
+  if(!sparse_volume_set_brick(v, 0, 0, 0, left)) { panic(21) }
+  if(!sparse_volume_set_brick(v, 1, 0, 0, right)) { panic(22) }
+
+  if(v.numBricks != 2) { panic(23) }
+  if(/std/math/abs(v.maxDensity - 1.0f32) > 1.0e-5f32) { panic(24) }
+  if(/std/math/abs(v.brickMinMax[0] - 0.25f32) > 1.0e-5f32) { panic(25) }
+  if(/std/math/abs(v.brickMinMax[1] - 1.0f32) > 1.0e-5f32) { panic(26) }
+  if(/std/math/abs(v.brickMinMax[2] - 0.0f32) > 1.0e-5f32) { panic(27) }
+  if(/std/math/abs(v.brickMinMax[3] - 0.5f32) > 1.0e-5f32) { panic(28) }
+
+  // Cross-brick trilinear boundary at x = 8.0 (midpoint between voxel 7 center 7.5 and voxel 8 center 8.5).
+  [f32] boundary{sparse_volume_sample_cpu(v, 8.0f32, 4.0f32, 4.0f32)}
+  if(/std/math/abs(boundary - 0.75f32) > 1.0e-4f32) { panic(29) }
+
+  // Outside domain returns exact 0.0.
+  if(sparse_volume_sample_cpu(v, -1.0f32, 4.0f32, 4.0f32) != 0.0f32) { panic(30) }
+}

@@ -1,0 +1,417 @@
+// Sparse 8^3 Volume Brick Grid & Native Pure-PrimeStruct NanoVDB (NanoVDB0) Parser.
+// Pure domain module (zero /std/ui/* or FFI imports, zero bitwise operators)
+// so primec --test runs directly on the VM and Metal kernels share exact layout.
+import /std/collections/*
+import /std/math/*
+import /std/text/*
+import /std/text/view/*
+import<"../io/png_decode.prime">
+
+[public struct]
+SparseBrickVolume() {
+  [public bool] valid{false}
+  [public String] error{""}
+  [public i32] bx{0}
+  [public i32] by{0}
+  [public i32] bz{0}
+  [public i32] numBricks{0}
+  [public f32] bminX{0.0f32}
+  [public f32] bminY{0.0f32}
+  [public f32] bminZ{0.0f32}
+  [public f32] bmaxX{0.0f32}
+  [public f32] bmaxY{0.0f32}
+  [public f32] bmaxZ{0.0f32}
+  [public f32] voxelSize{1.0f32}
+  [public f32] maxDensity{0.0f32}
+  // bx * by * bz: -1 if empty, 0..numBricks-1 if active 8x8x8 brick.
+  [public vector<i32>] brickIndex{vector<i32>()}
+  // bx * by * bz * 2: exact [minD, maxD] per macro brick for tight local majorants.
+  [public vector<f32>] brickMinMax{vector<f32>()}
+  // numBricks * 512: packed 8x8x8 f32 densities in lx*64 + ly*8 + lz order.
+  [public vector<f32>] brickData{vector<f32>()}
+}
+
+[private return<SparseBrickVolume> effects(heap_alloc)]
+sv_err([StringView] msg) {
+  [SparseBrickVolume mut] v{SparseBrickVolume{}}
+  v.valid = false
+  [String mut] s{String{}}
+  s.appendBytes(msg.data, msg.count())
+  v.error = s
+  return(v)
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Arithmetic Little-Endian Binary Decoders (zero bitwise ops)
+// ---------------------------------------------------------------------------
+
+[public return<i32> effects(none)]
+sv_floor_div8([i32] x) {
+  if(x >= 0) { return(x / 8) }
+  return(-((-x + 7) / 8))
+}
+
+[public return<i32> effects(none)]
+sv_read_u16_le([vector<u8>] buf, [i32] pos) {
+  [i32] b0{convert<i32>(buf[pos])}
+  [i32] b1{convert<i32>(buf[pos + 1])}
+  return(b0 + b1 * 256)
+}
+
+[public return<u64> effects(none)]
+sv_read_u32_le([vector<u8>] buf, [i32] pos) {
+  [u64] b0{convert<u64>(buf[pos])}
+  [u64] b1{convert<u64>(buf[pos + 1])}
+  [u64] b2{convert<u64>(buf[pos + 2])}
+  [u64] b3{convert<u64>(buf[pos + 3])}
+  return(b0 + b1 * 256u64 + b2 * 65536u64 + b3 * 16777216u64)
+}
+
+[public return<i32> effects(none)]
+sv_read_i32_le([vector<u8>] buf, [i32] pos) {
+  [u64] u{sv_read_u32_le(buf, pos)}
+  if(u >= 2147483648u64) {
+    return(convert<i32>(convert<i64>(u) - 4294967296i64))
+  }
+  return(convert<i32>(u))
+}
+
+[public return<u64> effects(none)]
+sv_read_u64_le([vector<u8>] buf, [i32] pos) {
+  [u64] lo{sv_read_u32_le(buf, pos)}
+  [u64] hi{sv_read_u32_le(buf, pos + 4)}
+  return(lo + hi * 4294967296u64)
+}
+
+[private return<f32> effects(none)]
+sv_pow2_f32([i32] expIn) {
+  [i32 mut] e{expIn}
+  [bool] neg{e < 0}
+  if(neg) { e = -e }
+  [f32 mut] result{1.0f32}
+  [f32 mut] base{2.0f32}
+  while(e > 0) {
+    [i32] q{e / 2}
+    if(e - q * 2 == 1) { result = result * base }
+    base = base * base
+    e = q
+  }
+  if(neg) { return(1.0f32 / result) }
+  return(result)
+}
+
+// Decode IEEE-754 binary32 little-endian float using pure arithmetic.
+[public return<f32> effects(none)]
+sv_read_f32_le([vector<u8>] buf, [i32] pos) {
+  [u64] bits{sv_read_u32_le(buf, pos)}
+  if(bits == 0u64 || bits == 2147483648u64) { return(0.0f32) }
+  [u64] sign{bits / 2147483648u64}
+  [u64] rem{bits - sign * 2147483648u64}
+  [i32] exp{convert<i32>(rem / 8388608u64)}
+  [u64] frac{rem - convert<u64>(exp) * 8388608u64}
+  if(exp == 255) { return(0.0f32) }
+  [f32 mut] val{0.0f32}
+  if(exp == 0) {
+    if(frac == 0u64) { return(0.0f32) }
+    val = (convert<f32>(frac) / 8388608.0f32) * sv_pow2_f32(-126)
+  } else {
+    val = (1.0f32 + convert<f32>(frac) / 8388608.0f32) * sv_pow2_f32(exp - 127)
+  }
+  if(sign != 0u64) { return(-val) }
+  return(val)
+}
+
+// Decode IEEE-754 binary64 little-endian double (clamped to f32 precision).
+[public return<f32> effects(none)]
+sv_read_f64_le([vector<u8>] buf, [i32] pos) {
+  [u64] lo{sv_read_u32_le(buf, pos)}
+  [u64] hi{sv_read_u32_le(buf, pos + 4)}
+  if((lo == 0u64 && hi == 0u64) || (lo == 0u64 && hi == 2147483648u64)) { return(0.0f32) }
+  [u64] sign{hi / 2147483648u64}
+  [u64] rem{hi - sign * 2147483648u64}
+  [i32] exp{convert<i32>(rem / 1048576u64)}
+  [u64] fracHi{rem - convert<u64>(exp) * 1048576u64}
+  if(exp == 2047) { return(0.0f32) }
+  if(exp == 0) { return(0.0f32) }
+  [i32] unb{exp - 1023}
+  if(unb < -125 || unb > 125) { return(0.0f32) }
+  [f32] mant{1.0f32 + convert<f32>(fracHi) / 1048576.0f32 + convert<f32>(lo) / 4503599627370496.0f32}
+  [f32] val{mant * sv_pow2_f32(unb)}
+  if(sign != 0u64) { return(-val) }
+  return(val)
+}
+
+[public return<bool> effects(none)]
+sv_has_nanovdb_magic([vector<u8>] buf, [i32] pos) {
+  if(pos < 0 || pos + 8 > buf.count()) { return(false) }
+  [bool] ok{
+    convert<i32>(buf[pos + 0]) == 78 &&
+    convert<i32>(buf[pos + 1]) == 97 &&
+    convert<i32>(buf[pos + 2]) == 110 &&
+    convert<i32>(buf[pos + 3]) == 111 &&
+    convert<i32>(buf[pos + 4]) == 86 &&
+    convert<i32>(buf[pos + 5]) == 68 &&
+    convert<i32>(buf[pos + 6]) == 66 &&
+    convert<i32>(buf[pos + 7]) == 48
+  }
+  return(ok)
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic Brick Construction & CPU Trilinear Sampler
+// ---------------------------------------------------------------------------
+
+[public return<SparseBrickVolume> effects(heap_alloc)]
+sparse_volume_new([i32] bx, [i32] by, [i32] bz, [f32] bminX, [f32] bminY, [f32] bminZ, [f32] voxelSize) {
+  [SparseBrickVolume mut] v{SparseBrickVolume{}}
+  if(bx <= 0 || by <= 0 || bz <= 0 || voxelSize <= 0.0f32) {
+    return(sv_err("Invalid sparse volume dimensions"))
+  }
+  v.valid = true
+  v.bx = bx; v.by = by; v.bz = bz
+  v.numBricks = 0
+  v.voxelSize = voxelSize
+  v.bminX = bminX; v.bminY = bminY; v.bminZ = bminZ
+  v.bmaxX = bminX + convert<f32>(bx * 8) * voxelSize
+  v.bmaxY = bminY + convert<f32>(by * 8) * voxelSize
+  v.bmaxZ = bminZ + convert<f32>(bz * 8) * voxelSize
+  v.maxDensity = 0.0f32
+  [i32] cells{bx * by * bz}
+  for([i32 mut] i{0}; i < cells; ++i) {
+    v.brickIndex.push(-1)
+    v.brickMinMax.push(0.0f32)
+    v.brickMinMax.push(0.0f32)
+  }
+  return(v)
+}
+
+[public return<i32> effects(none)]
+sparse_volume_cell([SparseBrickVolume] v, [i32] ix, [i32] iy, [i32] iz) {
+  return((iz * v.by + iy) * v.bx + ix)
+}
+
+[public return<bool> effects(heap_alloc)]
+sparse_volume_set_brick([SparseBrickVolume mut] v, [i32] ix, [i32] iy, [i32] iz, [vector<f32>] voxels512) {
+  if(!v.valid || ix < 0 || ix >= v.bx || iy < 0 || iy >= v.by || iz < 0 || iz >= v.bz) { return(false) }
+  if(voxels512.count() < 512) { return(false) }
+  [i32] cell{sparse_volume_cell(v, ix, iy, iz)}
+  [i32 mut] bIdx{v.brickIndex[cell]}
+  if(bIdx < 0) {
+    bIdx = v.numBricks
+    v.numBricks = v.numBricks + 1
+    v.brickIndex[cell] = bIdx
+    for([i32 mut] k{0}; k < 512; ++k) {
+      v.brickData.push(0.0f32)
+    }
+  }
+  [f32 mut] minD{1.0e30f32}
+  [f32 mut] maxD{0.0f32}
+  [i32] base{bIdx * 512}
+  for([i32 mut] k{0}; k < 512; ++k) {
+    [f32] d{/std/math/max(0.0f32, voxels512[k])}
+    v.brickData[base + k] = d
+    if(d < minD) { minD = d }
+    if(d > maxD) { maxD = d }
+  }
+  if(minD > maxD) { minD = 0.0f32 }
+  v.brickMinMax[cell * 2 + 0] = minD
+  v.brickMinMax[cell * 2 + 1] = maxD
+  if(maxD > v.maxDensity) { v.maxDensity = maxD }
+  return(true)
+}
+
+[private return<f32> effects(none)]
+sv_fetch_voxel([SparseBrickVolume] v, [i32] vx, [i32] vy, [i32] vz) {
+  if(vx < 0 || vy < 0 || vz < 0) { return(0.0f32) }
+  if(vx >= v.bx * 8 || vy >= v.by * 8 || vz >= v.bz * 8) { return(0.0f32) }
+  [i32] ix{vx / 8}; [i32] iy{vy / 8}; [i32] iz{vz / 8}
+  [i32] cell{(iz * v.by + iy) * v.bx + ix}
+  [i32] bIdx{v.brickIndex[cell]}
+  if(bIdx < 0) { return(0.0f32) }
+  [i32] lx{vx - ix * 8}; [i32] ly{vy - iy * 8}; [i32] lz{vz - iz * 8}
+  return(v.brickData[bIdx * 512 + lx * 64 + ly * 8 + lz])
+}
+
+// Trilinear cross-brick world-space density sampling (zero brick seams).
+[public return<f32> effects(none)]
+sparse_volume_sample_cpu([SparseBrickVolume] v, [f32] px, [f32] py, [f32] pz) {
+  if(!v.valid) { return(0.0f32) }
+  [f32] fx{(px - v.bminX) / v.voxelSize - 0.5f32}
+  [f32] fy{(py - v.bminY) / v.voxelSize - 0.5f32}
+  [f32] fz{(pz - v.bminZ) / v.voxelSize - 0.5f32}
+  [i32] x0{convert<i32>(/std/math/floor(fx))}
+  [i32] y0{convert<i32>(/std/math/floor(fy))}
+  [i32] z0{convert<i32>(/std/math/floor(fz))}
+  [f32] tx{fx - convert<f32>(x0)}
+  [f32] ty{fy - convert<f32>(y0)}
+  [f32] tz{fz - convert<f32>(z0)}
+
+  [f32] d000{sv_fetch_voxel(v, x0, y0, z0)}
+  [f32] d100{sv_fetch_voxel(v, x0 + 1, y0, z0)}
+  [f32] d010{sv_fetch_voxel(v, x0, y0 + 1, z0)}
+  [f32] d110{sv_fetch_voxel(v, x0 + 1, y0 + 1, z0)}
+  [f32] d001{sv_fetch_voxel(v, x0, y0, z0 + 1)}
+  [f32] d101{sv_fetch_voxel(v, x0 + 1, y0, z0 + 1)}
+  [f32] d011{sv_fetch_voxel(v, x0, y0 + 1, z0 + 1)}
+  [f32] d111{sv_fetch_voxel(v, x0 + 1, y0 + 1, z0 + 1)}
+
+  [f32] c00{d000 * (1.0f32 - tx) + d100 * tx}
+  [f32] c10{d010 * (1.0f32 - tx) + d110 * tx}
+  [f32] c01{d001 * (1.0f32 - tx) + d101 * tx}
+  [f32] c11{d011 * (1.0f32 - tx) + d111 * tx}
+  [f32] c0{c00 * (1.0f32 - ty) + c10 * ty}
+  [f32] c1{c01 * (1.0f32 - ty) + c11 * ty}
+  return(c0 * (1.0f32 - tz) + c1 * tz)
+}
+
+// ---------------------------------------------------------------------------
+// Native NanoVDB0 (GridData + FileHeader ZIP/raw) Parser
+// ---------------------------------------------------------------------------
+
+[private return<SparseBrickVolume> effects(heap_alloc)]
+sv_parse_grid_data([vector<u8>] raw) {
+  if(raw.count() < 740 || !sv_has_nanovdb_magic(raw, 0)) {
+    return(sv_err("Invalid NanoVDB GridData magic or truncated buffer"))
+  }
+  [f32 mut] voxelSize{sv_read_f64_le(raw, 384)}
+  if(voxelSize <= 0.0f32 || voxelSize > 1.0e4f32) { voxelSize = 1.0f32 }
+
+  [i32] td{672}
+  [u64] nodeOff0{sv_read_u64_le(raw, td + 0)}
+  [u64] leafCountU{sv_read_u32_le(raw, td + 32)}
+  [i32] leafCount{convert<i32>(leafCountU)}
+  if(leafCount <= 0) {
+    return(sv_err("NanoVDB contains zero LeafNode<float> bricks"))
+  }
+  [i32] leafStart{td + convert<i32>(nodeOff0)}
+  [i32] leafStride{2144}
+  if(leafStart < 0 || leafStart + leafCount * leafStride > raw.count()) {
+    return(sv_err("NanoVDB leaf array exceeds GridData buffer bounds"))
+  }
+
+  // Pass 1: find exact brick grid bounds from all LeafNode<float> mBBoxMin coords.
+  [i32 mut] minBx{2147483647}; [i32 mut] minBy{2147483647}; [i32 mut] minBz{2147483647}
+  [i32 mut] maxBx{-2147483647}; [i32 mut] maxBy{-2147483647}; [i32 mut] maxBz{-2147483647}
+  for([i32 mut] i{0}; i < leafCount; ++i) {
+    [i32] off{leafStart + i * leafStride}
+    [i32] bx{sv_floor_div8(sv_read_i32_le(raw, off + 0))}
+    [i32] by{sv_floor_div8(sv_read_i32_le(raw, off + 4))}
+    [i32] bz{sv_floor_div8(sv_read_i32_le(raw, off + 8))}
+    if(bx < minBx) { minBx = bx }
+    if(by < minBy) { minBy = by }
+    if(bz < minBz) { minBz = bz }
+    if(bx > maxBx) { maxBx = bx }
+    if(by > maxBy) { maxBy = by }
+    if(bz > maxBz) { maxBz = bz }
+  }
+
+  [i32] gx{maxBx - minBx + 1}
+  [i32] gy{maxBy - minBy + 1}
+  [i32] gz{maxBz - minBz + 1}
+  if(gx <= 0 || gy <= 0 || gz <= 0 || gx > 1024 || gy > 1024 || gz > 1024) {
+    return(sv_err("NanoVDB brick grid dimensions out of range"))
+  }
+
+  [SparseBrickVolume mut] vol{SparseBrickVolume{}}
+  vol.valid = true
+  vol.bx = gx; vol.by = gy; vol.bz = gz
+  vol.numBricks = leafCount
+  vol.voxelSize = voxelSize
+  vol.bminX = convert<f32>(minBx * 8) * voxelSize
+  vol.bminY = convert<f32>(minBy * 8) * voxelSize
+  vol.bminZ = convert<f32>(minBz * 8) * voxelSize
+  vol.bmaxX = convert<f32>((maxBx + 1) * 8) * voxelSize
+  vol.bmaxY = convert<f32>((maxBy + 1) * 8) * voxelSize
+  vol.bmaxZ = convert<f32>((maxBz + 1) * 8) * voxelSize
+  vol.maxDensity = 0.0f32
+
+  [i32] cells{gx * gy * gz}
+  for([i32 mut] i{0}; i < cells; ++i) {
+    vol.brickIndex.push(-1)
+    vol.brickMinMax.push(0.0f32)
+    vol.brickMinMax.push(0.0f32)
+  }
+
+  // Pass 2: populate brickIndex, exact brickMinMax, and packed 8x8x8 f32 brickData.
+  [f32 mut] globalMax{0.0f32}
+  for([i32 mut] i{0}; i < leafCount; ++i) {
+    [i32] off{leafStart + i * leafStride}
+    [i32] lx{sv_floor_div8(sv_read_i32_le(raw, off + 0)) - minBx}
+    [i32] ly{sv_floor_div8(sv_read_i32_le(raw, off + 4)) - minBy}
+    [i32] lz{sv_floor_div8(sv_read_i32_le(raw, off + 8)) - minBz}
+    [i32] cell{(lz * gy + ly) * gx + lx}
+    vol.brickIndex[cell] = i
+
+    [f32 mut] bMin{1.0e30f32}
+    [f32 mut] bMax{0.0f32}
+    [i32] vOff{off + 96}
+    for([i32 mut] k{0}; k < 512; ++k) {
+      [f32] d{/std/math/max(0.0f32, sv_read_f32_le(raw, vOff + k * 4))}
+      vol.brickData.push(d)
+      if(d < bMin) { bMin = d }
+      if(d > bMax) { bMax = d }
+    }
+    if(bMin > bMax) { bMin = 0.0f32 }
+    vol.brickMinMax[cell * 2 + 0] = bMin
+    vol.brickMinMax[cell * 2 + 1] = bMax
+    if(bMax > globalMax) { globalMax = bMax }
+  }
+  vol.maxDensity = globalMax
+  return(vol)
+}
+
+[public return<SparseBrickVolume> effects(heap_alloc)]
+sparse_volume_parse_nvdb([vector<u8>] bytes) {
+  if(bytes.count() < 208 || !sv_has_nanovdb_magic(bytes, 0)) {
+    return(sv_err("Not a NanoVDB0 binary buffer"))
+  }
+  // Detect FileHeader (gridCount in 1..1024, codec in 0..2, nameSize at 152) vs raw GridData.
+  [i32] gridCount{sv_read_u16_le(bytes, 12)}
+  [i32] codec{sv_read_u16_le(bytes, 14)}
+  [u64] fileGridSize{sv_read_u64_le(bytes, 16)}
+  [u64] nameSizeU{sv_read_u32_le(bytes, 152)}
+  [i32] nameSize{convert<i32>(nameSizeU)}
+  [bool] looksLikeFileHdr{
+    gridCount >= 1 && gridCount <= 256 && codec >= 0 && codec <= 2 &&
+    nameSize >= 1 && nameSize <= 256 && fileGridSize >= 740u64 && fileGridSize < 1500000000u64
+  }
+  if(!looksLikeFileHdr) {
+    return(sv_parse_grid_data(bytes))
+  }
+
+  [i32] dataOff{192 + nameSize + 8}
+  if(dataOff >= bytes.count()) {
+    return(sv_err("Truncated NanoVDB FileHeader"))
+  }
+  if(codec == 0) {
+    // Raw uncompressed grid inside FileHeader.
+    [vector<u8> mut] raw{vector<u8>()}
+    [i32] gLen{convert<i32>(fileGridSize)}
+    if(dataOff + gLen > bytes.count()) {
+      return(sv_err("Truncated uncompressed NanoVDB grid payload"))
+    }
+    for([i32 mut] i{0}; i < gLen; ++i) {
+      raw.push(bytes[dataOff + i])
+    }
+    return(sv_parse_grid_data(raw))
+  }
+  if(codec == 1) {
+    // ZIP/zlib compressed grid payload.
+    [u64] compSizeU{sv_read_u64_le(bytes, 192 + nameSize)}
+    [i32] compSize{convert<i32>(compSizeU)}
+    if(compSize <= 0 || dataOff + compSize > bytes.count()) {
+      return(sv_err("Invalid NanoVDB zlib compressed size"))
+    }
+    [vector<u8> mut] comp{vector<u8>()}
+    for([i32 mut] i{0}; i < compSize; ++i) {
+      comp.push(bytes[dataOff + i])
+    }
+    [vector<u8> mut] raw{vector<u8>()}
+    [i32] expectedLen{convert<i32>(fileGridSize)}
+    if(!pngd_inflate_zlib(comp, expectedLen, raw)) {
+      return(sv_err("Failed to inflate NanoVDB zlib payload"))
+    }
+    return(sv_parse_grid_data(raw))
+  }
+  return(sv_err("Unsupported NanoVDB codec (only raw=0 and ZIP=1 supported)"))
+}
