@@ -21,7 +21,7 @@ import<"gpu_volumes.prime">
 import<"gpu_caustics.prime">
 import<"gpu_sms.prime">
 import<"volumetric_clouds.prime">
-import<"gpu_vol_env.prime">
+import<"gpu_skyscape_bridge.prime">
 
 // Kernel 1: Initialize GPU Film Accumulation Buffer
 [compute workgroup_size(64, 1, 1)]
@@ -891,14 +891,11 @@ render_scene_gpu_spp_batch_ex(
 
   [vector<f32>] ifV{gpuSc.instF32}; [vector<f32>] tfV{gpuSc.triF32}; [vector<i32>] tiV{gpuSc.triI32}
   [vector<f32>] mfV{gpuSc.matF32}; [vector<f32>] msV{gpuSc.matSssF32}; [vector<i32>] miV{gpuSc.matI32}; [vector<f32>] lfV{gpuSc.lightF32}; [vector<i32>] liV{gpuSc.lightI32}
-  [vector<f32>] gfV{gpuSc.globalsF32}; [vector<f32>] efV{gpuSc.envF32}; [vector<f32>] vgV{gpuSc.volGlobalsF32}; [vector<f32>] vlFV{gpuSc.volLayersF32}; [vector<i32>] vlIV{gpuSc.volLayersI32}; [vector<i32>] voV{gpuSc.volOpsI32}; [vector<f32>] vcV{gpuSc.volConstsF32}
-  [Buffer<f32>] volGlobF32{/std/gpu/upload(vgV)}; [Buffer<f32>] volLyrF32{/std/gpu/upload(vlFV)}; [Buffer<i32>] volLyrI32{/std/gpu/upload(vlIV)}; [Buffer<i32>] volOpsI32{/std/gpu/upload(voV)}; [Buffer<f32>] volConstsF32{/std/gpu/upload(vcV)}; [Buffer<f32>] volRegF32{/std/gpu/buffer<f32>(if(gpuSc.hasVolEnv) { 64 * numPaths } else { 1 })}
-  [Buffer<f32>] cloudShapeF32{/std/gpu/buffer<f32>(if(gpuSc.hasVolEnv) { gcn_shape_float_count() } else { 1 })}
-  [Buffer<f32>] cloudDetailF32{/std/gpu/buffer<f32>(if(gpuSc.hasVolEnv) { gcn_detail_float_count() } else { 1 })}
-  if(gpuSc.hasVolEnv) {
-    /std/gpu/dispatch(/gpu_gen_cloud_shape_3d, gcn_shape_voxel_count(), 1, 1, cloudShapeF32, GCN_SHAPE_SIZE())
-    /std/gpu/dispatch(/gpu_gen_cloud_detail_3d, gcn_detail_voxel_count(), 1, 1, cloudDetailF32, GCN_DETAIL_SIZE())
-  }
+  [vector<f32>] gfV{gpuSc.globalsF32}; [vector<f32>] efV{gpuSc.envF32}
+  [SkyscapeGpuData] sgd{if(gpuSc.hasVolEnv) { prepare_skyscape_gpu_buffers(sc.volEnv, sc.sky, cfg.width, cfg.height) } else { skyscape_gpu_data_empty() }}
+  [vector<f32>] sgGF{sgd.globalsF32}; [vector<f32>] sgIF{sgd.instF32}; [vector<f32>] sgBF{sgd.bvhNodeF32}; [vector<i32>] sgBI{sgd.bvhNodeI32}; [vector<i32>] sgBP{sgd.bvhPrimIdx}; [vector<i32>] sgAM{sgd.assetMetaI32}; [vector<i32>] sgBR{sgd.brickIndex}; [vector<f32>] sgBD{sgd.brickData}; [vector<f32>] sgTL{sgd.transLut}; [vector<f32>] sgML{sgd.msLut}; [vector<f32>] sgSL{sgd.svLut}
+  [Buffer<f32>] sGlobB{/std/gpu/upload(sgGF)}; [Buffer<f32>] sInstB{/std/gpu/upload(sgIF)}; [Buffer<f32>] sBvhFB{/std/gpu/upload(sgBF)}; [Buffer<i32>] sBvhIB{/std/gpu/upload(sgBI)}; [Buffer<i32>] sBvhPB{/std/gpu/upload(sgBP)}; [Buffer<i32>] sMetaB{/std/gpu/upload(sgAM)}; [Buffer<i32>] sIdxB{/std/gpu/upload(sgBR)}; [Buffer<f32>] sDataB{/std/gpu/upload(sgBD)}; [Buffer<f32>] sTransB{/std/gpu/upload(sgTL)}; [Buffer<f32>] sMsB{/std/gpu/upload(sgML)}; [Buffer<f32>] sSvB{/std/gpu/upload(sgSL)}
+  [Buffer<f32>] sTmpRgb{/std/gpu/buffer<f32>(if(sgd.enabled) { 3 * numPaths } else { 3 })}
   [Buffer<f32>] instF32{/std/gpu/upload(ifV)}; [Buffer<f32>] triF32{/std/gpu/upload(tfV)}; [Buffer<i32>] triI32{/std/gpu/upload(tiV)}
   [Buffer<f32>] matF32{/std/gpu/upload(mfV)}; [Buffer<f32>] matSssF32{/std/gpu/upload(msV)}; [Buffer<i32>] matI32{/std/gpu/upload(miV)}; [Buffer<f32>] lightF32{/std/gpu/upload(lfV)}; [Buffer<i32>] lightI32{/std/gpu/upload(liV)}
   [Buffer<f32>] globalsF32{/std/gpu/upload(gfV)}; [Buffer<f32>] envF32{/std/gpu/upload(efV)}
@@ -925,7 +922,7 @@ render_scene_gpu_spp_batch_ex(
       /std/gpu/dispatch(/gpu_wf_raygen, numPaths, 1, 1, globalsF32, pathF32, pathI32, numPaths, x0, y0, regW, regH, tilesX, cfg.width, cfg.height, sampleIdx, seedI32)
       for([i32 mut] d{0}; d < maxB; ++d) {
         /std/gpu/dispatch(/gpu_wf_trace_and_prep_hw, numPaths, 1, 1, hwTriVertsF32, hwTriMapI32, triF32, triI32, instF32, matF32, matI32, lightF32, lightI32, globalsF32, envF32, pathF32, pathI32, hitF32, texF32, texMetaI32, bvhStackIdx, bvhStackT, numPaths, gpuSc.hwTriCount, gpuSc.matCount, gpuSc.lightCount, gpuSc.texCount, suppressC)
-        if(gpuSc.hasVolEnv && d <= 1) { /std/gpu/dispatch(/gpu_wf_sky_clouds, numPaths, 1, 1, globalsF32, volGlobF32, volLyrF32, volLyrI32, volOpsI32, volConstsF32, volRegF32, cloudShapeF32, cloudDetailF32, pathF32, pathI32, numPaths, sampleIdx, seedI32) }
+        if(sgd.enabled && d <= 1) { /std/gpu/dispatch(/gpu_wf_skyscape_miss, numPaths, 1, 1, globalsF32, sGlobB, sInstB, sBvhFB, sBvhIB, sBvhPB, sMetaB, sIdxB, sDataB, sTransB, sMsB, sSvB, sTmpRgb, pathF32, pathI32, numPaths, sgd.bvhNodeCount, sampleIdx, seedI32) }
         if(gpuSc.hasAnyShader) { /std/gpu/dispatch(/gpu_wf_eval_shaders, numPaths, 1, 1, triF32, matF32, globalsF32, pathF32, pathI32, hitF32, shOpsI32, shConstsF32, texF32, texMetaI32, shMatI32, shRegF32, hitShF32, numPaths, gpuSc.texCount) }
         if(gpuSc.hasVolumesOrSss) { /std/gpu/dispatch(/gpu_wf_step_volume, numPaths, 1, 1, lightF32, globalsF32, pathF32, pathI32, hitF32, shadowF32, numPaths, gpuSc.lightCount) }
         /std/gpu/dispatch(/gpu_wf_shade_glass, numPaths, 1, 1, matF32, matI32, pathF32, pathI32, hitF32, numPaths, sampleIdx, seedI32)
@@ -949,7 +946,7 @@ render_scene_gpu_spp_batch_ex(
       for([i32 mut] d{0}; d < maxB; ++d) {
         /std/gpu/dispatch(/gpu_wf_intersect_closest, numPaths, 1, 1, nodeF32, nodeI32, bvhIndexI32, instF32, instI32, triF32, triI32, pathF32, pathI32, bvhStackIdx, bvhStackT, numPaths, gpuSc.tlasNodeCount)
         /std/gpu/dispatch(/gpu_wf_shade_hit_prep, numPaths, 1, 1, triF32, triI32, instF32, matF32, matI32, lightF32, lightI32, globalsF32, envF32, pathF32, pathI32, hitF32, shadowF32, texF32, texMetaI32, numPaths, gpuSc.matCount, gpuSc.lightCount, gpuSc.texCount, suppressC)
-        if(gpuSc.hasVolEnv && d <= 1) { /std/gpu/dispatch(/gpu_wf_sky_clouds, numPaths, 1, 1, globalsF32, volGlobF32, volLyrF32, volLyrI32, volOpsI32, volConstsF32, volRegF32, cloudShapeF32, cloudDetailF32, pathF32, pathI32, numPaths, sampleIdx, seedI32) }
+        if(sgd.enabled && d <= 1) { /std/gpu/dispatch(/gpu_wf_skyscape_miss, numPaths, 1, 1, globalsF32, sGlobB, sInstB, sBvhFB, sBvhIB, sBvhPB, sMetaB, sIdxB, sDataB, sTransB, sMsB, sSvB, sTmpRgb, pathF32, pathI32, numPaths, sgd.bvhNodeCount, sampleIdx, seedI32) }
         if(gpuSc.hasAnyShader) { /std/gpu/dispatch(/gpu_wf_eval_shaders, numPaths, 1, 1, triF32, matF32, globalsF32, pathF32, pathI32, hitF32, shOpsI32, shConstsF32, texF32, texMetaI32, shMatI32, shRegF32, hitShF32, numPaths, gpuSc.texCount) }
         if(gpuSc.hasVolumesOrSss) { /std/gpu/dispatch(/gpu_wf_step_volume, numPaths, 1, 1, lightF32, globalsF32, pathF32, pathI32, hitF32, shadowF32, numPaths, gpuSc.lightCount) }
         /std/gpu/dispatch(/gpu_wf_shade_glass, numPaths, 1, 1, matF32, matI32, pathF32, pathI32, hitF32, numPaths, sampleIdx, seedI32)
@@ -988,7 +985,7 @@ render_scene_gpu_spp_batch([RenderScene] sc, [GpuScene] gpuSc, [RenderConfig] cf
 render_scene_to_film_gpu([RenderScene] sc, [RenderConfig] cfg) {
   [GpuScene mut] gpuSc{upload_gpu_scene(sc)}
   if(gpuSc.hasVolEnv && !sc.envMap.enabled) {
-    [EnvMapHdri] bakedVol{bake_vol_env_gpu(sc.volEnv, sc.sky, 256, 128)}
+    [EnvMapHdri] bakedVol{bake_skyscape_env_gpu(prepare_skyscape_gpu_buffers(sc.volEnv, sc.sky, cfg.width, cfg.height), 256, 128)}
     if(bakedVol.enabled) { gpuSc.envF32 = build_gpu_env_table(bakedVol); gpuSc.hasEnvMap = true; gpuSc.envWidth = bakedVol.width; gpuSc.envHeight = bakedVol.height; gpuSc.globalsF32[496] = 1.0f32; gpuSc.globalsF32[497] = convert<f32>(bakedVol.width); gpuSc.globalsF32[498] = convert<f32>(bakedVol.height); gpuSc.globalsF32[499] = sc.envIntensity }
   }
   [RenderFilm mut] film{film_new(cfg.width, cfg.height)}

@@ -567,7 +567,7 @@ main([array<string>] args) {
 
   [i64] t0{ps_os_monotonic_ms()}
   if(sc.volEnv.enabled && !sc.envMap.enabled) {
-    sc.envMap = bake_vol_env_gpu(sc.volEnv, sc.sky, 512, 256)
+    sc.envMap = bake_skyscape_env_gpu(prepare_skyscape_gpu_buffers(sc.volEnv, sc.sky, width, height), 512, 256)
   }
   ljus_finalize_scene_env(sc)
   [i32] totalFrames{if(turntableFrames > 0) { turntableFrames } else { 1 }}

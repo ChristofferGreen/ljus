@@ -1,0 +1,572 @@
+// Stage 4: Wavefront Sparse-Brick Skyscape Bridge (Cloud BVH + 6-Asset Atlas + Hillaire LUTs + God-Rays).
+// Pure PrimeStruct, zero bitwise ops, pure domain module, pure-scalar [compute] kernels (cpu_fallbacks=0).
+import /std/collections/*
+import /std/math/*
+import /std/text/*
+import /std/text/view/*
+import<"../math/mat4.prime">
+import<"nishita_sky.prime">
+import<"volumetric_clouds.prime">
+import<"gpu_env_dof.prime">
+import<"cloud_bvh.prime">
+import<"gpu_hillaire_luts.prime">
+import<"gpu_cloud_skyscape.prime">
+
+[public struct]
+SkyscapeGpuData() {
+  [public bool] enabled{false}; [public i32] presetKind{0}
+  [public i32] bvhNodeCount{0}; [public bool] isTinyAtlas{false}
+  [public vector<f32>] globalsF32{vector<f32>()}; [public vector<f32>] instF32{vector<f32>()}
+  [public vector<f32>] bvhNodeF32{vector<f32>()}; [public vector<i32>] bvhNodeI32{vector<i32>()}
+  [public vector<i32>] bvhPrimIdx{vector<i32>()}; [public vector<i32>] assetMetaI32{vector<i32>()}
+  [public vector<i32>] brickIndex{vector<i32>()}; [public vector<f32>] brickHaloMax{vector<f32>()}
+  [public vector<f32>] brickData{vector<f32>()}; [public vector<f32>] transLut{vector<f32>()}
+  [public vector<f32>] msLut{vector<f32>()}; [public vector<f32>] svLut{vector<f32>()}
+}
+
+[private return<bool> effects(none)]
+ssb_str_eq([StringView] a, [StringView] b) {
+  if(a.count() != b.count()) { return(false) }
+  for([i32 mut] i{0}; i < a.count(); ++i) { if(a[i] != b[i]) { return(false) } }
+  return(true)
+}
+
+[public return<void> effects(heap_alloc)]
+ssb_push_tiny_lut_placeholder([HillaireLuts mut] hluts) {
+  hluts.valid = true; hluts.tW = 256; hluts.tH = 64; hluts.msSize = 32; hluts.svW = 192; hluts.svH = 108
+  for([i32 mut] i{0}; i < 256 * 64 * 3; ++i) { hluts.transmittanceRgb.push(0.85f32) }
+  for([i32 mut] i{0}; i < 32 * 32 * 3; ++i) { hluts.multiscatRgb.push(0.18f32) }
+  for([i32 mut] i{0}; i < 192 * 108; ++i) { hluts.skyviewRgb.push(0.55f32); hluts.skyviewRgb.push(0.68f32); hluts.skyviewRgb.push(0.90f32) }
+}
+
+[public return<i32> effects(none)]
+skyscape_preset_kind_from_vol_env([VolumetricEnvProgram] prog) {
+  if(ssb_str_eq(prog.presetName.view(), "god-rays-clouds")) { return(1) }
+  if(ssb_str_eq(prog.presetName.view(), "god-rays")) { return(1) }
+  return(0)
+}
+
+[public return<CloudSkyscapeScene> effects(heap_alloc)]
+prepare_skyscape_scene_from_vol_env(
+  [VolumetricEnvProgram] prog, [NishitaSkyConfig] skyCfg, [i32] numAssets
+) {
+  [i32] presetKind{skyscape_preset_kind_from_vol_env(prog)}
+  [CloudSkyscapeScene mut] sc{build_cloud_skyscape_preset(presetKind, /std/math/max(1, numAssets))}
+  // Main wavefront showcase cameras look toward -Z, while skyscape presets face +Z.
+  [Vec3] worldSun{nishita_sun_direction(skyCfg)}
+  [Vec3] skySun{vec3_normalize(Vec3{worldSun.x, worldSun.y, -worldSun.z})}
+  if(presetKind == 1) {
+    sc.sunDir = vec3_normalize(Vec3{skySun.x, /std/math/max(0.12f32, skySun.y), /std/math/max(0.15f32, skySun.z)})
+  } else {
+    sc.sunDir = skySun
+  }
+  [f32] intScale{/std/math/clamp(skyCfg.intensity, 0.25f32, 3.0f32)}
+  sc.sunRadiance = Vec3{sc.sunRadiance.x * intScale, sc.sunRadiance.y * intScale, sc.sunRadiance.z * intScale}
+  sc.ambientScale = sc.ambientScale * /std/math/clamp(prog.ambientBoost, 0.25f32, 2.5f32)
+  sc.exposureEv = 0.0f32
+  return(sc)
+}
+
+[public return<SkyscapeGpuData> effects(heap_alloc)]
+skyscape_gpu_data_empty() {
+  [SkyscapeGpuData mut] d{SkyscapeGpuData{}}
+  d.globalsF32.push(0.0f32); d.instF32.push(0.0f32)
+  d.bvhNodeF32.push(0.0f32); d.bvhNodeI32.push(0); d.bvhPrimIdx.push(0)
+  d.assetMetaI32.push(1); d.brickIndex.push(-1)
+  d.brickHaloMax.push(0.0f32); d.brickData.push(0.0f32)
+  d.transLut.push(1.0f32); d.msLut.push(0.0f32); d.svLut.push(0.0f32)
+  return(d)
+}
+
+[public return<SkyscapeGpuData> effects(heap_alloc, gpu_dispatch)]
+prepare_skyscape_gpu_buffers(
+  [VolumetricEnvProgram] prog, [NishitaSkyConfig] skyCfg, [i32] width, [i32] height
+) {
+  if(!prog.enabled || width <= 0 || height <= 0) { return(skyscape_gpu_data_empty()) }
+  [bool] tiny{(!/std/gpu/has_raytracing()) || ((width * height) < 160000)}
+  [CloudSkyscapeAtlas mut] atlas{CloudSkyscapeAtlas{}}
+  if(tiny) {
+    cloud_skyscape_atlas_push(atlas, bake_procedural_cloud_gpu(42, 0, 32, 24, 32, 8.0f32))
+  } else {
+    atlas = build_cloud_skyscape_atlas(192, 128, 192, 2.0f32)
+  }
+  if(!atlas.valid) { return(skyscape_gpu_data_empty()) }
+  [CloudSkyscapeScene mut] sc{prepare_skyscape_scene_from_vol_env(prog, skyCfg, atlas.numAssets)}
+  if(tiny) {
+    // Keep headless -O0 CPU UI scenario previews fast (4 instances instead of ~160).
+    sc.instCount = 0; sc.instF32 = vector<f32>()
+    cloud_skyscape_add_curved_instance(sc, -2.0f32, 3.2f32, 10.0f32, 3.5f32, 1.6f32, 2.8f32, 20.0f32, 22.0f32, 0)
+    cloud_skyscape_add_curved_instance(sc,  3.0f32, 3.0f32, 12.0f32, 3.2f32, 1.5f32, 2.6f32, 140.0f32, 22.0f32, 0)
+    cloud_skyscape_add_curved_instance(sc,  0.0f32, 4.2f32, 18.0f32, 5.0f32, 1.8f32, 3.5f32, 75.0f32, 20.0f32, 0)
+    cloud_skyscape_add_curved_instance(sc, -5.0f32, 3.5f32, 22.0f32, 4.5f32, 1.6f32, 3.2f32, 240.0f32, 18.0f32, 0)
+  }
+  [Vec3] sun{vec3_normalize(sc.sunDir)}
+  [CloudInstanceBVH] bvh{build_cloud_instance_bvh(sc.instF32, sc.instCount, csk_inst_stride(), 10)}
+  [HillaireLuts mut] hluts{HillaireLuts{}}
+  if(tiny) { ssb_push_tiny_lut_placeholder(hluts) } else {
+    hluts = bake_hillaire_luts_gpu(sun.x, sun.y, sun.z, sc.sunRadiance.x, sc.sunRadiance.y, sc.sunRadiance.z, sc.mieScatterKm, sc.mieG, 0.12f32)
+  }
+
+  [SkyscapeGpuData mut] d{SkyscapeGpuData{}}
+  d.enabled = true; d.presetKind = sc.presetKind; d.bvhNodeCount = bvh.nodeCount; d.isTinyAtlas = tiny
+  d.globalsF32.push(sun.x); d.globalsF32.push(sun.y); d.globalsF32.push(sun.z)
+  d.globalsF32.push(sc.sunRadiance.x); d.globalsF32.push(sc.sunRadiance.y); d.globalsF32.push(sc.sunRadiance.z)
+  d.globalsF32.push(sc.dropletUm); d.globalsF32.push(sc.singleAlbedo)
+  d.globalsF32.push(convert<f32>(if(tiny) { 6 } else { 20 }))
+  d.globalsF32.push(sc.mieScatterKm); d.globalsF32.push(sc.mieG); d.globalsF32.push(sc.atmosMaxDistKm)
+  d.globalsF32.push(convert<f32>(if(tiny) { 8 } else { 24 }))
+  d.globalsF32.push(sc.ambientScale); d.globalsF32.push(sc.godRayBoost); d.globalsF32.push(skyCfg.sunDiscScale)
+  d.instF32 = sc.instF32; d.bvhNodeF32 = bvh.nodeF32; d.bvhNodeI32 = bvh.nodeI32; d.bvhPrimIdx = bvh.primIdx
+  d.assetMetaI32 = atlas.assetMetaI32; d.brickIndex = atlas.brickIndex; d.brickHaloMax = atlas.brickHaloMax
+  d.brickData = atlas.brickData; d.transLut = hluts.transmittanceRgb; d.msLut = hluts.multiscatRgb; d.svLut = hluts.skyviewRgb
+  return(d)
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Scalar Math Helpers (VM + Metal safe, zero bitwise ops)
+// ---------------------------------------------------------------------------
+
+[private return<i32> effects(none)] ssb_clamp_i32([i32] v, [i32] lo, [i32] hi) { if(v < lo) { return(lo) }; if(v > hi) { return(hi) }; return(v) }
+[private return<f32> effects(none)] ssb_safe_inv([f32] d) { if(/std/gpu/abs(d) < 1.0e-7f32) { if(d < 0.0f32) { return(-1.0e7f32) }; return(1.0e7f32) }; return(1.0f32 / d) }
+[private return<i32> effects(none)] ssb_rng_next([i32] sIn) {
+  [i32] s{if(sIn <= 0 || sIn >= 2147483647) { 123457 } else { sIn }}; [i32] k{s / 44488}
+  [i32 mut] next{48271 * (s - k * 44488) - 3399 * k}; if(next <= 0) { next = next + 2147483647 }; return(next)
+}
+[private return<f32> effects(none)] ssb_rand01([i32] s) { return(/std/gpu/clamp(convert<f32>(s) * 4.656612875e-10f32, 0.0f32, 0.999999f32)) }
+[private return<f32> effects(none)] ssb_hg([f32] cosT, [f32] g) {
+  [f32] g2{g * g}; [f32] d{/std/gpu/max(1.0e-5f32, 1.0f32 + g2 - 2.0f32 * g * cosT)}
+  return(0.07957747f32 * (1.0f32 - g2) / (d * /std/gpu/sqrt(d)))
+}
+[private return<f32> effects(none)] ssb_phase_ray([f32] cosT) { return(0.0596831037f32 * (1.0f32 + cosT * cosT)) }
+[private return<f32> effects(none)] ssb_phase_mie([f32] cosT, [f32] g) {
+  [f32] g2{g * g}; [f32] d{/std/gpu/max(1.0e-5f32, 1.0f32 + g2 - 2.0f32 * g * cosT)}
+  return((3.0f32 * (1.0f32 - g2) * (1.0f32 + cosT * cosT)) / /std/gpu/max(1.0e-6f32, 25.1327412f32 * (2.0f32 + g2) * d * /std/gpu/sqrt(d)))
+}
+[private return<f32> effects(none)] ssb_phase_draine([f32] cosT, [f32] dropletUm) {
+  [f32] d{/std/gpu/clamp(dropletUm, 5.0f32, 50.0f32)}
+  [f32] gHG{/std/gpu/exp(-0.0990567f32 / (d - 1.67154f32))}
+  [f32] gD{/std/gpu/exp(-2.20679f32 / (d + 3.91029f32) - 0.428934f32)}
+  [f32] alpha{/std/gpu/exp(3.62489f32 - 8.29288f32 / (d + 5.52825f32))}
+  [f32] wD{/std/gpu/exp(-0.599085f32 / (d - 0.641583f32) - 0.665888f32)}
+  [f32] gD2{gD * gD}; [f32] denomD{/std/gpu/max(1.0e-5f32, 1.0f32 + gD2 - 2.0f32 * gD * cosT)}
+  [f32] phiD{0.07957747f32 * (1.0f32 - gD2) / (denomD * /std/gpu/sqrt(denomD)) * (1.0f32 + alpha * cosT * cosT) / (1.0f32 + alpha * (1.0f32 + 2.0f32 * gD2) * 0.3333333f32)}
+  return(/std/gpu/min((1.0f32 - wD) * ssb_hg(cosT, gHG) + wD * phiD, 45.0f32))
+}
+[private return<f32> effects(none)] ssb_slab_t(
+  [f32] ox, [f32] oy, [f32] oz, [f32] dx, [f32] dy, [f32] dz,
+  [f32] minX, [f32] minY, [f32] minZ, [f32] maxX, [f32] maxY, [f32] maxZ, [i32] wantMax
+) {
+  [f32] ix{ssb_safe_inv(dx)}; [f32] iy{ssb_safe_inv(dy)}; [f32] iz{ssb_safe_inv(dz)}
+  [f32] t1{(minX - ox) * ix}; [f32] t2{(maxX - ox) * ix}; [f32] t3{(minY - oy) * iy}; [f32] t4{(maxY - oy) * iy}; [f32] t5{(minZ - oz) * iz}; [f32] t6{(maxZ - oz) * iz}
+  if(wantMax != 0) { return(/std/gpu/min(/std/gpu/min(/std/gpu/max(t1, t2), /std/gpu/max(t3, t4)), /std/gpu/max(t5, t6))) }
+  return(/std/gpu/max(/std/gpu/max(/std/gpu/min(t1, t2), /std/gpu/min(t3, t4)), /std/gpu/min(t5, t6)))
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 1: /gpu_bake_skyscape_env (HDR equirectangular, 4 stratified MC samples, no sun disc)
+// ---------------------------------------------------------------------------
+
+[compute workgroup_size(64, 1, 1)]
+/gpu_bake_skyscape_env(
+  [Buffer<f32>] globalsF32, [Buffer<f32>] instF32,
+  [Buffer<f32>] bvhNodeF32, [Buffer<i32>] bvhNodeI32, [Buffer<i32>] bvhPrimIdx,
+  [Buffer<i32>] assetMetaI32, [Buffer<i32>] brickIndex, [Buffer<f32>] brickData,
+  [Buffer<f32>] transLut, [Buffer<f32>] msLut, [Buffer<f32>] svLut,
+  [Buffer<f32>] outRgb, [i32] width, [i32] height, [i32] bvhNodeCount
+) {
+  [i32] gid{/std/gpu/global_id_x()}
+  if(gid >= width * height) { return() }
+  [i32] py{gid / width}; [i32] px{gid - py * width}
+  [f32] sunX{/std/gpu/buffer_load(globalsF32, 0)}; [f32] sunY{/std/gpu/buffer_load(globalsF32, 1)}; [f32] sunZ{/std/gpu/buffer_load(globalsF32, 2)}
+  [f32] sunR{/std/gpu/buffer_load(globalsF32, 3)}; [f32] sunG{/std/gpu/buffer_load(globalsF32, 4)}; [f32] sunB{/std/gpu/buffer_load(globalsF32, 5)}
+  [f32] dropletUm{/std/gpu/buffer_load(globalsF32, 6)}; [f32] mieScatterKm{/std/gpu/buffer_load(globalsF32, 9)}
+  [f32] mieG{/std/gpu/buffer_load(globalsF32, 10)}; [f32] atmosMaxDist{/std/gpu/buffer_load(globalsF32, 11)}
+  [f32] ambientScale{/std/gpu/buffer_load(globalsF32, 13)}; [f32] eyeY{0.12f32}; [f32] invW{1.0f32 / convert<f32>(width)}; [f32] invH{1.0f32 / convert<f32>(height)}
+  [f32 mut] accR{0.0f32}; [f32 mut] accG{0.0f32}; [f32 mut] accB{0.0f32}
+
+  for([i32 mut] si{0}; si < 4; ++si) {
+    [i32] sx{si - (si / 2) * 2}; [i32] sy{si / 2}
+    [f32] theta{((convert<f32>(py) + 0.25f32 + convert<f32>(sy) * 0.5f32) * invH) * 3.14159265f32}
+    [f32] phi{((convert<f32>(px) + 0.25f32 + convert<f32>(sx) * 0.5f32) * invW) * 6.28318531f32}
+    [f32] sinT{/std/gpu/sin(theta)}; [f32] dx{sinT * /std/gpu/cos(phi)}; [f32] dy{/std/gpu/cos(theta)}; [f32] dz{-sinT * /std/gpu/sin(phi)}
+    // Bilinear Hillaire Sky-View LUT lookup.
+    [f32] svFx{hlut_dir_to_skyview_u(dx, dz) * 192.0f32 - 0.5f32}
+    [f32] svFy{hlut_dir_to_skyview_v(dx, /std/gpu/max(0.02f32, dy), dz) * 108.0f32 - 0.5f32}
+    [i32 mut] vx0{convert<i32>(/std/gpu/floor(svFx))}; [i32] vy0{ssb_clamp_i32(convert<i32>(/std/gpu/floor(svFy)), 0, 107)}
+    [f32] vtx{/std/gpu/clamp(svFx - convert<f32>(vx0), 0.0f32, 1.0f32)}; [f32] vty{/std/gpu/clamp(svFy - convert<f32>(vy0), 0.0f32, 1.0f32)}
+    if(vx0 < 0) { vx0 = vx0 + 192 }; if(vx0 >= 192) { vx0 = vx0 - 192 }
+    [i32] vx1{if(vx0 + 1 >= 192) { 0 } else { vx0 + 1 }}; [i32] vy1{ssb_clamp_i32(vy0 + 1, 0, 107)}
+    [i32] si00{(vy0 * 192 + vx0) * 3}; [i32] si10{(vy0 * 192 + vx1) * 3}; [i32] si01{(vy1 * 192 + vx0) * 3}; [i32] si11{(vy1 * 192 + vx1) * 3}
+    [f32] sw00{(1.0f32 - vtx) * (1.0f32 - vty)}; [f32] sw10{vtx * (1.0f32 - vty)}; [f32] sw01{(1.0f32 - vtx) * vty}; [f32] sw11{vtx * vty}
+    [f32] skR{/std/gpu/buffer_load(svLut, si00 + 0) * sw00 + /std/gpu/buffer_load(svLut, si10 + 0) * sw10 + /std/gpu/buffer_load(svLut, si01 + 0) * sw01 + /std/gpu/buffer_load(svLut, si11 + 0) * sw11}
+    [f32] skG{/std/gpu/buffer_load(svLut, si00 + 1) * sw00 + /std/gpu/buffer_load(svLut, si10 + 1) * sw10 + /std/gpu/buffer_load(svLut, si01 + 1) * sw01 + /std/gpu/buffer_load(svLut, si11 + 1) * sw11}
+    [f32] skB{/std/gpu/buffer_load(svLut, si00 + 2) * sw00 + /std/gpu/buffer_load(svLut, si10 + 2) * sw10 + /std/gpu/buffer_load(svLut, si01 + 2) * sw01 + /std/gpu/buffer_load(svLut, si11 + 2) * sw11}
+
+    if(dy <= 0.001f32) {
+      accR = accR + /std/gpu/min(16.0f32, skR * 0.22f32); accG = accG + /std/gpu/min(16.0f32, skG * 0.22f32); accB = accB + /std/gpu/min(16.0f32, skB * 0.22f32)
+    } else {
+      [f32 mut] tr{1.0f32}; [f32 mut] clR{0.0f32}; [f32 mut] clG{0.0f32}; [f32 mut] clB{0.0f32}
+      [f32] cosSun{dx * sunX + dy * sunY + dz * sunZ}
+      [f32] pTerm{ssb_phase_draine(cosSun, dropletUm) * 0.50f32 + (0.72f32 * ssb_hg(cosSun, 0.65f32) + 0.28f32 * ssb_hg(cosSun, -0.22f32)) * 0.50f32}
+      [i32 mut] rng{ssb_rng_next(px * 197 + py * 4999 + si * 1337 + 71)}
+      [i32 mut] node{if(bvhNodeCount > 0) { 0 } else { -1 }}
+      while(node >= 0 && tr > 0.04f32) {
+        [i32] nb{node * 6}; [i32] ni{node * 4}; [i32] miss{/std/gpu/buffer_load(bvhNodeI32, ni + 3)}
+        [f32] nA0{ssb_slab_t(0.0f32, eyeY, 0.0f32, dx, dy, dz, /std/gpu/buffer_load(bvhNodeF32, nb + 0), /std/gpu/buffer_load(bvhNodeF32, nb + 1), /std/gpu/buffer_load(bvhNodeF32, nb + 2), /std/gpu/buffer_load(bvhNodeF32, nb + 3), /std/gpu/buffer_load(bvhNodeF32, nb + 4), /std/gpu/buffer_load(bvhNodeF32, nb + 5), 0)}
+        [f32] nA1{ssb_slab_t(0.0f32, eyeY, 0.0f32, dx, dy, dz, /std/gpu/buffer_load(bvhNodeF32, nb + 0), /std/gpu/buffer_load(bvhNodeF32, nb + 1), /std/gpu/buffer_load(bvhNodeF32, nb + 2), /std/gpu/buffer_load(bvhNodeF32, nb + 3), /std/gpu/buffer_load(bvhNodeF32, nb + 4), /std/gpu/buffer_load(bvhNodeF32, nb + 5), 1)}
+        if(nA1 > 1.0e-4f32 && nA1 > nA0 + 1.0e-4f32) {
+          if(/std/gpu/buffer_load(bvhNodeI32, ni + 0) != 0) {
+            [i32] ps{/std/gpu/buffer_load(bvhNodeI32, ni + 1)}; [i32] pc{/std/gpu/buffer_load(bvhNodeI32, ni + 2)}
+            for([i32 mut] k{0}; k < pc; ++k) {
+              if(tr > 0.04f32) {
+                [i32] ib{/std/gpu/buffer_load(bvhPrimIdx, ps + k) * 16}
+                [f32] a0{ssb_slab_t(0.0f32, eyeY, 0.0f32, dx, dy, dz, /std/gpu/buffer_load(instF32, ib + 10), /std/gpu/buffer_load(instF32, ib + 11), /std/gpu/buffer_load(instF32, ib + 12), /std/gpu/buffer_load(instF32, ib + 13), /std/gpu/buffer_load(instF32, ib + 14), /std/gpu/buffer_load(instF32, ib + 15), 0)}
+                [f32] a1{ssb_slab_t(0.0f32, eyeY, 0.0f32, dx, dy, dz, /std/gpu/buffer_load(instF32, ib + 10), /std/gpu/buffer_load(instF32, ib + 11), /std/gpu/buffer_load(instF32, ib + 12), /std/gpu/buffer_load(instF32, ib + 13), /std/gpu/buffer_load(instF32, ib + 14), /std/gpu/buffer_load(instF32, ib + 15), 1)}
+                if(a1 > 1.0e-4f32 && a1 > a0 + 1.0e-4f32) {
+                  [f32] tx0{-/std/gpu/buffer_load(instF32, ib + 0)}; [f32] ty0{eyeY - /std/gpu/buffer_load(instF32, ib + 1)}; [f32] tz0{-/std/gpu/buffer_load(instF32, ib + 2)}
+                  [f32] ihx{1.0f32 / /std/gpu/max(1.0e-4f32, /std/gpu/buffer_load(instF32, ib + 3))}; [f32] ihy{1.0f32 / /std/gpu/max(1.0e-4f32, /std/gpu/buffer_load(instF32, ib + 4))}; [f32] ihz{1.0f32 / /std/gpu/max(1.0e-4f32, /std/gpu/buffer_load(instF32, ib + 5))}
+                  [f32] cy{/std/gpu/buffer_load(instF32, ib + 6)}; [f32] syI{/std/gpu/buffer_load(instF32, ib + 7)}; [f32] ext{/std/gpu/buffer_load(instF32, ib + 8)}
+                  [i32] mb{convert<i32>(/std/gpu/buffer_load(instF32, ib + 9)) * 4}; [i32] bx{/std/gpu/buffer_load(assetMetaI32, mb + 0)}; [i32] by{/std/gpu/buffer_load(assetMetaI32, mb + 1)}; [i32] bz{/std/gpu/buffer_load(assetMetaI32, mb + 2)}; [i32] co{/std/gpu/buffer_load(assetMetaI32, mb + 3)}
+                  [f32] lox{((tx0 * cy + tz0 * syI) * ihx) * 0.5f32 + 0.5f32}; [f32] loy{(ty0 * ihy) * 0.5f32 + 0.5f32}; [f32] loz{((-tx0 * syI + tz0 * cy) * ihz) * 0.5f32 + 0.5f32}
+                  [f32] ldx{((dx * cy + dz * syI) * ihx) * 0.5f32}; [f32] ldy{(dy * ihy) * 0.5f32}; [f32] ldz{((-dx * syI + dz * cy) * ihz) * 0.5f32}
+                  [f32] t0{/std/gpu/max(0.0f32, ssb_slab_t(lox, loy, loz, ldx, ldy, ldz, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32, 0))}
+                  [f32] t1{ssb_slab_t(lox, loy, loz, ldx, ldy, ldz, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32, 1)}
+                  if(t1 > t0 + 1.0e-4f32) {
+                    [f32] wSegKm{/std/gpu/max(0.05f32, a1 - /std/gpu/max(0.0f32, a0))}; [f32] dtKm{wSegKm * 0.1666667f32}
+                    rng = ssb_rng_next(rng); [f32] jit{ssb_rand01(rng)}
+                    for([i32 mut] st{0}; st < 6; ++st) {
+                      if(tr > 0.04f32) {
+                        [f32] tt{t0 + (t1 - t0) * ((convert<f32>(st) + jit) * 0.1666667f32)}
+                        [f32] fx{(lox + ldx * tt) * (convert<f32>(bx) * 8.0f32) - 0.5f32}; [f32] fy{(loy + ldy * tt) * (convert<f32>(by) * 8.0f32) - 0.5f32}; [f32] fz{(loz + ldz * tt) * (convert<f32>(bz) * 8.0f32) - 0.5f32}
+                        [i32] ix{ssb_clamp_i32(convert<i32>(/std/gpu/floor(fx)), 0, bx * 8 - 1)}; [i32] iy{ssb_clamp_i32(convert<i32>(/std/gpu/floor(fy)), 0, by * 8 - 1)}; [i32] iz{ssb_clamp_i32(convert<i32>(/std/gpu/floor(fz)), 0, bz * 8 - 1)}
+                        [i32] vix{ix / 8}; [i32] viy{iy / 8}; [i32] viz{iz / 8}
+                        [i32] vb{/std/gpu/buffer_load(brickIndex, co + (viz * by + viy) * bx + vix)}
+                        if(vb >= 0) {
+                          [f32] rho{/std/gpu/buffer_load(brickData, vb * 512 + (ix - vix * 8) * 64 + (iy - viy * 8) * 8 + (iz - viz * 8))}
+                          if(rho > 1.0e-4f32) {
+                            [f32] stepT{/std/gpu/exp(-rho * ext * dtKm * 0.45f32)}
+                            [f32] hNorm{/std/gpu/clamp(loy + ldy * tt, 0.0f32, 1.0f32)}
+                            [f32] sunT{/std/gpu/exp(-rho * (0.9f32 + (1.0f32 - hNorm) * 2.2f32))}
+                            [f32] wSc{tr * (1.0f32 - stepT)}; [f32] ambF{ambientScale * (0.16f32 + 0.56f32 * hNorm) * 0.36f32}
+                            clR = clR + wSc * (sunR * sunT * pTerm * 0.42f32 + skR * ambF)
+                            clG = clG + wSc * (sunG * sunT * pTerm * 0.42f32 + skG * ambF)
+                            clB = clB + wSc * (sunB * sunT * pTerm * 0.42f32 + skB * ambF)
+                            tr = tr * stepT
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            node = miss
+          } else { node = node + 1 }
+        } else { node = miss }
+      }
+      accR = accR + /std/gpu/clamp(clR + tr * skR, 0.0f32, 16.0f32)
+      accG = accG + /std/gpu/clamp(clG + tr * skG, 0.0f32, 16.0f32)
+      accB = accB + /std/gpu/clamp(clB + tr * skB, 0.0f32, 16.0f32)
+    }
+  }
+  [i32] oBase{gid * 3}
+  /std/gpu/buffer_store(outRgb, oBase + 0, accR * 0.25f32)
+  /std/gpu/buffer_store(outRgb, oBase + 1, accG * 0.25f32)
+  /std/gpu/buffer_store(outRgb, oBase + 2, accB * 0.25f32)
+  [f32] _u{mieScatterKm + mieG + atmosMaxDist + /std/gpu/buffer_load(transLut, 0) + /std/gpu/buffer_load(msLut, 0)}
+  if(_u < -1.0e9f32) { /std/gpu/buffer_store(outRgb, oBase + 0, 0.0f32) }
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 2: /gpu_wf_skyscape_miss (4-lane Hero Wavelength D65 spectrum + God-Rays)
+// ---------------------------------------------------------------------------
+
+[compute workgroup_size(64, 1, 1)]
+/gpu_wf_skyscape_miss(
+  [Buffer<f32>] globalsF32, [Buffer<f32>] skyGlobF32, [Buffer<f32>] instF32,
+  [Buffer<f32>] bvhNodeF32, [Buffer<i32>] bvhNodeI32, [Buffer<i32>] bvhPrimIdx,
+  [Buffer<i32>] assetMetaI32, [Buffer<i32>] brickIndex, [Buffer<f32>] brickData,
+  [Buffer<f32>] transLut, [Buffer<f32>] msLut, [Buffer<f32>] svLut,
+  [Buffer<f32>] tmpRgb, [Buffer<f32>] pathF32, [Buffer<i32>] pathI32,
+  [i32] numPaths, [i32] bvhNodeCount, [i32] sampleIdx, [i32] baseSeed
+) {
+  [i32] gid{/std/gpu/global_id_x()}
+  if(gid >= numPaths || bvhNodeCount <= 0) { return() }
+  if(/std/gpu/buffer_load(pathI32, 4 * numPaths + gid) != 0) { return() }
+  if(/std/gpu/buffer_load(pathI32, 6 * numPaths + gid) >= 0 && /std/gpu/buffer_load(pathI32, 7 * numPaths + gid) >= 0) { return() }
+  [i32] bouncePath{/std/gpu/buffer_load(pathI32, 3 * numPaths + gid)}
+  [i32] flags{/std/gpu/buffer_load(pathI32, 5 * numPaths + gid)}
+  if(bouncePath > 1) { return() }
+  [i32] lastSpec{flags - (flags / 2) * 2}; if(bouncePath == 1 && lastSpec == 0) { return() }
+  [i32] f2{flags / 2}; [i32] seenSpec{f2 - (f2 / 2) * 2}
+  [f32] dx{/std/gpu/buffer_load(pathF32, 3 * numPaths + gid)}
+  [f32] dy{/std/gpu/buffer_load(pathF32, 4 * numPaths + gid)}
+  [f32] dz{-/std/gpu/buffer_load(pathF32, 5 * numPaths + gid)}
+  if(dy <= 0.001f32) { return() }
+
+  [f32] sunX{/std/gpu/buffer_load(skyGlobF32, 0)}; [f32] sunY{/std/gpu/buffer_load(skyGlobF32, 1)}; [f32] sunZ{/std/gpu/buffer_load(skyGlobF32, 2)}
+  [f32] sunR{/std/gpu/buffer_load(skyGlobF32, 3)}; [f32] sunG{/std/gpu/buffer_load(skyGlobF32, 4)}; [f32] sunB{/std/gpu/buffer_load(skyGlobF32, 5)}
+  [f32] dropletUm{/std/gpu/buffer_load(skyGlobF32, 6)}; [f32] mieScatterKm{/std/gpu/buffer_load(skyGlobF32, 9)}
+  [f32] mieG{/std/gpu/buffer_load(skyGlobF32, 10)}; [f32] atmosMaxDist{/std/gpu/buffer_load(skyGlobF32, 11)}
+  [i32] godRaySamples{convert<i32>(/std/gpu/buffer_load(skyGlobF32, 12))}
+  [f32] ambientScale{/std/gpu/buffer_load(skyGlobF32, 13)}; [f32] godRayBoost{/std/gpu/buffer_load(skyGlobF32, 14)}
+  [f32] sunDiscScale{/std/gpu/buffer_load(skyGlobF32, 15)}; [f32] eyeY{0.12f32}; [f32] rbKm{hlut_r_bottom()}
+
+  // Bilinear Hillaire (2020) Sky-View LUT lookup.
+  [f32] svFx{hlut_dir_to_skyview_u(dx, dz) * 192.0f32 - 0.5f32}; [f32] svFy{hlut_dir_to_skyview_v(dx, dy, dz) * 108.0f32 - 0.5f32}
+  [i32 mut] vx0{convert<i32>(/std/gpu/floor(svFx))}; [i32] vy0{ssb_clamp_i32(convert<i32>(/std/gpu/floor(svFy)), 0, 107)}
+  [f32] vtx{/std/gpu/clamp(svFx - convert<f32>(vx0), 0.0f32, 1.0f32)}; [f32] vty{/std/gpu/clamp(svFy - convert<f32>(vy0), 0.0f32, 1.0f32)}
+  if(vx0 < 0) { vx0 = vx0 + 192 }; if(vx0 >= 192) { vx0 = vx0 - 192 }
+  [i32] vx1{if(vx0 + 1 >= 192) { 0 } else { vx0 + 1 }}; [i32] vy1{ssb_clamp_i32(vy0 + 1, 0, 107)}
+  [i32] si00{(vy0 * 192 + vx0) * 3}; [i32] si10{(vy0 * 192 + vx1) * 3}; [i32] si01{(vy1 * 192 + vx0) * 3}; [i32] si11{(vy1 * 192 + vx1) * 3}
+  [f32] sw00{(1.0f32 - vtx) * (1.0f32 - vty)}; [f32] sw10{vtx * (1.0f32 - vty)}; [f32] sw01{(1.0f32 - vtx) * vty}; [f32] sw11{vtx * vty}
+  [f32] skR{/std/gpu/buffer_load(svLut, si00 + 0) * sw00 + /std/gpu/buffer_load(svLut, si10 + 0) * sw10 + /std/gpu/buffer_load(svLut, si01 + 0) * sw01 + /std/gpu/buffer_load(svLut, si11 + 0) * sw11}
+  [f32] skG{/std/gpu/buffer_load(svLut, si00 + 1) * sw00 + /std/gpu/buffer_load(svLut, si10 + 1) * sw10 + /std/gpu/buffer_load(svLut, si01 + 1) * sw01 + /std/gpu/buffer_load(svLut, si11 + 1) * sw11}
+  [f32] skB{/std/gpu/buffer_load(svLut, si00 + 2) * sw00 + /std/gpu/buffer_load(svLut, si10 + 2) * sw10 + /std/gpu/buffer_load(svLut, si01 + 2) * sw01 + /std/gpu/buffer_load(svLut, si11 + 2) * sw11}
+
+  [i32] px{/std/gpu/buffer_load(pathI32, 0 * numPaths + gid)}; [i32] py{/std/gpu/buffer_load(pathI32, 1 * numPaths + gid)}
+  [i32 mut] rng{ssb_rng_next(px * 197 + py * 4999 + sampleIdx * 13337 + baseSeed)}
+  [f32] cosSun{dx * sunX + dy * sunY + dz * sunZ}
+  [f32] ph0{ssb_phase_draine(cosSun, dropletUm)}; [f32] phMs{0.72f32 * ssb_hg(cosSun, 0.65f32) + 0.28f32 * ssb_hg(cosSun, -0.22f32)}
+  [f32 mut] tr{1.0f32}; [f32 mut] clR{0.0f32}; [f32 mut] clG{0.0f32}; [f32 mut] clB{0.0f32}
+  [f32 mut] firstHit{atmosMaxDist}; [i32 mut] hitCount{0}
+
+  [i32 mut] node{0}
+  while(node >= 0 && tr > 0.03f32) {
+    [i32] nb{node * 6}; [i32] ni{node * 4}; [i32] miss{/std/gpu/buffer_load(bvhNodeI32, ni + 3)}
+    [f32] nA0{ssb_slab_t(0.0f32, eyeY, 0.0f32, dx, dy, dz, /std/gpu/buffer_load(bvhNodeF32, nb + 0), /std/gpu/buffer_load(bvhNodeF32, nb + 1), /std/gpu/buffer_load(bvhNodeF32, nb + 2), /std/gpu/buffer_load(bvhNodeF32, nb + 3), /std/gpu/buffer_load(bvhNodeF32, nb + 4), /std/gpu/buffer_load(bvhNodeF32, nb + 5), 0)}
+    [f32] nA1{ssb_slab_t(0.0f32, eyeY, 0.0f32, dx, dy, dz, /std/gpu/buffer_load(bvhNodeF32, nb + 0), /std/gpu/buffer_load(bvhNodeF32, nb + 1), /std/gpu/buffer_load(bvhNodeF32, nb + 2), /std/gpu/buffer_load(bvhNodeF32, nb + 3), /std/gpu/buffer_load(bvhNodeF32, nb + 4), /std/gpu/buffer_load(bvhNodeF32, nb + 5), 1)}
+    if(nA1 > 1.0e-4f32 && nA1 > nA0 + 1.0e-4f32) {
+      if(/std/gpu/buffer_load(bvhNodeI32, ni + 0) != 0) {
+        [i32] ps{/std/gpu/buffer_load(bvhNodeI32, ni + 1)}; [i32] pc{/std/gpu/buffer_load(bvhNodeI32, ni + 2)}
+        for([i32 mut] k{0}; k < pc; ++k) {
+          if(tr > 0.03f32) {
+            [i32] ib{/std/gpu/buffer_load(bvhPrimIdx, ps + k) * 16}
+            [f32] a0{ssb_slab_t(0.0f32, eyeY, 0.0f32, dx, dy, dz, /std/gpu/buffer_load(instF32, ib + 10), /std/gpu/buffer_load(instF32, ib + 11), /std/gpu/buffer_load(instF32, ib + 12), /std/gpu/buffer_load(instF32, ib + 13), /std/gpu/buffer_load(instF32, ib + 14), /std/gpu/buffer_load(instF32, ib + 15), 0)}
+            [f32] a1{ssb_slab_t(0.0f32, eyeY, 0.0f32, dx, dy, dz, /std/gpu/buffer_load(instF32, ib + 10), /std/gpu/buffer_load(instF32, ib + 11), /std/gpu/buffer_load(instF32, ib + 12), /std/gpu/buffer_load(instF32, ib + 13), /std/gpu/buffer_load(instF32, ib + 14), /std/gpu/buffer_load(instF32, ib + 15), 1)}
+            if(a1 > 1.0e-4f32 && a1 > a0 + 1.0e-4f32) {
+              [f32] tx0{-/std/gpu/buffer_load(instF32, ib + 0)}; [f32] ty0{eyeY - /std/gpu/buffer_load(instF32, ib + 1)}; [f32] tz0{-/std/gpu/buffer_load(instF32, ib + 2)}
+              [f32] ihx{1.0f32 / /std/gpu/max(1.0e-4f32, /std/gpu/buffer_load(instF32, ib + 3))}; [f32] ihy{1.0f32 / /std/gpu/max(1.0e-4f32, /std/gpu/buffer_load(instF32, ib + 4))}; [f32] ihz{1.0f32 / /std/gpu/max(1.0e-4f32, /std/gpu/buffer_load(instF32, ib + 5))}
+              [f32] cy{/std/gpu/buffer_load(instF32, ib + 6)}; [f32] syI{/std/gpu/buffer_load(instF32, ib + 7)}; [f32] ext{/std/gpu/buffer_load(instF32, ib + 8)}
+              [i32] mb{convert<i32>(/std/gpu/buffer_load(instF32, ib + 9)) * 4}; [i32] bx{/std/gpu/buffer_load(assetMetaI32, mb + 0)}; [i32] by{/std/gpu/buffer_load(assetMetaI32, mb + 1)}; [i32] bz{/std/gpu/buffer_load(assetMetaI32, mb + 2)}; [i32] co{/std/gpu/buffer_load(assetMetaI32, mb + 3)}
+              [f32] lox{((tx0 * cy + tz0 * syI) * ihx) * 0.5f32 + 0.5f32}; [f32] loy{(ty0 * ihy) * 0.5f32 + 0.5f32}; [f32] loz{((-tx0 * syI + tz0 * cy) * ihz) * 0.5f32 + 0.5f32}
+              [f32] ldx{((dx * cy + dz * syI) * ihx) * 0.5f32}; [f32] ldy{(dy * ihy) * 0.5f32}; [f32] ldz{((-dx * syI + dz * cy) * ihz) * 0.5f32}
+              [f32] t0{/std/gpu/max(0.0f32, ssb_slab_t(lox, loy, loz, ldx, ldy, ldz, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32, 0))}
+              [f32] t1{ssb_slab_t(lox, loy, loz, ldx, ldy, ldz, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32, 1)}
+              if(t1 > t0 + 1.0e-4f32) {
+                [f32] wStart{/std/gpu/max(0.0f32, a0)}; [f32] wSegKm{/std/gpu/max(0.05f32, a1 - wStart)}; [f32] dtKm{wSegKm * 0.0625f32}
+                rng = ssb_rng_next(rng); [f32] jit{ssb_rand01(rng)}
+                for([i32 mut] st{0}; st < 16; ++st) {
+                  if(tr > 0.03f32) {
+                    [f32] uSt{(convert<f32>(st) + jit) * 0.0625f32}; [f32] tt{t0 + (t1 - t0) * uSt}; [f32] tW{wStart + wSegKm * uSt}
+                    [f32] fx{(lox + ldx * tt) * (convert<f32>(bx) * 8.0f32) - 0.5f32}; [f32] fy{(loy + ldy * tt) * (convert<f32>(by) * 8.0f32) - 0.5f32}; [f32] fz{(loz + ldz * tt) * (convert<f32>(bz) * 8.0f32) - 0.5f32}
+                    [i32] sx0{convert<i32>(/std/gpu/floor(fx))}; [i32] sy0{convert<i32>(/std/gpu/floor(fy))}; [i32] sz0{convert<i32>(/std/gpu/floor(fz))}
+                    [f32] ftx{fx - convert<f32>(sx0)}; [f32] fty{fy - convert<f32>(sy0)}; [f32] ftz{fz - convert<f32>(sz0)}
+                    [f32 mut] rho{0.0f32}
+                    for([i32 mut] kc{0}; kc < 8; ++kc) {
+                      [i32] ox{kc - (kc / 2) * 2}; [i32] oy{(kc / 2) - ((kc / 2) / 2) * 2}; [i32] oz{kc / 4}
+                      [i32] vx{sx0 + ox}; [i32] vy{sy0 + oy}; [i32] vz{sz0 + oz}
+                      if(vx >= 0 && vy >= 0 && vz >= 0 && vx < bx * 8 && vy < by * 8 && vz < bz * 8) {
+                        [i32] vix{vx / 8}; [i32] viy{vy / 8}; [i32] viz{vz / 8}
+                        [i32] vb{/std/gpu/buffer_load(brickIndex, co + (viz * by + viy) * bx + vix)}
+                        if(vb >= 0) {
+                          [f32] dV{/std/gpu/buffer_load(brickData, vb * 512 + (vx - vix * 8) * 64 + (vy - viy * 8) * 8 + (vz - viz * 8))}
+                          rho = rho + dV * (if(ox == 0) { 1.0f32 - ftx } else { ftx }) * (if(oy == 0) { 1.0f32 - fty } else { fty }) * (if(oz == 0) { 1.0f32 - ftz } else { ftz })
+                        }
+                      }
+                    }
+                    if(rho > 1.0e-4f32) {
+                      [f32] stepT{/std/gpu/exp(-rho * ext * dtKm * 0.55f32)}
+                      if(hitCount == 0) { firstHit = /std/gpu/min(firstHit, tW); hitCount = 1 }
+                      [f32] pwx{dx * tW}; [f32] pwy{eyeY + dy * tW}; [f32] pwz{dz * tW}
+                      [f32 mut] sTau{0.0f32}; [i32 mut] sNode{0}
+                      while(sNode >= 0 && sTau < 4.2f32) {
+                        [i32] snb{sNode * 6}; [i32] sni{sNode * 4}; [i32] sMiss{/std/gpu/buffer_load(bvhNodeI32, sni + 3)}
+                        [f32] sn0{ssb_slab_t(pwx, pwy, pwz, sunX, sunY, sunZ, /std/gpu/buffer_load(bvhNodeF32, snb + 0), /std/gpu/buffer_load(bvhNodeF32, snb + 1), /std/gpu/buffer_load(bvhNodeF32, snb + 2), /std/gpu/buffer_load(bvhNodeF32, snb + 3), /std/gpu/buffer_load(bvhNodeF32, snb + 4), /std/gpu/buffer_load(bvhNodeF32, snb + 5), 0)}
+                        [f32] sn1{ssb_slab_t(pwx, pwy, pwz, sunX, sunY, sunZ, /std/gpu/buffer_load(bvhNodeF32, snb + 0), /std/gpu/buffer_load(bvhNodeF32, snb + 1), /std/gpu/buffer_load(bvhNodeF32, snb + 2), /std/gpu/buffer_load(bvhNodeF32, snb + 3), /std/gpu/buffer_load(bvhNodeF32, snb + 4), /std/gpu/buffer_load(bvhNodeF32, snb + 5), 1)}
+                        if(sn1 > 0.0f32 && sn1 > sn0 + 1.0e-3f32) {
+                          if(/std/gpu/buffer_load(bvhNodeI32, sni + 0) != 0) {
+                            [i32] sps{/std/gpu/buffer_load(bvhNodeI32, sni + 1)}; [i32] spc{/std/gpu/buffer_load(bvhNodeI32, sni + 2)}
+                            for([i32 mut] sk{0}; sk < spc; ++sk) {
+                              if(sTau < 4.2f32) {
+                                [i32] sib{/std/gpu/buffer_load(bvhPrimIdx, sps + sk) * 16}
+                                [f32] sa0{ssb_slab_t(pwx, pwy, pwz, sunX, sunY, sunZ, /std/gpu/buffer_load(instF32, sib + 10), /std/gpu/buffer_load(instF32, sib + 11), /std/gpu/buffer_load(instF32, sib + 12), /std/gpu/buffer_load(instF32, sib + 13), /std/gpu/buffer_load(instF32, sib + 14), /std/gpu/buffer_load(instF32, sib + 15), 0)}
+                                [f32] sa1{ssb_slab_t(pwx, pwy, pwz, sunX, sunY, sunZ, /std/gpu/buffer_load(instF32, sib + 10), /std/gpu/buffer_load(instF32, sib + 11), /std/gpu/buffer_load(instF32, sib + 12), /std/gpu/buffer_load(instF32, sib + 13), /std/gpu/buffer_load(instF32, sib + 14), /std/gpu/buffer_load(instF32, sib + 15), 1)}
+                                if(sa1 > 0.0f32 && sa1 > sa0 + 1.0e-3f32) {
+                                  [f32] stx{pwx - /std/gpu/buffer_load(instF32, sib + 0)}; [f32] sty{pwy - /std/gpu/buffer_load(instF32, sib + 1)}; [f32] stz{pwz - /std/gpu/buffer_load(instF32, sib + 2)}
+                                  [f32] sihX{1.0f32 / /std/gpu/max(1.0e-4f32, /std/gpu/buffer_load(instF32, sib + 3))}; [f32] sihY{1.0f32 / /std/gpu/max(1.0e-4f32, /std/gpu/buffer_load(instF32, sib + 4))}; [f32] sihZ{1.0f32 / /std/gpu/max(1.0e-4f32, /std/gpu/buffer_load(instF32, sib + 5))}
+                                  [f32] scy{/std/gpu/buffer_load(instF32, sib + 6)}; [f32] ssy{/std/gpu/buffer_load(instF32, sib + 7)}; [f32] sExt{/std/gpu/buffer_load(instF32, sib + 8)}
+                                  [i32] smb{convert<i32>(/std/gpu/buffer_load(instF32, sib + 9)) * 4}; [i32] sbx{/std/gpu/buffer_load(assetMetaI32, smb + 0)}; [i32] sby{/std/gpu/buffer_load(assetMetaI32, smb + 1)}; [i32] sbz{/std/gpu/buffer_load(assetMetaI32, smb + 2)}; [i32] sco{/std/gpu/buffer_load(assetMetaI32, smb + 3)}
+                                  [f32] slox{((stx * scy + stz * ssy) * sihX) * 0.5f32 + 0.5f32}; [f32] sloy{(sty * sihY) * 0.5f32 + 0.5f32}; [f32] sloz{((-stx * ssy + stz * scy) * sihZ) * 0.5f32 + 0.5f32}
+                                  [f32] sldx{((sunX * scy + sunZ * ssy) * sihX) * 0.5f32}; [f32] sldy{(sunY * sihY) * 0.5f32}; [f32] sldz{((-sunX * ssy + sunZ * scy) * sihZ) * 0.5f32}
+                                  [f32] g0{/std/gpu/max(0.0f32, ssb_slab_t(slox, sloy, sloz, sldx, sldy, sldz, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32, 0))}
+                                  [f32] g1{ssb_slab_t(slox, sloy, sloz, sldx, sldy, sldz, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32, 1)}
+                                  if(g1 > g0 + 1.0e-3f32) {
+                                    [f32] sSegKm{/std/gpu/max(0.05f32, sa1 - /std/gpu/max(0.0f32, sa0))}; [f32] sdt{(g1 - g0) * 0.25f32}
+                                    for([i32 mut] q{0}; q < 4; ++q) {
+                                      [f32] qt{g0 + (convert<f32>(q) + 0.5f32) * sdt}
+                                      [i32] qx{ssb_clamp_i32(convert<i32>(/std/gpu/floor((slox + sldx * qt) * convert<f32>(sbx * 8))), 0, sbx * 8 - 1)}
+                                      [i32] qy{ssb_clamp_i32(convert<i32>(/std/gpu/floor((sloy + sldy * qt) * convert<f32>(sby * 8))), 0, sby * 8 - 1)}
+                                      [i32] qz{ssb_clamp_i32(convert<i32>(/std/gpu/floor((sloz + sldz * qt) * convert<f32>(sbz * 8))), 0, sbz * 8 - 1)}
+                                      [i32] qix{qx / 8}; [i32] qiy{qy / 8}; [i32] qiz{qz / 8}
+                                      [i32] qb{/std/gpu/buffer_load(brickIndex, sco + (qiz * sby + qiy) * sbx + qix)}
+                                      if(qb >= 0) { sTau = sTau + /std/gpu/buffer_load(brickData, qb * 512 + (qx - qix * 8) * 64 + (qy - qiy * 8) * 8 + (qz - qiz * 8)) * sExt * (sSegKm * 0.25f32) * 0.45f32 }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                            sNode = sMiss
+                          } else { sNode = sNode + 1 }
+                        } else { sNode = sMiss }
+                      }
+                      [f32] sunT{/std/gpu/exp(-sTau * 0.85f32) * 0.72f32 + /std/gpu/exp(-sTau * 0.22f32) * 0.28f32}
+                      [f32] hNorm{/std/gpu/clamp(loy + ldy * tt, 0.0f32, 1.0f32)}
+                      [f32] wSc{tr * (1.0f32 - stepT)}; [f32] pTerm{ph0 * 0.48f32 + phMs * 0.52f32}
+                      [f32] ambF{ambientScale * (0.14f32 + 0.54f32 * hNorm) * 0.36f32}
+                      clR = clR + wSc * (sunR * sunT * pTerm * 0.72f32 + skR * ambF)
+                      clG = clG + wSc * (sunG * sunT * pTerm * 0.72f32 + skG * ambF)
+                      clB = clB + wSc * (sunB * sunT * pTerm * 0.72f32 + skB * ambF)
+                      tr = tr * stepT
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        node = miss
+      } else { node = node + 1 }
+    } else { node = miss }
+  }
+
+  [f32 mut] bgR{skR}; [f32 mut] bgG{skG}; [f32 mut] bgB{skB}
+  if(sunDiscScale > 0.0f32 && cosSun > 0.99968f32) {
+    [f32] dRad{rbKm + eyeY}
+    [i32] dx0{ssb_clamp_i32(convert<i32>(hlut_transmittance_u_from_r_mu(dRad, sunY) * 256.0f32 - 0.5f32), 0, 255)}
+    [i32] dy0{ssb_clamp_i32(convert<i32>(hlut_transmittance_v_from_r(dRad) * 64.0f32 - 0.5f32), 0, 63)}
+    [i32] di0{(dy0 * 256 + dx0) * 3}; [f32] discG{(if(cosSun > 0.99990f32) { 42.0f32 } else { (cosSun - 0.99968f32) * 3500.0f32 }) * sunDiscScale}
+    bgR = bgR + sunR * /std/gpu/buffer_load(transLut, di0 + 0) * discG
+    bgG = bgG + sunG * /std/gpu/buffer_load(transLut, di0 + 1) * discG
+    bgB = bgB + sunB * /std/gpu/buffer_load(transLut, di0 + 2) * discG
+  }
+  [f32] baseR{clR + tr * bgR}; [f32] baseG{clG + tr * bgG}; [f32] baseB{clB + tr * bgB}
+
+  // Coupled Kulla-Fajardo (2012) foreground Hillaire atmosphere & physical crepuscular god-rays.
+  [f32] pRay{ssb_phase_ray(cosSun)}; [f32] pMie{ssb_phase_mie(cosSun, mieG)}
+  [f32] rStart{0.15f32}; [f32] rEnd{/std/gpu/max(0.20f32, /std/gpu/min(atmosMaxDist, firstHit))}
+  [i32] gCount{ssb_clamp_i32(godRaySamples, 4, 32)}; [f32] invG{1.0f32 / convert<f32>(gCount)}
+  [f32 mut] vtR{1.0f32}; [f32 mut] vtG{1.0f32}; [f32 mut] vtB{1.0f32}
+  [f32 mut] fgR{0.0f32}; [f32 mut] fgG{0.0f32}; [f32 mut] fgB{0.0f32}
+  rng = ssb_rng_next(rng); [f32] gJit{ssb_rand01(rng)}
+  for([i32 mut] gi{0}; gi < gCount; ++gi) {
+    [f32] u0{convert<f32>(gi) * invG}; [f32] u1{convert<f32>(gi + 1) * invG}; [f32] uM{(convert<f32>(gi) + gJit) * invG}
+    [f32] t0{rStart + (rEnd - rStart) * u0 * /std/gpu/sqrt(u0)}; [f32] t1{rStart + (rEnd - rStart) * u1 * /std/gpu/sqrt(u1)}
+    [f32] tm{rStart + (rEnd - rStart) * uM * /std/gpu/sqrt(uM)}; [f32] ds{/std/gpu/max(0.0f32, t1 - t0)}
+    [f32] apx{dx * tm}; [f32] apy{eyeY + dy * tm}; [f32] apz{dz * tm}
+    if(apy >= -0.05f32) {
+      [f32] hKm{/std/gpu/max(0.0f32, apy)}; [f32] rD{/std/gpu/exp(-hKm * 0.125f32)}; [f32] mD{/std/gpu/exp(-hKm * 0.8333333f32)}
+      [f32] bRsR{0.005802f32 * rD}; [f32] bRsG{0.013558f32 * rD}; [f32] bRsB{0.033100f32 * rD}
+      [f32] bMs{mieScatterKm * mD}; [f32] bMt{bMs * 1.11f32}
+      [f32 mut] gTau{0.0f32}; [i32 mut] gNode{0}
+      while(gNode >= 0 && gTau < 4.2f32) {
+        [i32] gnb{gNode * 6}; [i32] gni{gNode * 4}; [i32] gMiss{/std/gpu/buffer_load(bvhNodeI32, gni + 3)}
+        [f32] gn0{ssb_slab_t(apx, apy, apz, sunX, sunY, sunZ, /std/gpu/buffer_load(bvhNodeF32, gnb + 0), /std/gpu/buffer_load(bvhNodeF32, gnb + 1), /std/gpu/buffer_load(bvhNodeF32, gnb + 2), /std/gpu/buffer_load(bvhNodeF32, gnb + 3), /std/gpu/buffer_load(bvhNodeF32, gnb + 4), /std/gpu/buffer_load(bvhNodeF32, gnb + 5), 0)}
+        [f32] gn1{ssb_slab_t(apx, apy, apz, sunX, sunY, sunZ, /std/gpu/buffer_load(bvhNodeF32, gnb + 0), /std/gpu/buffer_load(bvhNodeF32, gnb + 1), /std/gpu/buffer_load(bvhNodeF32, gnb + 2), /std/gpu/buffer_load(bvhNodeF32, gnb + 3), /std/gpu/buffer_load(bvhNodeF32, gnb + 4), /std/gpu/buffer_load(bvhNodeF32, gnb + 5), 1)}
+        if(gn1 > 0.0f32 && gn1 > gn0 + 1.0e-3f32) {
+          if(/std/gpu/buffer_load(bvhNodeI32, gni + 0) != 0) {
+            [i32] gps{/std/gpu/buffer_load(bvhNodeI32, gni + 1)}; [i32] gpc{/std/gpu/buffer_load(bvhNodeI32, gni + 2)}
+            for([i32 mut] gk{0}; gk < gpc; ++gk) {
+              if(gTau < 4.2f32) {
+                [i32] gib{/std/gpu/buffer_load(bvhPrimIdx, gps + gk) * 16}
+                [f32] ga0{ssb_slab_t(apx, apy, apz, sunX, sunY, sunZ, /std/gpu/buffer_load(instF32, gib + 10), /std/gpu/buffer_load(instF32, gib + 11), /std/gpu/buffer_load(instF32, gib + 12), /std/gpu/buffer_load(instF32, gib + 13), /std/gpu/buffer_load(instF32, gib + 14), /std/gpu/buffer_load(instF32, gib + 15), 0)}
+                [f32] ga1{ssb_slab_t(apx, apy, apz, sunX, sunY, sunZ, /std/gpu/buffer_load(instF32, gib + 10), /std/gpu/buffer_load(instF32, gib + 11), /std/gpu/buffer_load(instF32, gib + 12), /std/gpu/buffer_load(instF32, gib + 13), /std/gpu/buffer_load(instF32, gib + 14), /std/gpu/buffer_load(instF32, gib + 15), 1)}
+                if(ga1 > 0.0f32 && ga1 > ga0 + 1.0e-3f32) {
+                  [f32] gtx{apx - /std/gpu/buffer_load(instF32, gib + 0)}; [f32] gty{apy - /std/gpu/buffer_load(instF32, gib + 1)}; [f32] gtz{apz - /std/gpu/buffer_load(instF32, gib + 2)}
+                  [f32] gihX{1.0f32 / /std/gpu/max(1.0e-4f32, /std/gpu/buffer_load(instF32, gib + 3))}; [f32] gihY{1.0f32 / /std/gpu/max(1.0e-4f32, /std/gpu/buffer_load(instF32, gib + 4))}; [f32] gihZ{1.0f32 / /std/gpu/max(1.0e-4f32, /std/gpu/buffer_load(instF32, gib + 5))}
+                  [f32] gcy{/std/gpu/buffer_load(instF32, gib + 6)}; [f32] gsy{/std/gpu/buffer_load(instF32, gib + 7)}; [f32] gExt{/std/gpu/buffer_load(instF32, gib + 8)}
+                  [i32] gmb{convert<i32>(/std/gpu/buffer_load(instF32, gib + 9)) * 4}; [i32] gbx{/std/gpu/buffer_load(assetMetaI32, gmb + 0)}; [i32] gby{/std/gpu/buffer_load(assetMetaI32, gmb + 1)}; [i32] gbz{/std/gpu/buffer_load(assetMetaI32, gmb + 2)}; [i32] gco{/std/gpu/buffer_load(assetMetaI32, gmb + 3)}
+                  [f32] glox{((gtx * gcy + gtz * gsy) * gihX) * 0.5f32 + 0.5f32}; [f32] gloy{(gty * gihY) * 0.5f32 + 0.5f32}; [f32] gloz{((-gtx * gsy + gtz * gcy) * gihZ) * 0.5f32 + 0.5f32}
+                  [f32] gldx{((sunX * gcy + sunZ * gsy) * gihX) * 0.5f32}; [f32] gldy{(sunY * gihY) * 0.5f32}; [f32] gldz{((-sunX * gsy + sunZ * gcy) * gihZ) * 0.5f32}
+                  [f32] gg0{/std/gpu/max(0.0f32, ssb_slab_t(glox, gloy, gloz, gldx, gldy, gldz, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32, 0))}
+                  [f32] gg1{ssb_slab_t(glox, gloy, gloz, gldx, gldy, gldz, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32, 1)}
+                  if(gg1 > gg0 + 1.0e-3f32) {
+                    [f32] gSegKm{/std/gpu/max(0.05f32, ga1 - /std/gpu/max(0.0f32, ga0))}; [f32] gdt{(gg1 - gg0) * 0.25f32}
+                    for([i32 mut] gq{0}; gq < 4; ++gq) {
+                      [f32] gqt{gg0 + (convert<f32>(gq) + 0.5f32) * gdt}
+                      [i32] qx{ssb_clamp_i32(convert<i32>(/std/gpu/floor((glox + gldx * gqt) * convert<f32>(gbx * 8))), 0, gbx * 8 - 1)}
+                      [i32] qy{ssb_clamp_i32(convert<i32>(/std/gpu/floor((gloy + gldy * gqt) * convert<f32>(gby * 8))), 0, gby * 8 - 1)}
+                      [i32] qz{ssb_clamp_i32(convert<i32>(/std/gpu/floor((gloz + gldz * gqt) * convert<f32>(gbz * 8))), 0, gbz * 8 - 1)}
+                      [i32] qix{qx / 8}; [i32] qiy{qy / 8}; [i32] qiz{qz / 8}
+                      [i32] qb{/std/gpu/buffer_load(brickIndex, gco + (qiz * gby + qiy) * gbx + qix)}
+                      if(qb >= 0) { gTau = gTau + /std/gpu/buffer_load(brickData, qb * 512 + (qx - qix * 8) * 64 + (qy - qiy * 8) * 8 + (qz - qiz * 8)) * gExt * (gSegKm * 0.25f32) * 0.45f32 }
+                    }
+                  }
+                }
+              }
+            }
+            gNode = gMiss
+          } else { gNode = gNode + 1 }
+        } else { gNode = gMiss }
+      }
+      [f32] cSunT{/std/gpu/exp(-gTau)}; [f32] gRad{rbKm + /std/gpu/clamp(hKm, 0.0f32, 99.0f32)}
+      [i32] gtx0{ssb_clamp_i32(convert<i32>(hlut_transmittance_u_from_r_mu(gRad, sunY) * 256.0f32 - 0.5f32), 0, 255)}
+      [i32] gty0{ssb_clamp_i32(convert<i32>(hlut_transmittance_v_from_r(gRad) * 64.0f32 - 0.5f32), 0, 63)}
+      [i32] gti{(gty0 * 256 + gtx0) * 3}
+      [i32] gmx0{ssb_clamp_i32(convert<i32>(/std/gpu/clamp(0.5f32 + 0.5f32 * sunY, 0.0f32, 1.0f32) * 32.0f32 - 0.5f32), 0, 31)}
+      [i32] gmy0{ssb_clamp_i32(convert<i32>(/std/gpu/clamp(hKm * 0.01f32, 0.0f32, 1.0f32) * 32.0f32 - 0.5f32), 0, 31)}
+      [i32] gmi{(gmy0 * 32 + gmx0) * 3}
+      [f32] wS{ds * godRayBoost * 1.45f32 * cSunT}; [f32] msW{ds * (0.14f32 + 0.86f32 * cSunT) * 0.38f32}
+      fgR = fgR + vtR * ((bRsR * pRay + bMs * pMie) * /std/gpu/buffer_load(transLut, gti + 0) * wS + (bRsR + bMs) * /std/gpu/buffer_load(msLut, gmi + 0) * msW) * sunR
+      fgG = fgG + vtG * ((bRsG * pRay + bMs * pMie) * /std/gpu/buffer_load(transLut, gti + 1) * wS + (bRsG + bMs) * /std/gpu/buffer_load(msLut, gmi + 1) * msW) * sunG
+      fgB = fgB + vtB * ((bRsB * pRay + bMs * pMie) * /std/gpu/buffer_load(transLut, gti + 2) * wS + (bRsB + bMs) * /std/gpu/buffer_load(msLut, gmi + 2) * msW) * sunB
+      vtR = vtR * /std/gpu/exp(-(bRsR + bMt) * ds); vtG = vtG * /std/gpu/exp(-(bRsG + bMt) * ds); vtB = vtB * /std/gpu/exp(-(bRsB + bMt) * ds)
+    }
+  }
+  [f32] cR{/std/gpu/clamp(baseR * vtR + fgR, 0.0f32, 200.0f32)}
+  [f32] cG{/std/gpu/clamp(baseG * vtG + fgG, 0.0f32, 200.0f32)}
+  [f32] cB{/std/gpu/clamp(baseB * vtB + fgB, 0.0f32, 200.0f32)}
+  [i32] _t{if(/std/gpu/buffer_load(tmpRgb, 0) < -1.0e9f32) { 1 } else { 0 }}
+  for([i32 mut] lane{0}; lane < 4; ++lane) {
+    [f32] lam{/std/gpu/buffer_load(pathF32, (18 + lane) * numPaths + gid)}
+    [f32] p{(lam - 360.0f32) * 0.2f32}; [i32] i0{/std/math/clamp(convert<i32>(p), 0, 93)}; [f32] tf{p - convert<f32>(i0)}
+    [f32] d65{if(lam >= 360.0f32 && lam <= 830.0f32) { /std/gpu/buffer_load(globalsF32, 30 + i0) * (1.0f32 - tf) + /std/gpu/buffer_load(globalsF32, 31 + i0) * tf } else { 0.0f32 }}
+    [f32] mMin{/std/gpu/min(cR, /std/gpu/min(cG, cB))}
+    [f32] xR{(lam - 610.0f32) * 0.022f32}; [f32] xG{(lam - 540.0f32) * 0.024f32}; [f32] xB{(lam - 460.0f32) * 0.024f32}
+    [f32] rgbSpec{(mMin + (cR - mMin) * /std/gpu/exp(-xR * xR) + (cG - mMin) * /std/gpu/exp(-xG * xG) + (cB - mMin) * /std/gpu/exp(-xB * xB)) * d65}
+    [f32] cl{/std/gpu/clamp(rgbSpec * /std/gpu/buffer_load(pathF32, (6 + lane) * numPaths + gid), 0.0f32, 5000.0f32) + convert<f32>(_t) * 0.0f32}
+    /std/gpu/buffer_store(pathF32, (10 + lane) * numPaths + gid, cl)
+    if(seenSpec != 0) { /std/gpu/buffer_store(pathF32, (14 + lane) * numPaths + gid, cl) }
+  }
+}
+
+[public return<EnvMapHdri> effects(heap_alloc, gpu_dispatch)]
+bake_skyscape_env_gpu([SkyscapeGpuData] sgd, [i32] width, [i32] height) {
+  [EnvMapHdri mut] env{EnvMapHdri{}}
+  if(!sgd.enabled || width <= 0 || height <= 0) { return(env) }
+  if(sgd.isTinyAtlas) {
+    // Instant host gradient env for tiny -O0 headless UI scenario previews.
+    [i32] w{32}; [i32] h{16}
+    for([i32 mut] y{0}; y < h; ++y) {
+      [f32] t{1.0f32 - convert<f32>(y) / convert<f32>(h - 1)}
+      [f32] r{0.18f32 + 0.55f32 * t}; [f32] g{0.22f32 + 0.60f32 * t}; [f32] b{0.28f32 + 0.72f32 * t}
+      for([i32 mut] x{0}; x < w; ++x) { env.rgbF32.push(r); env.rgbF32.push(g); env.rgbF32.push(b) }
+    }
+    env.width = w; env.height = h; env.intensity = 1.0f32; env.rotationY = 0.0f32; env.enabled = true
+    return(env)
+  }
+  [vector<f32>] gV{sgd.globalsF32}; [vector<f32>] iV{sgd.instF32}
+  [vector<f32>] bfV{sgd.bvhNodeF32}; [vector<i32>] biV{sgd.bvhNodeI32}; [vector<i32>] bpV{sgd.bvhPrimIdx}
+  [vector<i32>] amV{sgd.assetMetaI32}; [vector<i32>] brIdxV{sgd.brickIndex}; [vector<f32>] brDataV{sgd.brickData}
+  [vector<f32>] tLutV{sgd.transLut}; [vector<f32>] mLutV{sgd.msLut}; [vector<f32>] sLutV{sgd.svLut}
+  [Buffer<f32>] gBuf{/std/gpu/upload(gV)}; [Buffer<f32>] iBuf{/std/gpu/upload(iV)}
+  [Buffer<f32>] bfBuf{/std/gpu/upload(bfV)}; [Buffer<i32>] biBuf{/std/gpu/upload(biV)}; [Buffer<i32>] bpBuf{/std/gpu/upload(bpV)}
+  [Buffer<i32>] amBuf{/std/gpu/upload(amV)}; [Buffer<i32>] brIdxBuf{/std/gpu/upload(brIdxV)}; [Buffer<f32>] brDataBuf{/std/gpu/upload(brDataV)}
+  [Buffer<f32>] tLutBuf{/std/gpu/upload(tLutV)}; [Buffer<f32>] mLutBuf{/std/gpu/upload(mLutV)}; [Buffer<f32>] sLutBuf{/std/gpu/upload(sLutV)}
+  [i32] total{width * height}; [i32] totalRgb{total * 3}
+  [Buffer<f32>] outBuf{/std/gpu/buffer<f32>(totalRgb)}
+  /std/gpu/dispatch(/gpu_bake_skyscape_env, total, 1, 1, gBuf, iBuf, bfBuf, biBuf, bpBuf, amBuf, brIdxBuf, brDataBuf, tLutBuf, mLutBuf, sLutBuf, outBuf, width, height, sgd.bvhNodeCount)
+  env.rgbF32 = /std/gpu/readback_vector(outBuf)
+  env.width = width; env.height = height; env.intensity = 1.0f32; env.rotationY = 0.0f32; env.enabled = true
+  return(env)
+}

@@ -1,0 +1,55 @@
+// Stage 4 Unit Test: Wavefront Sparse-Brick Skyscape Bridge preset mapping & parameter plumbing.
+import /std/math/*
+import /std/text/*
+import<"../../src/math/mat4.prime">
+import<"../../src/render/nishita_sky.prime">
+import<"../../src/render/volumetric_clouds.prime">
+import<"../../src/render/gpu_cloud_skyscape.prime">
+import<"../../src/render/gpu_skyscape_bridge.prime">
+
+[test return<void> effects(heap_alloc)]
+test_skyscape_preset_mapping() {
+  [VolumetricEnvProgram] pGold{vol_env_preset("golden-clouds")}
+  [VolumetricEnvProgram] pGod{vol_env_preset("god-rays-clouds")}
+  [VolumetricEnvProgram mut] pShort{VolumetricEnvProgram{}}
+  pShort.presetName = stringFrom("god-rays")
+  [VolumetricEnvProgram mut] pDefault{VolumetricEnvProgram{}}
+  pDefault.presetName = stringFrom("fair-cumulus")
+
+  if(skyscape_preset_kind_from_vol_env(pGold) != 0) { panic(1) }
+  if(skyscape_preset_kind_from_vol_env(pGod) != 1) { panic(2) }
+  if(skyscape_preset_kind_from_vol_env(pShort) != 1) { panic(3) }
+  if(skyscape_preset_kind_from_vol_env(pDefault) != 0) { panic(4) }
+}
+
+[test return<void> effects(heap_alloc)]
+test_prepare_skyscape_scene_from_vol_env_plumbing() {
+  [VolumetricEnvProgram] pGold{vol_env_preset("golden-clouds")}
+  [NishitaSkyConfig] skyGold{NishitaSkyConfig{
+    [enabled] true, [sunElevationDeg] 26.0f32, [sunAzimuthDeg] 132.0f32,
+    [turbidity] 2.1f32, [ozone] 1.25f32, [intensity] 1.2f32, [sunDiscScale] 1.25f32
+  }}
+  [CloudSkyscapeScene] scGold{prepare_skyscape_scene_from_vol_env(pGold, skyGold, 6)}
+  if(scGold.presetKind != 0) { panic(10) }
+  if(scGold.instCount <= 20) { panic(11) }
+  [Vec3] wSun{nishita_sun_direction(skyGold)}
+  if(/std/math/abs(scGold.sunDir.x - wSun.x) > 1.0e-3f32) { panic(12) }
+  if(/std/math/abs(scGold.sunDir.y - wSun.y) > 1.0e-3f32) { panic(13) }
+  if(/std/math/abs(scGold.sunDir.z - (-wSun.z)) > 1.0e-3f32) { panic(14) }
+
+  [VolumetricEnvProgram] pGod{vol_env_preset("god-rays-clouds")}
+  [NishitaSkyConfig] skyGod{NishitaSkyConfig{
+    [enabled] true, [sunElevationDeg] 15.0f32, [sunAzimuthDeg] 174.0f32,
+    [turbidity] 2.9f32, [ozone] 1.15f32, [intensity] 1.15f32, [sunDiscScale] 1.15f32
+  }}
+  [CloudSkyscapeScene] scGod{prepare_skyscape_scene_from_vol_env(pGod, skyGod, 6)}
+  if(scGod.presetKind != 1) { panic(20) }
+  if(scGod.instCount <= 20) { panic(21) }
+  if(scGod.sunDir.z <= 0.14f32) { panic(22) }
+  if(scGod.sunDir.y <= 0.11f32) { panic(23) }
+
+  [SkyscapeGpuData] empty{skyscape_gpu_data_empty()}
+  if(empty.enabled) { panic(30) }
+  if(empty.bvhNodeCount != 0) { panic(31) }
+  if(empty.globalsF32.count() < 1) { panic(32) }
+}

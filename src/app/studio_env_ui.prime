@@ -154,17 +154,26 @@ studio_draw_env_inspector_card(
       // Label + numeric value + -/+ steppers
       canvas.text(px0, ry + 8.5f64, 8.5f64, 500, eu_text_dim(), TextAlign.left, env_node_param_label(n.kind, i))
       [f64] bx{px0 + rw - 38.0f64}
-      canvas.text(bx - 4.0f64, ry + 8.5f64, 8.5f64, 600, eu_text(), TextAlign.right, eu_fmt2(val))
+      [bool] isArch{n.kind == EnvNodeKind.cloudSimVolume && i == 5}
+      [i32] archId{/std/math/clamp(convert<i32>(val + 0.5f32), 0, 4)}
+      [String] valTxt{if(isArch) {
+        if(archId == 0) { stringFrom("Congestus") }
+        else { if(archId == 1) { stringFrom("Humilis") }
+        else { if(archId == 2) { stringFrom("Anvil") }
+        else { if(archId == 3) { stringFrom("Stratocum") } else { stringFrom("Cirrus") } } } }
+      } else { eu_fmt2(val) }}
+      canvas.text(bx - 4.0f64, ry + 8.5f64, 8.5f64, 600, eu_text(), TextAlign.right, valTxt)
+      [f32] useStep{if(isArch) { 1.0f32 } else { step }}
       // Decrement
       canvas.fillRect(bx, ry, 18.0f64, 14.0f64, 3.0f64, eu_btn())
       canvas.strokeRect(bx, ry, 18.0f64, 14.0f64, 3.0f64, 1.0f64, eu_border())
       canvas.text(bx + 9.0f64, ry + 10.0f64, 9.0f64, 600, eu_text(), TextAlign.center, "-")
-      ui.hits.push(EnvUiHit{[rect] StudioRect{[x] bx, [y] ry, [w] 18.0f64, [h] 14.0f64}, [kind] 6, [nodeId] n.id, [pinOrParam] i, [delta] -step})
+      ui.hits.push(EnvUiHit{[rect] StudioRect{[x] bx, [y] ry, [w] 18.0f64, [h] 14.0f64}, [kind] 6, [nodeId] n.id, [pinOrParam] i, [delta] -useStep})
       // Increment
       canvas.fillRect(bx + 20.0f64, ry, 18.0f64, 14.0f64, 3.0f64, eu_btn())
       canvas.strokeRect(bx + 20.0f64, ry, 18.0f64, 14.0f64, 3.0f64, 1.0f64, eu_border())
       canvas.text(bx + 29.0f64, ry + 10.0f64, 9.0f64, 600, eu_text(), TextAlign.center, "+")
-      ui.hits.push(EnvUiHit{[rect] StudioRect{[x] bx + 20.0f64, [y] ry, [w] 18.0f64, [h] 14.0f64}, [kind] 6, [nodeId] n.id, [pinOrParam] i, [delta] step})
+      ui.hits.push(EnvUiHit{[rect] StudioRect{[x] bx + 20.0f64, [y] ry, [w] 18.0f64, [h] 14.0f64}, [kind] 6, [nodeId] n.id, [pinOrParam] i, [delta] useStep})
 
       // Draggable horizontal scrub slider track
       [f64] slY{ry + 14.5f64}

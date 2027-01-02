@@ -251,7 +251,7 @@ ljus_render_step(
     if(needSceneUpload) {
       buf.gpuScene = upload_gpu_scene(sc)
       if(buf.gpuScene.hasVolEnv && !sc.envMap.enabled) {
-        [EnvMapHdri] bakedVol{bake_vol_env_gpu(sc.volEnv, sc.sky, 256, 128)}
+        [EnvMapHdri] bakedVol{bake_skyscape_env_gpu(prepare_skyscape_gpu_buffers(sc.volEnv, sc.sky, pw, ph), 256, 128)}
         if(bakedVol.enabled) {
           buf.gpuScene.envF32 = build_gpu_env_table(bakedVol)
           buf.gpuScene.hasEnvMap = true
