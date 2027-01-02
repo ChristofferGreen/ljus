@@ -810,8 +810,10 @@ render_sparse_cloud_gpu_rgba8(
   [Buffer<i32>] idxBuf{/std/gpu/upload(idxLocal)}
   [Buffer<f32>] haloBuf{/std/gpu/upload(haloMax)}
   [Buffer<f32>] dataBuf{/std/gpu/upload(dataLocal)}
-  [Buffer<f32>] microBuf{/std/gpu/buffer<f32>(262144)}
-  /std/gpu/dispatch(/gpu_bake_micro_detail_64, 262144, 1, 1, microBuf)
+  [i32 mut] microDim{64}
+  [i32] microCount{microDim * microDim * microDim}
+  [Buffer<f32>] microBuf{/std/gpu/buffer<f32>(microCount)}
+  /std/gpu/dispatch(/gpu_bake_micro_detail_64, microCount, 1, 1, microBuf)
   [i32] total{width * height}
   [Buffer<f32>] outBuf{/std/gpu/buffer<f32>(total * 3)}
 

@@ -403,8 +403,9 @@ cloud_baker_generate_parcels([i32] seed, [i32] cloudType) {
   [f32] edgeY{gcb_smoothstep(0.02f32, 0.08f32, py) * gcb_smoothstep(0.02f32, 0.09f32, 1.0f32 - py)}
   [f32] edgeZ{gcb_smoothstep(0.02f32, 0.09f32, pz) * gcb_smoothstep(0.02f32, 0.09f32, 1.0f32 - pz)}
 
-  // Soft continuous density ramp (1.0 inside d <= -0.045, 0.0 outside d >= 0.022).
-  [f32] dens{(1.0f32 - gcb_smoothstep(-0.045f32, 0.022f32, d)) * baseMask * edgeX * edgeY * edgeZ}
+  // Wide continuous density ramp (1.0 inside d <= -0.055, 0.0 outside d >= 0.068) so Pass 3's
+  // Kolmogorov Worley florets can bud boldly outward AND carve crisp shadowed creases.
+  [f32] dens{(1.0f32 - gcb_smoothstep(-0.055f32, 0.068f32, d)) * baseMask * edgeX * edgeY * edgeZ}
   /std/gpu/buffer_store(outDensity, gid, dens)
 }
 
