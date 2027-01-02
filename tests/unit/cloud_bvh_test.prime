@@ -1,0 +1,118 @@
+// Unit tests for Stage 2: stackless rope (missNext) cloud instance BVH construction
+// and exact ray-AABB hit-set parity against brute-force scan on 200 instances.
+import /std/collections/*
+import /std/math/*
+import<"../../src/render/cloud_bvh.prime">
+
+[private return<i32> effects(none)]
+cbvh_test_rng([i32] sIn) {
+  [i32] s{if(sIn <= 0 || sIn >= 2147483647) { 123457 } else { sIn }}
+  [i32] k{s / 44488}
+  [i32 mut] next{48271 * (s - k * 44488) - 3399 * k}
+  if(next <= 0) { next = next + 2147483647 }
+  return(next)
+}
+
+[private return<f32> effects(none)]
+cbvh_test_r01([i32] s) {
+  return(convert<f32>(s) * 4.656612875e-10f32)
+}
+
+[test return<void> effects(heap_alloc)]
+test_cloud_bvh_empty_and_single() {
+  [vector<f32>] empty{vector<f32>()}
+  [CloudInstanceBVH] b0{build_cloud_instance_bvh(empty, 0, 16, 10)}
+  if(b0.nodeCount != 0) { panic(1) }
+
+  [vector<f32> mut] one{vector<f32>()}
+  for([i32 mut] k{0}; k < 10; ++k) { one.push(0.0f32) }
+  one.push(-2.0f32); one.push(1.0f32); one.push(5.0f32)
+  one.push(2.0f32); one.push(4.0f32); one.push(9.0f32)
+  [CloudInstanceBVH] b1{build_cloud_instance_bvh(one, 1, 16, 10)}
+  if(b1.nodeCount != 1) { panic(2) }
+  if(b1.nodeI32[0] != 1 || b1.nodeI32[3] != -1) { panic(3) }
+
+  [vector<i32> mut] hits{vector<i32>()}
+  [i32] visited{cbvh_query_ray_hits(b1, one, 16, 10, 0.0f32, 2.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 100.0f32, hits)}
+  if(visited != 1 || hits.count() != 1 || hits[0] != 0) { panic(4) }
+}
+
+[test return<void> effects(heap_alloc)]
+test_cloud_bvh_200_instances_exact_parity() {
+  [i32] count{200}
+  [i32] stride{16}
+  [i32] aabbOff{10}
+  [vector<f32> mut] instF32{vector<f32>()}
+  [i32 mut] rng{424242}
+
+  for([i32 mut] i{0}; i < count; ++i) {
+    rng = cbvh_test_rng(rng); [f32] cx{(cbvh_test_r01(rng) - 0.5f32) * 80.0f32}
+    rng = cbvh_test_rng(rng); [f32] cy{1.5f32 + cbvh_test_r01(rng) * 9.0f32}
+    rng = cbvh_test_rng(rng); [f32] cz{2.0f32 + cbvh_test_r01(rng) * 90.0f32}
+    rng = cbvh_test_rng(rng); [f32] hx{1.2f32 + cbvh_test_r01(rng) * 5.0f32}
+    rng = cbvh_test_rng(rng); [f32] hy{0.6f32 + cbvh_test_r01(rng) * 2.2f32}
+    rng = cbvh_test_rng(rng); [f32] hz{1.2f32 + cbvh_test_r01(rng) * 4.5f32}
+    for([i32 mut] k{0}; k < 10; ++k) { instF32.push(0.0f32) }
+    instF32.push(cx - hx); instF32.push(cy - hy); instF32.push(cz - hz)
+    instF32.push(cx + hx); instF32.push(cy + hy); instF32.push(cz + hz)
+  }
+
+  [CloudInstanceBVH] bvh{build_cloud_instance_bvh(instF32, count, stride, aabbOff)}
+  if(bvh.nodeCount < count || bvh.primIdx.count() != count) { panic(10) }
+
+  // Verify pre-order invariant: left child is always node + 1, leaf size <= 2.
+  for([i32 mut] n{0}; n < bvh.nodeCount; ++n) {
+    [i32] ni{n * 4}
+    if(bvh.nodeI32[ni + 0] != 0) {
+      if(bvh.nodeI32[ni + 2] < 1 || bvh.nodeI32[ni + 2] > 2) { panic(11) }
+    } else {
+      if(bvh.nodeI32[ni + 1] != n + 1) { panic(12) }
+      if(bvh.nodeI32[ni + 2] <= n + 1 || bvh.nodeI32[ni + 2] >= bvh.nodeCount) { panic(13) }
+    }
+  }
+
+  // Test 64 diverse rays for exact hit-set parity against brute-force scan.
+  [vector<i32> mut] bvhFlag{vector<i32>()}
+  [vector<i32> mut] refFlag{vector<i32>()}
+  for([i32 mut] i{0}; i < count; ++i) { bvhFlag.push(0); refFlag.push(0) }
+
+  [i32 mut] totalVisited{0}
+  [i32 mut] totalRefHits{0}
+  for([i32 mut] r{0}; r < 64; ++r) {
+    rng = cbvh_test_rng(rng); [f32] ox{(cbvh_test_r01(rng) - 0.5f32) * 30.0f32}
+    rng = cbvh_test_rng(rng); [f32] oy{0.1f32 + cbvh_test_r01(rng) * 3.0f32}
+    rng = cbvh_test_rng(rng); [f32] oz{cbvh_test_r01(rng) * 20.0f32}
+    rng = cbvh_test_rng(rng); [f32] dx{(cbvh_test_r01(rng) - 0.5f32) * 1.6f32}
+    rng = cbvh_test_rng(rng); [f32] dy{-0.05f32 + cbvh_test_r01(rng) * 0.65f32}
+    rng = cbvh_test_rng(rng); [f32] dz{0.25f32 + cbvh_test_r01(rng) * 0.95f32}
+    [f32] len{/std/math/sqrt(dx * dx + dy * dy + dz * dz)}
+    [f32] ndx{dx / len}; [f32] ndy{dy / len}; [f32] ndz{dz / len}
+    [f32] tMax{if((r - (r / 4) * 4) == 0) { 35.0f32 } else { 1.0e30f32 }}
+
+    for([i32 mut] i{0}; i < count; ++i) { bvhFlag[i] = 0; refFlag[i] = 0 }
+    [vector<i32> mut] hits{vector<i32>()}
+    totalVisited = totalVisited + cbvh_query_ray_hits(bvh, instF32, stride, aabbOff, ox, oy, oz, ndx, ndy, ndz, tMax, hits)
+    for([i32 mut] k{0}; k < hits.count(); ++k) {
+      [i32] id{hits[k]}
+      if(id < 0 || id >= count || bvhFlag[id] != 0) { panic(14) }
+      bvhFlag[id] = 1
+    }
+
+    for([i32 mut] i{0}; i < count; ++i) {
+      [i32] ib{i * stride + aabbOff}
+      if(cbvh_ray_aabb_hit(
+        ox, oy, oz, ndx, ndy, ndz,
+        instF32[ib + 0], instF32[ib + 1], instF32[ib + 2],
+        instF32[ib + 3], instF32[ib + 4], instF32[ib + 5],
+        tMax
+      )) {
+        refFlag[i] = 1
+        totalRefHits = totalRefHits + 1
+      }
+      if(bvhFlag[i] != refFlag[i]) { panic(15) }
+    }
+  }
+  if(totalRefHits < 10) { panic(16) }
+  // BVH should visit far fewer nodes than brute-force (64 * 200 = 12800).
+  if(totalVisited >= count * 64) { panic(17) }
+}

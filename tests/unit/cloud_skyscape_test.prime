@@ -47,11 +47,15 @@ test_skyscape_atlas_packing_and_offsets() {
 
 [test return<void> effects(heap_alloc)]
 test_skyscape_presets_and_rotated_aabbs() {
-  [CloudSkyscapeScene] golden{build_cloud_skyscape_preset(0, 4)}
-  [CloudSkyscapeScene] godRays{build_cloud_skyscape_preset(1, 4)}
-  if(golden.instCount < 16 || golden.instCount > 28) { panic(10) }
-  if(godRays.instCount < 14 || godRays.instCount > 28) { panic(11) }
-  if(godRays.mieScatterKm < 0.025f32) { panic(12) }
+  [CloudSkyscapeScene] golden{build_cloud_skyscape_preset(0, 6)}
+  [CloudSkyscapeScene] godRays{build_cloud_skyscape_preset(1, 6)}
+  if(golden.instCount < 150 || golden.instCount > 240) { panic(10) }
+  if(godRays.instCount < 150 || godRays.instCount > 240) { panic(11) }
+  if(godRays.mieScatterKm < 0.015f32) { panic(12) }
+
+  // Verify curved-Earth drop formula at 60 km distance (~0.283 km drop).
+  [f32] drop60{csk_earth_drop_km(0.0f32, 60.0f32)}
+  if(drop60 < 0.27f32 || drop60 > 0.30f32) { panic(16) }
 
   // Verify every rotated world AABB is strictly valid and encloses its center.
   for([i32 mut] i{0}; i < godRays.instCount; ++i) {

@@ -1,0 +1,208 @@
+// Stackless Rope (missNext) Pre-Order Binary BVH for Cloud Instance AABBs.
+// 100% Pure PrimeStruct, zero bitwise ops, pure domain module (zero /std/ui/* or FFI).
+//
+// Node layout:
+//   nodeF32 (stride 6): bminX, bminY, bminZ, bmaxX, bmaxY, bmaxZ
+//   nodeI32 (stride 4): isLeaf, primStartOrLeft, primCountOrRight, missNext
+//   primIdx:            reordered instance indices (0..N-1)
+//
+// Because `missNext` encodes the exact next pre-order node on AABB miss or leaf
+// completion (-1 when done), GPU [compute] traversal uses zero local stack arrays.
+import /std/collections/*
+import /std/math/*
+
+[public return<i32> effects(none)] cbvh_node_f32_stride() { return(6) }
+[public return<i32> effects(none)] cbvh_node_i32_stride() { return(4) }
+
+[public struct]
+CloudInstanceBVH() {
+  [public i32] nodeCount{0}
+  [public i32] primCount{0}
+  [public vector<f32>] nodeF32{vector<f32>()}
+  [public vector<i32>] nodeI32{vector<i32>()}
+  [public vector<i32>] primIdx{vector<i32>()}
+}
+
+[private return<f32> effects(none)]
+cbvh_safe_inv([f32] d) {
+  if(/std/math/abs(d) < 1.0e-7f32) {
+    if(d < 0.0f32) { return(-1.0e7f32) }
+    return(1.0e7f32)
+  }
+  return(1.0f32 / d)
+}
+
+[public return<bool> effects(none)]
+cbvh_ray_aabb_hit(
+  [f32] ox, [f32] oy, [f32] oz, [f32] dx, [f32] dy, [f32] dz,
+  [f32] minX, [f32] minY, [f32] minZ, [f32] maxX, [f32] maxY, [f32] maxZ,
+  [f32] tMaxLimit
+) {
+  [f32] ix{cbvh_safe_inv(dx)}; [f32] iy{cbvh_safe_inv(dy)}; [f32] iz{cbvh_safe_inv(dz)}
+  [f32] t1{(minX - ox) * ix}; [f32] t2{(maxX - ox) * ix}
+  [f32] t3{(minY - oy) * iy}; [f32] t4{(maxY - oy) * iy}
+  [f32] t5{(minZ - oz) * iz}; [f32] t6{(maxZ - oz) * iz}
+  [f32] t0{/std/math/max(/std/math/max(/std/math/min(t1, t2), /std/math/min(t3, t4)), /std/math/min(t5, t6))}
+  [f32] tE{/std/math/min(/std/math/min(/std/math/max(t1, t2), /std/math/max(t3, t4)), /std/math/max(t5, t6))}
+  return(tE > 1.0e-4f32 && tE > t0 + 1.0e-4f32 && t0 < tMaxLimit)
+}
+
+[private return<f32> effects(none)]
+cbvh_inst_centroid(
+  [vector<f32>] instF32, [i32] instStride, [i32] aabbOffset, [i32] idx, [i32] axis
+) {
+  [i32] b{idx * instStride + aabbOffset}
+  return((instF32[b + axis] + instF32[b + 3 + axis]) * 0.5f32)
+}
+
+[private return<void> effects(heap_alloc)]
+cbvh_swap_prim([vector<i32> mut] primIdx, [i32] a, [i32] b) {
+  if(a == b) { return() }
+  [i32] tmp{primIdx[a]}
+  primIdx[a] = primIdx[b]
+  primIdx[b] = tmp
+}
+
+[private return<i32> effects(heap_alloc)]
+cbvh_build_node(
+  [CloudInstanceBVH mut] bvh,
+  [vector<f32>] instF32, [i32] instStride, [i32] aabbOffset,
+  [i32] start, [i32] end, [i32] depth
+) {
+  [i32] nodeIdx{bvh.nodeCount}
+  bvh.nodeCount = bvh.nodeCount + 1
+
+  [f32 mut] minX{1.0e30f32};  [f32 mut] minY{1.0e30f32};  [f32 mut] minZ{1.0e30f32}
+  [f32 mut] maxX{-1.0e30f32}; [f32 mut] maxY{-1.0e30f32}; [f32 mut] maxZ{-1.0e30f32}
+  [f32 mut] cMinX{1.0e30f32}; [f32 mut] cMinY{1.0e30f32}; [f32 mut] cMinZ{1.0e30f32}
+  [f32 mut] cMaxX{-1.0e30f32};[f32 mut] cMaxY{-1.0e30f32};[f32 mut] cMaxZ{-1.0e30f32}
+
+  for([i32 mut] i{start}; i < end; ++i) {
+    [i32] b{bvh.primIdx[i] * instStride + aabbOffset}
+    [f32] ax0{instF32[b + 0]}; [f32] ay0{instF32[b + 1]}; [f32] az0{instF32[b + 2]}
+    [f32] ax1{instF32[b + 3]}; [f32] ay1{instF32[b + 4]}; [f32] az1{instF32[b + 5]}
+    minX = /std/math/min(minX, ax0); minY = /std/math/min(minY, ay0); minZ = /std/math/min(minZ, az0)
+    maxX = /std/math/max(maxX, ax1); maxY = /std/math/max(maxY, ay1); maxZ = /std/math/max(maxZ, az1)
+    [f32] cx{(ax0 + ax1) * 0.5f32}; [f32] cy{(ay0 + ay1) * 0.5f32}; [f32] cz{(az0 + az1) * 0.5f32}
+    cMinX = /std/math/min(cMinX, cx); cMinY = /std/math/min(cMinY, cy); cMinZ = /std/math/min(cMinZ, cz)
+    cMaxX = /std/math/max(cMaxX, cx); cMaxY = /std/math/max(cMaxY, cy); cMaxZ = /std/math/max(cMaxZ, cz)
+  }
+
+  bvh.nodeF32.push(minX); bvh.nodeF32.push(minY); bvh.nodeF32.push(minZ)
+  bvh.nodeF32.push(maxX); bvh.nodeF32.push(maxY); bvh.nodeF32.push(maxZ)
+  bvh.nodeI32.push(0); bvh.nodeI32.push(0); bvh.nodeI32.push(0); bvh.nodeI32.push(-1)
+
+  [i32] count{end - start}
+  if(count <= 2 || depth >= 20) {
+    [i32] ni{nodeIdx * 4}
+    bvh.nodeI32[ni + 0] = 1
+    bvh.nodeI32[ni + 1] = start
+    bvh.nodeI32[ni + 2] = count
+    return(nodeIdx)
+  }
+
+  [f32] extX{cMaxX - cMinX}; [f32] extY{cMaxY - cMinY}; [f32] extZ{cMaxZ - cMinZ}
+  [i32 mut] axis{0}
+  if(extY > extX && extY >= extZ) { axis = 1 }
+  else { if(extZ > extX && extZ > extY) { axis = 2 } }
+  [f32] splitVal{
+    if(axis == 0) { (cMinX + cMaxX) * 0.5f32 }
+    else { if(axis == 1) { (cMinY + cMaxY) * 0.5f32 } else { (cMinZ + cMaxZ) * 0.5f32 } }
+  }
+
+  // In-place Hoare-style partition around centroid midpoint.
+  [i32 mut] mid{start}
+  for([i32 mut] i{start}; i < end; ++i) {
+    [f32] c{cbvh_inst_centroid(instF32, instStride, aabbOffset, bvh.primIdx[i], axis)}
+    if(c < splitVal) {
+      cbvh_swap_prim(bvh.primIdx, mid, i)
+      mid = mid + 1
+    }
+  }
+  if(mid == start || mid == end) {
+    mid = start + count / 2
+  }
+
+  [i32] leftIdx{cbvh_build_node(bvh, instF32, instStride, aabbOffset, start, mid, depth + 1)}
+  [i32] rightIdx{cbvh_build_node(bvh, instF32, instStride, aabbOffset, mid, end, depth + 1)}
+  [i32] ni{nodeIdx * 4}
+  bvh.nodeI32[ni + 0] = 0
+  bvh.nodeI32[ni + 1] = leftIdx
+  bvh.nodeI32[ni + 2] = rightIdx
+  return(nodeIdx)
+}
+
+[private return<void> effects(heap_alloc)]
+cbvh_patch_miss([CloudInstanceBVH mut] bvh, [i32] nodeIdx, [i32] missNext) {
+  [i32] ni{nodeIdx * 4}
+  bvh.nodeI32[ni + 3] = missNext
+  if(bvh.nodeI32[ni + 0] == 0) {
+    [i32] leftIdx{bvh.nodeI32[ni + 1]}
+    [i32] rightIdx{bvh.nodeI32[ni + 2]}
+    cbvh_patch_miss(bvh, leftIdx, rightIdx)
+    cbvh_patch_miss(bvh, rightIdx, missNext)
+  }
+}
+
+[public return<CloudInstanceBVH> effects(heap_alloc)]
+build_cloud_instance_bvh(
+  [vector<f32>] instF32, [i32] instCount, [i32] instStride, [i32] aabbOffset
+) {
+  [CloudInstanceBVH mut] bvh{CloudInstanceBVH{}}
+  bvh.primCount = instCount
+  if(instCount <= 0) { return(bvh) }
+  for([i32 mut] i{0}; i < instCount; ++i) {
+    bvh.primIdx.push(i)
+  }
+  [i32] root{cbvh_build_node(bvh, instF32, instStride, aabbOffset, 0, instCount, 0)}
+  cbvh_patch_miss(bvh, root, -1)
+  return(bvh)
+}
+
+// Pure-scalar stackless `missNext` traversal returning hit count and populating `outHits`
+// (for host/unit-test parity verification against brute-force scan).
+[public return<i32> effects(heap_alloc)]
+cbvh_query_ray_hits(
+  [CloudInstanceBVH] bvh, [vector<f32>] instF32, [i32] instStride, [i32] aabbOffset,
+  [f32] ox, [f32] oy, [f32] oz, [f32] dx, [f32] dy, [f32] dz,
+  [f32] tMaxLimit, [vector<i32> mut] outHits
+) {
+  if(bvh.nodeCount <= 0) { return(0) }
+  [i32 mut] node{0}
+  [i32 mut] visited{0}
+  while(node >= 0) {
+    visited = visited + 1
+    [i32] nb{node * 6}
+    [bool] hit{cbvh_ray_aabb_hit(
+      ox, oy, oz, dx, dy, dz,
+      bvh.nodeF32[nb + 0], bvh.nodeF32[nb + 1], bvh.nodeF32[nb + 2],
+      bvh.nodeF32[nb + 3], bvh.nodeF32[nb + 4], bvh.nodeF32[nb + 5],
+      tMaxLimit
+    )}
+    [i32] ni{node * 4}
+    if(hit) {
+      if(bvh.nodeI32[ni + 0] != 0) {
+        [i32] ps{bvh.nodeI32[ni + 1]}
+        [i32] pc{bvh.nodeI32[ni + 2]}
+        for([i32 mut] k{0}; k < pc; ++k) {
+          [i32] instId{bvh.primIdx[ps + k]}
+          [i32] ib{instId * instStride + aabbOffset}
+          if(cbvh_ray_aabb_hit(
+            ox, oy, oz, dx, dy, dz,
+            instF32[ib + 0], instF32[ib + 1], instF32[ib + 2],
+            instF32[ib + 3], instF32[ib + 4], instF32[ib + 5],
+            tMaxLimit
+          )) {
+            outHits.push(instId)
+          }
+        }
+        node = bvh.nodeI32[ni + 3]
+      } else {
+        node = node + 1
+      }
+    } else {
+      node = bvh.nodeI32[ni + 3]
+    }
+  }
+  return(visited)
+}
