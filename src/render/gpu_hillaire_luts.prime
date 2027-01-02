@@ -1,0 +1,449 @@
+// Stage 3: Exact Hillaire (2020) Spherical-Earth Atmosphere GPU LUTs.
+// 100% Pure PrimeStruct, zero bitwise ops, zero structs/vectors/AddressOfLocal inside [compute]
+// kernels so Apple Metal 3.0 lowers natively with cpu_fallbacks=0.
+//
+// Reference: Sebastien Hillaire, EGSR 2020, Table 1:
+//   R_bottom = 6360.0 km, R_top = 6460.0 km
+//   Rayleigh (km^-1): (5.802e-3, 13.558e-3, 33.100e-3), H_R = 8.0 km
+//   Mie (km^-1):      configurable mieScatterKm (ext = 1.11 * scat), H_M = 1.2 km
+//   Ozone tent:       25 km center, 15 km half-width, (0.650e-3, 1.881e-3, 0.085e-3)
+//
+// Pure domain module (zero /std/ui/* or FFI imports) so primec --test runs on the VM.
+import /std/collections/*
+import /std/math/*
+
+[public struct]
+HillaireLuts() {
+  [public bool] valid{false}
+  [public i32] tW{256}; [public i32] tH{64}; [public i32] msSize{32}
+  [public i32] svW{192}; [public i32] svH{108}
+  [public f32] mieScatterKm{0.008f32}; [public f32] mieG{0.76f32}; [public f32] camAltKm{0.12f32}
+  [public vector<f32>] transmittanceRgb{vector<f32>()}
+  [public vector<f32>] multiscatRgb{vector<f32>()}
+  [public vector<f32>] skyviewRgb{vector<f32>()}
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Scalar Constants & Helpers (VM + Metal safe, zero bitwise ops)
+// ---------------------------------------------------------------------------
+
+[public return<f32> effects(none)] hlut_r_bottom() { return(6360.0f32) }
+[public return<f32> effects(none)] hlut_r_top() { return(6460.0f32) }
+[private return<f32> effects(none)] hlut_ground_albedo() { return(0.18f32) }
+[private return<f32> effects(none)] hlut_pi() { return(3.14159265f32) }
+[private return<f32> effects(none)] hlut_half_pi() { return(1.57079633f32) }
+[private return<f32> effects(none)] hlut_two_pi() { return(6.28318531f32) }
+[private return<f32> effects(none)] hlut_iso_phase() { return(0.07957747f32) }
+
+[private return<f32> effects(none)]
+hlut_beta_rayleigh([i32] chan) {
+  if(chan == 0) { return(0.005802f32) }; if(chan == 1) { return(0.013558f32) }; return(0.033100f32)
+}
+
+[private return<f32> effects(none)]
+hlut_beta_ozone([i32] chan) {
+  if(chan == 0) { return(0.000650f32) }; if(chan == 1) { return(0.001881f32) }; return(0.000085f32)
+}
+
+[private return<f32> effects(none)]
+hlut_ozone_density([f32] hKm) {
+  return(/std/gpu/max(0.0f32, 1.0f32 - /std/gpu/abs(hKm - 25.0f32) * 0.06666667f32))
+}
+
+[private return<f32> effects(none)]
+hlut_phase_rayleigh([f32] cosT) { return(0.0596831037f32 * (1.0f32 + cosT * cosT)) }
+
+[private return<f32> effects(none)]
+hlut_phase_mie_cs([f32] cosT, [f32] g) {
+  [f32] g2{g * g}; [f32] d{/std/gpu/max(1.0e-5f32, 1.0f32 + g2 - 2.0f32 * g * cosT)}
+  return((3.0f32 * (1.0f32 - g2) * (1.0f32 + cosT * cosT)) / /std/gpu/max(1.0e-6f32, 25.1327412f32 * (2.0f32 + g2) * d * /std/gpu/sqrt(d)))
+}
+
+[public return<i32> effects(none)]
+hlut_clamp_i32([i32] v, [i32] lo, [i32] hi) {
+  if(v < lo) { return(lo) }; if(v > hi) { return(hi) }; return(v)
+}
+
+// Nearest non-negative intersection distance (km) with origin-centered sphere of radius R (km),
+// computed in Megameters (x0.001) to avoid f32 cancellation & VM sqrt range drift.
+[public return<f32> effects(none)]
+hlut_ray_sphere([f32] px, [f32] py, [f32] pz, [f32] dx, [f32] dy, [f32] dz, [f32] radius) {
+  [f32] sx{px * 0.001f32}; [f32] sy{py * 0.001f32}; [f32] sz{pz * 0.001f32}; [f32] sr{radius * 0.001f32}
+  [f32] b{sx * dx + sy * dy + sz * dz}
+  [f32] c{sx * sx + sy * sy + sz * sz - sr * sr}
+  [f32] disc{b * b - c}
+  if(disc < 0.0f32) { return(-1.0f32) }
+  [f32] sd{/std/gpu/sqrt(disc)}; [f32] t0{-b - sd}
+  if(t0 >= 0.0f32) { return(t0 * 1000.0f32) }
+  [f32] t1{-b + sd}
+  if(t1 >= 0.0f32) { return(t1 * 1000.0f32) }
+  return(-1.0f32)
+}
+
+// Bruneton / Hillaire transmittance UV <-> (r, mu) mappings (computed in Megameters).
+[public return<f32> effects(none)]
+hlut_transmittance_r_from_v([f32] v) {
+  [f32] rb{hlut_r_bottom() * 0.001f32}; [f32] rt{hlut_r_top() * 0.001f32}
+  [f32] h{/std/gpu/sqrt(/std/gpu/max(0.0f32, rt * rt - rb * rb))}
+  [f32] rho{h * /std/gpu/clamp(v, 0.0f32, 1.0f32)}
+  return(/std/gpu/sqrt(rho * rho + rb * rb) * 1000.0f32)
+}
+
+[public return<f32> effects(none)]
+hlut_transmittance_mu_from_uv([f32] u, [f32] v) {
+  [f32] rb{hlut_r_bottom() * 0.001f32}; [f32] rt{hlut_r_top() * 0.001f32}
+  [f32] h{/std/gpu/sqrt(/std/gpu/max(0.0f32, rt * rt - rb * rb))}
+  [f32] rho{h * /std/gpu/clamp(v, 0.0f32, 1.0f32)}
+  [f32] r{/std/gpu/sqrt(rho * rho + rb * rb)}
+  [f32] dMin{rt - r}; [f32] dMax{rho + h}
+  [f32] d{dMin + /std/gpu/clamp(u, 0.0f32, 1.0f32) * (dMax - dMin)}
+  if(d < 1.0e-6f32) { return(1.0f32) }
+  return(/std/gpu/clamp((h * h - rho * rho - d * d) / (2.0f32 * r * d), -1.0f32, 1.0f32))
+}
+
+[public return<f32> effects(none)]
+hlut_transmittance_u_from_r_mu([f32] rIn, [f32] muIn) {
+  [f32] rb{hlut_r_bottom() * 0.001f32}; [f32] rt{hlut_r_top() * 0.001f32}
+  [f32] r{/std/gpu/clamp(rIn * 0.001f32, rb, rt)}; [f32] mu{/std/gpu/clamp(muIn, -1.0f32, 1.0f32)}
+  [f32] h{/std/gpu/sqrt(/std/gpu/max(0.0f32, rt * rt - rb * rb))}
+  [f32] rho{/std/gpu/sqrt(/std/gpu/max(0.0f32, r * r - rb * rb))}
+  [f32] disc{r * r * (mu * mu - 1.0f32) + rt * rt}
+  [f32] d{/std/gpu/max(0.0f32, -r * mu + /std/gpu/sqrt(/std/gpu/max(0.0f32, disc)))}
+  [f32] dMin{rt - r}; [f32] dMax{rho + h}
+  return(/std/gpu/clamp((d - dMin) / /std/gpu/max(1.0e-6f32, dMax - dMin), 0.0f32, 1.0f32))
+}
+
+[public return<f32> effects(none)]
+hlut_transmittance_v_from_r([f32] rIn) {
+  [f32] rb{hlut_r_bottom() * 0.001f32}; [f32] rt{hlut_r_top() * 0.001f32}
+  [f32] r{/std/gpu/clamp(rIn * 0.001f32, rb, rt)}
+  [f32] h{/std/gpu/sqrt(/std/gpu/max(0.0f32, rt * rt - rb * rb))}
+  [f32] rho{/std/gpu/sqrt(/std/gpu/max(0.0f32, r * r - rb * rb))}
+  return(/std/gpu/clamp(rho / /std/gpu/max(1.0e-6f32, h), 0.0f32, 1.0f32))
+}
+
+// Hillaire (2020) non-linear horizon latitude mapping for sky-view LUT.
+[public return<f32> effects(none)]
+hlut_skyview_lat_to_v([f32] lat) {
+  [f32] halfPi{hlut_half_pi()}
+  [f32] cLat{/std/gpu/clamp(lat, -halfPi, halfPi)}
+  if(cLat >= 0.0f32) {
+    return(0.5f32 + 0.5f32 * /std/gpu/sqrt(/std/gpu/clamp(cLat / halfPi, 0.0f32, 1.0f32)))
+  }
+  return(0.5f32 - 0.5f32 * /std/gpu/sqrt(/std/gpu/clamp(-cLat / halfPi, 0.0f32, 1.0f32)))
+}
+
+[public return<f32> effects(none)]
+hlut_skyview_v_to_lat([f32] vIn) {
+  [f32] v{/std/gpu/clamp(vIn, 0.0f32, 1.0f32)}; [f32] halfPi{hlut_half_pi()}
+  if(v >= 0.5f32) { [f32] c{2.0f32 * v - 1.0f32}; return(c * c * halfPi) }
+  [f32] c{1.0f32 - 2.0f32 * v}; return(-c * c * halfPi)
+}
+
+// Pure-arithmetic atan2 approximation for azimuth / elevation mapping.
+[public return<f32> effects(none)]
+hlut_atan2_approx([f32] z, [f32] x) {
+  [f32] ax{/std/gpu/abs(x)}; [f32] az{/std/gpu/abs(z)}; [f32] hi{/std/gpu/max(ax, az)}
+  if(hi < 1.0e-7f32) { return(0.0f32) }
+  [f32] a{/std/gpu/min(ax, az) / hi}; [f32] s{a * a}
+  [f32 mut] r{((-0.0464964749f32 * s + 0.15931422f32) * s - 0.327622764f32) * s * a + a}
+  if(az > ax) { r = hlut_half_pi() - r }
+  if(x < 0.0f32) { r = hlut_pi() - r }
+  if(z < 0.0f32) { r = -r }
+  return(r)
+}
+
+[public return<f32> effects(none)]
+hlut_dir_to_skyview_u([f32] dx, [f32] dz) {
+  [f32 mut] phi{hlut_atan2_approx(dz, dx)}
+  if(phi < 0.0f32) { phi = phi + hlut_two_pi() }
+  return(/std/gpu/clamp(phi / hlut_two_pi(), 0.0f32, 1.0f32))
+}
+
+[public return<f32> effects(none)]
+hlut_dir_to_skyview_v([f32] dx, [f32] dy, [f32] dz) {
+  [f32] horiz{/std/gpu/sqrt(/std/gpu/max(0.0f32, dx * dx + dz * dz))}
+  return(hlut_skyview_lat_to_v(hlut_atan2_approx(dy, horiz)))
+}
+
+// VM-safe vector bilinear helper (used by unit tests to verify sampling without Metal).
+[public return<f32> effects(none)]
+hlut_bilerp_vec([vector<f32>] lut, [i32] w, [i32] h, [f32] uIn, [f32] vIn, [i32] chan) {
+  [f32] fx{/std/math/clamp(uIn, 0.0f32, 1.0f32) * convert<f32>(w) - 0.5f32}
+  [f32] fy{/std/math/clamp(vIn, 0.0f32, 1.0f32) * convert<f32>(h) - 0.5f32}
+  [i32] x0{hlut_clamp_i32(convert<i32>(/std/math/floor(fx)), 0, w - 1)}
+  [i32] y0{hlut_clamp_i32(convert<i32>(/std/math/floor(fy)), 0, h - 1)}
+  [i32] x1{hlut_clamp_i32(x0 + 1, 0, w - 1)}; [i32] y1{hlut_clamp_i32(y0 + 1, 0, h - 1)}
+  [f32] tx{/std/math/clamp(fx - convert<f32>(x0), 0.0f32, 1.0f32)}
+  [f32] ty{/std/math/clamp(fy - convert<f32>(y0), 0.0f32, 1.0f32)}
+  [f32] c00{lut[(y0 * w + x0) * 3 + chan]}; [f32] c10{lut[(y0 * w + x1) * 3 + chan]}
+  [f32] c01{lut[(y1 * w + x0) * 3 + chan]}; [f32] c11{lut[(y1 * w + x1) * 3 + chan]}
+  [f32] c0{c00 + (c10 - c00) * tx}; [f32] c1{c01 + (c11 - c01) * tx}
+  return(c0 + (c1 - c0) * ty)
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 1: /gpu_bake_transmittance_lut (256x64 RGB, 40 steps)
+[compute workgroup_size(64, 1, 1)]
+/gpu_bake_transmittance_lut(
+  [Buffer<f32>] outLut, [i32] tW, [i32] tH, [f32] mieScatterKm
+) {
+  [i32] gid{/std/gpu/global_id_x()}
+  if(gid >= tW * tH) { return() }
+  [i32] py{gid / tW}; [i32] px{gid - py * tW}
+  [f32] u{(convert<f32>(px) + 0.5f32) / convert<f32>(tW)}
+  [f32] v{(convert<f32>(py) + 0.5f32) / convert<f32>(tH)}
+  [f32] r{hlut_transmittance_r_from_v(v)}; [f32] mu{hlut_transmittance_mu_from_uv(u, v)}
+  [f32] sinT{/std/gpu/sqrt(/std/gpu/max(0.0f32, 1.0f32 - mu * mu))}
+  [f32] tTop{hlut_ray_sphere(0.0f32, r, 0.0f32, sinT, mu, 0.0f32, hlut_r_top())}
+  [f32] dt{/std/gpu/max(0.0f32, tTop) * 0.025f32}
+  [f32 mut] odR{0.0f32}; [f32 mut] odG{0.0f32}; [f32 mut] odB{0.0f32}
+  [f32] rb{hlut_r_bottom()}; [f32] mieExt{mieScatterKm * 1.11f32}
+  for([i32 mut] i{0}; i < 40; ++i) {
+    [f32] t{(convert<f32>(i) + 0.5f32) * dt}
+    [f32] sx{sinT * t * 0.001f32}; [f32] sy{(r + mu * t) * 0.001f32}
+    [f32] hKm{/std/gpu/max(0.0f32, /std/gpu/sqrt(sx * sx + sy * sy) * 1000.0f32 - rb)}
+    [f32] dR{/std/gpu/exp(-hKm * 0.125f32)}; [f32] dM{/std/gpu/exp(-hKm * 0.8333333f32)}
+    [f32] dO{hlut_ozone_density(hKm)}
+    odR = odR + (hlut_beta_rayleigh(0) * dR + mieExt * dM + hlut_beta_ozone(0) * dO) * dt
+    odG = odG + (hlut_beta_rayleigh(1) * dR + mieExt * dM + hlut_beta_ozone(1) * dO) * dt
+    odB = odB + (hlut_beta_rayleigh(2) * dR + mieExt * dM + hlut_beta_ozone(2) * dO) * dt
+  }
+  [i32] oBase{gid * 3}
+  /std/gpu/buffer_store(outLut, oBase + 0, /std/gpu/exp(-odR))
+  /std/gpu/buffer_store(outLut, oBase + 1, /std/gpu/exp(-odG))
+  /std/gpu/buffer_store(outLut, oBase + 2, /std/gpu/exp(-odB))
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 2: /gpu_bake_multiscat_lut (32x32 RGB, 64 sphere dirs x 20 steps)
+// ---------------------------------------------------------------------------
+
+[compute workgroup_size(64, 1, 1)]
+/gpu_bake_multiscat_lut(
+  [Buffer<f32>] transLut, [i32] tW, [i32] tH,
+  [Buffer<f32>] outMs, [i32] msSize, [f32] mieScatterKm
+) {
+  [i32] gid{/std/gpu/global_id_x()}
+  if(gid >= msSize * msSize) { return() }
+  [i32] py{gid / msSize}; [i32] px{gid - py * msSize}
+  [f32] u{(convert<f32>(px) + 0.5f32) / convert<f32>(msSize)}
+  [f32] v{(convert<f32>(py) + 0.5f32) / convert<f32>(msSize)}
+  [f32] rb{hlut_r_bottom()}; [f32] rt{hlut_r_top()}
+  [f32] cosSun{/std/gpu/clamp(u * 2.0f32 - 1.0f32, -1.0f32, 1.0f32)}
+  [f32] sinSun{/std/gpu/sqrt(/std/gpu/max(0.0f32, 1.0f32 - cosSun * cosSun))}
+  [f32] r0{rb + /std/gpu/clamp(v * (rt - rb), 0.005f32, rt - rb - 0.005f32)}
+  [f32] mieExt{mieScatterKm * 1.11f32}; [f32] iso{hlut_iso_phase()}; [f32] gAlb{hlut_ground_albedo()}
+  [f32] ftW{convert<f32>(tW)}; [f32] ftH{convert<f32>(tH)}
+
+  [f32 mut] l2R{0.0f32}; [f32 mut] l2G{0.0f32}; [f32 mut] l2B{0.0f32}
+  [f32 mut] fmsR{0.0f32}; [f32 mut] fmsG{0.0f32}; [f32 mut] fmsB{0.0f32}
+
+  for([i32 mut] di{0}; di < 64; ++di) {
+    [f32] dy{1.0f32 - 2.0f32 * (convert<f32>(di) + 0.5f32) * 0.015625f32}
+    [f32] sinT{/std/gpu/sqrt(/std/gpu/max(0.0f32, 1.0f32 - dy * dy))}
+    [f32] phi{convert<f32>(di) * 2.39996323f32}
+    [f32] dx{/std/gpu/cos(phi) * sinT}; [f32] dz{/std/gpu/sin(phi) * sinT}
+    [f32] tBot{hlut_ray_sphere(0.0f32, r0, 0.0f32, dx, dy, dz, rb)}
+    [f32] tTop{hlut_ray_sphere(0.0f32, r0, 0.0f32, dx, dy, dz, rt)}
+    [bool] hitG{tBot >= 0.0f32}
+    [f32] tMax{if(hitG) { tBot } else { /std/gpu/max(0.0f32, tTop) }}
+    [f32] dt{tMax * 0.05f32}
+    [f32 mut] thrR{1.0f32}; [f32 mut] thrG{1.0f32}; [f32 mut] thrB{1.0f32}
+
+    for([i32 mut] si{0}; si < 20; ++si) {
+      [f32] t{(convert<f32>(si) + 0.5f32) * dt}
+      [f32] pxS{dx * t}; [f32] pyS{r0 + dy * t}; [f32] pzS{dz * t}
+      [f32] rS{/std/gpu/sqrt((pxS * pxS + pyS * pyS + pzS * pzS) * 1.0e-6f32) * 1000.0f32}
+      [f32] hKm{/std/gpu/max(0.0f32, rS - rb)}
+      [f32] dR{/std/gpu/exp(-hKm * 0.125f32)}; [f32] dM{/std/gpu/exp(-hKm * 0.8333333f32)}
+      [f32] dO{hlut_ozone_density(hKm)}
+      [f32] sR{hlut_beta_rayleigh(0) * dR + mieScatterKm * dM}
+      [f32] sG{hlut_beta_rayleigh(1) * dR + mieScatterKm * dM}
+      [f32] sB{hlut_beta_rayleigh(2) * dR + mieScatterKm * dM}
+      [f32] eR{/std/gpu/max(1.0e-7f32, sR + mieScatterKm * 0.11f32 * dM + hlut_beta_ozone(0) * dO)}
+      [f32] eG{/std/gpu/max(1.0e-7f32, sG + mieScatterKm * 0.11f32 * dM + hlut_beta_ozone(1) * dO)}
+      [f32] eB{/std/gpu/max(1.0e-7f32, sB + mieScatterKm * 0.11f32 * dM + hlut_beta_ozone(2) * dO)}
+      [f32] stepTR{/std/gpu/exp(-eR * dt)}; [f32] stepTG{/std/gpu/exp(-eG * dt)}; [f32] stepTB{/std/gpu/exp(-eB * dt)}
+      [f32] iR{(1.0f32 - stepTR) / eR}; [f32] iG{(1.0f32 - stepTG) / eG}; [f32] iB{(1.0f32 - stepTB) / eB}
+      fmsR = fmsR + thrR * sR * iR; fmsG = fmsG + thrG * sG * iG; fmsB = fmsB + thrB * sB * iB
+
+      if(hlut_ray_sphere(pxS, pyS, pzS, 0.0f32, cosSun, sinSun, rb) < 0.0f32) {
+        [f32] muS{(pyS * cosSun + pzS * sinSun) / /std/gpu/max(1.0f32, rS)}
+        [f32] tfx{hlut_transmittance_u_from_r_mu(rb + hKm, muS) * ftW - 0.5f32}
+        [f32] tfy{hlut_transmittance_v_from_r(rb + hKm) * ftH - 0.5f32}
+        [i32] tx0{hlut_clamp_i32(convert<i32>(/std/gpu/floor(tfx)), 0, tW - 1)}
+        [i32] ty0{hlut_clamp_i32(convert<i32>(/std/gpu/floor(tfy)), 0, tH - 1)}
+        [i32] tx1{hlut_clamp_i32(tx0 + 1, 0, tW - 1)}; [i32] ty1{hlut_clamp_i32(ty0 + 1, 0, tH - 1)}
+        [f32] uT{/std/gpu/clamp(tfx - convert<f32>(tx0), 0.0f32, 1.0f32)}
+        [f32] vT{/std/gpu/clamp(tfy - convert<f32>(ty0), 0.0f32, 1.0f32)}
+        [i32] i00{(ty0 * tW + tx0) * 3}; [i32] i10{(ty0 * tW + tx1) * 3}
+        [i32] i01{(ty1 * tW + tx0) * 3}; [i32] i11{(ty1 * tW + tx1) * 3}
+        [f32] w00{(1.0f32 - uT) * (1.0f32 - vT)}; [f32] w10{uT * (1.0f32 - vT)}
+        [f32] w01{(1.0f32 - uT) * vT}; [f32] w11{uT * vT}
+        [f32] tsR{/std/gpu/buffer_load(transLut, i00 + 0) * w00 + /std/gpu/buffer_load(transLut, i10 + 0) * w10 + /std/gpu/buffer_load(transLut, i01 + 0) * w01 + /std/gpu/buffer_load(transLut, i11 + 0) * w11}
+        [f32] tsG{/std/gpu/buffer_load(transLut, i00 + 1) * w00 + /std/gpu/buffer_load(transLut, i10 + 1) * w10 + /std/gpu/buffer_load(transLut, i01 + 1) * w01 + /std/gpu/buffer_load(transLut, i11 + 1) * w11}
+        [f32] tsB{/std/gpu/buffer_load(transLut, i00 + 2) * w00 + /std/gpu/buffer_load(transLut, i10 + 2) * w10 + /std/gpu/buffer_load(transLut, i01 + 2) * w01 + /std/gpu/buffer_load(transLut, i11 + 2) * w11}
+        l2R = l2R + thrR * sR * iso * tsR * iR
+        l2G = l2G + thrG * sG * iso * tsG * iG
+        l2B = l2B + thrB * sB * iso * tsB * iB
+      }
+      thrR = thrR * stepTR; thrG = thrG * stepTG; thrB = thrB * stepTB
+    }
+
+    if(hitG) {
+      [f32] gx{dx * tBot}; [f32] gy{r0 + dy * tBot}; [f32] gz{dz * tBot}
+      [f32] ndotl{/std/gpu/clamp((gy * cosSun + gz * sinSun) / /std/gpu/max(1.0f32, /std/gpu/sqrt(gx * gx + gy * gy + gz * gz)), 0.0f32, 1.0f32)}
+      [f32] gFac{gAlb * 0.31830989f32 * ndotl}
+      [i32] gx0{hlut_clamp_i32(convert<i32>(hlut_transmittance_u_from_r_mu(rb, ndotl) * ftW - 0.5f32), 0, tW - 1)}
+      l2R = l2R + thrR * /std/gpu/buffer_load(transLut, gx0 * 3 + 0) * gFac
+      l2G = l2G + thrG * /std/gpu/buffer_load(transLut, gx0 * 3 + 1) * gFac
+      l2B = l2B + thrB * /std/gpu/buffer_load(transLut, gx0 * 3 + 2) * gFac
+    }
+  }
+
+  [f32] invN{0.015625f32}
+  [i32] oBase{gid * 3}
+  /std/gpu/buffer_store(outMs, oBase + 0, (l2R * invN) / /std/gpu/max(1.0e-4f32, 1.0f32 - /std/gpu/min(0.95f32, fmsR * invN)))
+  /std/gpu/buffer_store(outMs, oBase + 1, (l2G * invN) / /std/gpu/max(1.0e-4f32, 1.0f32 - /std/gpu/min(0.95f32, fmsG * invN)))
+  /std/gpu/buffer_store(outMs, oBase + 2, (l2B * invN) / /std/gpu/max(1.0e-4f32, 1.0f32 - /std/gpu/min(0.95f32, fmsB * invN)))
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 3: /gpu_bake_skyview_lut (192x108 RGB, 32 steps, single + Psi_ms)
+// ---------------------------------------------------------------------------
+
+[compute workgroup_size(64, 1, 1)]
+/gpu_bake_skyview_lut(
+  [Buffer<f32>] transLut, [i32] tW, [i32] tH,
+  [Buffer<f32>] msLut, [i32] msSize,
+  [Buffer<f32>] outSv, [i32] svW, [i32] svH,
+  [f32] sunX, [f32] sunY, [f32] sunZ,
+  [f32] sunR, [f32] sunG, [f32] sunB,
+  [f32] mieScatterKm, [f32] mieG, [f32] camAltKm
+) {
+  [i32] gid{/std/gpu/global_id_x()}
+  if(gid >= svW * svH) { return() }
+  [i32] py{gid / svW}; [i32] px{gid - py * svW}
+  [f32] phi{((convert<f32>(px) + 0.5f32) / convert<f32>(svW)) * hlut_two_pi()}
+  [f32] lat{hlut_skyview_v_to_lat((convert<f32>(py) + 0.5f32) / convert<f32>(svH))}
+  [f32] cosLat{/std/gpu/cos(lat)}
+  [f32] dx{/std/gpu/cos(phi) * cosLat}; [f32] dy{/std/gpu/sin(lat)}; [f32] dz{/std/gpu/sin(phi) * cosLat}
+
+  [f32] rb{hlut_r_bottom()}; [f32] rt{hlut_r_top()}
+  [f32] r0{rb + /std/gpu/clamp(camAltKm, 0.05f32, rt - rb - 0.1f32)}
+  [f32] tBot{hlut_ray_sphere(0.0f32, r0, 0.0f32, dx, dy, dz, rb)}
+  [f32] tTop{hlut_ray_sphere(0.0f32, r0, 0.0f32, dx, dy, dz, rt)}
+  [bool] hitG{tBot >= 0.0f32}
+  [f32] tMax{if(hitG) { tBot } else { /std/gpu/max(0.0f32, tTop) }}
+  [f32] muSun{dx * sunX + dy * sunY + dz * sunZ}
+  [f32] pRay{hlut_phase_rayleigh(muSun)}; [f32] pMie{hlut_phase_mie_cs(muSun, mieG)}
+  [f32] ftW{convert<f32>(tW)}; [f32] ftH{convert<f32>(tH)}; [f32] fms{convert<f32>(msSize)}
+  [f32 mut] thrR{1.0f32}; [f32 mut] thrG{1.0f32}; [f32 mut] thrB{1.0f32}
+  [f32 mut] lR{0.0f32}; [f32 mut] lG{0.0f32}; [f32 mut] lB{0.0f32}
+
+  for([i32 mut] i{0}; i < 32; ++i) {
+    [f32] s0{convert<f32>(i) * 0.03125f32}; [f32] s1{convert<f32>(i + 1) * 0.03125f32}
+    [f32] t0{tMax * s0 * s0}; [f32] t1{tMax * s1 * s1}
+    [f32] tm{0.5f32 * (t0 + t1)}; [f32] dt{/std/gpu/max(0.0f32, t1 - t0)}
+    [f32] pxS{dx * tm}; [f32] pyS{r0 + dy * tm}; [f32] pzS{dz * tm}
+    [f32] rS{/std/gpu/sqrt((pxS * pxS + pyS * pyS + pzS * pzS) * 1.0e-6f32) * 1000.0f32}
+    [f32] hKm{/std/gpu/max(0.0f32, rS - rb)}
+    [f32] dR{/std/gpu/exp(-hKm * 0.125f32)}; [f32] dM{/std/gpu/exp(-hKm * 0.8333333f32)}
+    [f32] dO{hlut_ozone_density(hKm)}
+    [f32] bRsR{hlut_beta_rayleigh(0) * dR}; [f32] bRsG{hlut_beta_rayleigh(1) * dR}; [f32] bRsB{hlut_beta_rayleigh(2) * dR}
+    [f32] bMs{mieScatterKm * dM}
+    [f32] sTotR{bRsR + bMs}; [f32] sTotG{bRsG + bMs}; [f32] sTotB{bRsB + bMs}
+    [f32] eR{/std/gpu/max(1.0e-7f32, sTotR + mieScatterKm * 0.11f32 * dM + hlut_beta_ozone(0) * dO)}
+    [f32] eG{/std/gpu/max(1.0e-7f32, sTotG + mieScatterKm * 0.11f32 * dM + hlut_beta_ozone(1) * dO)}
+    [f32] eB{/std/gpu/max(1.0e-7f32, sTotB + mieScatterKm * 0.11f32 * dM + hlut_beta_ozone(2) * dO)}
+    [f32] stepTR{/std/gpu/exp(-eR * dt)}; [f32] stepTG{/std/gpu/exp(-eG * dt)}; [f32] stepTB{/std/gpu/exp(-eB * dt)}
+    [f32] iR{(1.0f32 - stepTR) / eR}; [f32] iG{(1.0f32 - stepTG) / eG}; [f32] iB{(1.0f32 - stepTB) / eB}
+
+    [f32] muS{(pxS * sunX + pyS * sunY + pzS * sunZ) / /std/gpu/max(1.0f32, rS)}
+    [f32] sunVis{if(hlut_ray_sphere(pxS, pyS, pzS, sunX, sunY, sunZ, rb) >= 0.0f32) { 0.0f32 } else { 1.0f32 }}
+    // Bilinear transmittance LUT lookup
+    [f32] tfx{hlut_transmittance_u_from_r_mu(rb + hKm, muS) * ftW - 0.5f32}
+    [f32] tfy{hlut_transmittance_v_from_r(rb + hKm) * ftH - 0.5f32}
+    [i32] tx0{hlut_clamp_i32(convert<i32>(/std/gpu/floor(tfx)), 0, tW - 1)}
+    [i32] ty0{hlut_clamp_i32(convert<i32>(/std/gpu/floor(tfy)), 0, tH - 1)}
+    [i32] tx1{hlut_clamp_i32(tx0 + 1, 0, tW - 1)}; [i32] ty1{hlut_clamp_i32(ty0 + 1, 0, tH - 1)}
+    [f32] uT{/std/gpu/clamp(tfx - convert<f32>(tx0), 0.0f32, 1.0f32)}
+    [f32] vT{/std/gpu/clamp(tfy - convert<f32>(ty0), 0.0f32, 1.0f32)}
+    [i32] t00{(ty0 * tW + tx0) * 3}; [i32] t10{(ty0 * tW + tx1) * 3}
+    [i32] t01{(ty1 * tW + tx0) * 3}; [i32] t11{(ty1 * tW + tx1) * 3}
+    [f32] tw00{(1.0f32 - uT) * (1.0f32 - vT)}; [f32] tw10{uT * (1.0f32 - vT)}
+    [f32] tw01{(1.0f32 - uT) * vT}; [f32] tw11{uT * vT}
+    [f32] tSunR{sunVis * (/std/gpu/buffer_load(transLut, t00 + 0) * tw00 + /std/gpu/buffer_load(transLut, t10 + 0) * tw10 + /std/gpu/buffer_load(transLut, t01 + 0) * tw01 + /std/gpu/buffer_load(transLut, t11 + 0) * tw11)}
+    [f32] tSunG{sunVis * (/std/gpu/buffer_load(transLut, t00 + 1) * tw00 + /std/gpu/buffer_load(transLut, t10 + 1) * tw10 + /std/gpu/buffer_load(transLut, t01 + 1) * tw01 + /std/gpu/buffer_load(transLut, t11 + 1) * tw11)}
+    [f32] tSunB{sunVis * (/std/gpu/buffer_load(transLut, t00 + 2) * tw00 + /std/gpu/buffer_load(transLut, t10 + 2) * tw10 + /std/gpu/buffer_load(transLut, t01 + 2) * tw01 + /std/gpu/buffer_load(transLut, t11 + 2) * tw11)}
+
+    // Bilinear multi-scattering LUT lookup
+    [f32] mfx{/std/gpu/clamp(0.5f32 + 0.5f32 * muS, 0.0f32, 1.0f32) * fms - 0.5f32}
+    [f32] mfy{/std/gpu/clamp(hKm / (rt - rb), 0.0f32, 1.0f32) * fms - 0.5f32}
+    [i32] mx0{hlut_clamp_i32(convert<i32>(/std/gpu/floor(mfx)), 0, msSize - 1)}
+    [i32] my0{hlut_clamp_i32(convert<i32>(/std/gpu/floor(mfy)), 0, msSize - 1)}
+    [i32] mx1{hlut_clamp_i32(mx0 + 1, 0, msSize - 1)}; [i32] my1{hlut_clamp_i32(my0 + 1, 0, msSize - 1)}
+    [f32] uM{/std/gpu/clamp(mfx - convert<f32>(mx0), 0.0f32, 1.0f32)}
+    [f32] vM{/std/gpu/clamp(mfy - convert<f32>(my0), 0.0f32, 1.0f32)}
+    [i32] m00{(my0 * msSize + mx0) * 3}; [i32] m10{(my0 * msSize + mx1) * 3}
+    [i32] m01{(my1 * msSize + mx0) * 3}; [i32] m11{(my1 * msSize + mx1) * 3}
+    [f32] mw00{(1.0f32 - uM) * (1.0f32 - vM)}; [f32] mw10{uM * (1.0f32 - vM)}
+    [f32] mw01{(1.0f32 - uM) * vM}; [f32] mw11{uM * vM}
+    [f32] msR{/std/gpu/buffer_load(msLut, m00 + 0) * mw00 + /std/gpu/buffer_load(msLut, m10 + 0) * mw10 + /std/gpu/buffer_load(msLut, m01 + 0) * mw01 + /std/gpu/buffer_load(msLut, m11 + 0) * mw11}
+    [f32] msG{/std/gpu/buffer_load(msLut, m00 + 1) * mw00 + /std/gpu/buffer_load(msLut, m10 + 1) * mw10 + /std/gpu/buffer_load(msLut, m01 + 1) * mw01 + /std/gpu/buffer_load(msLut, m11 + 1) * mw11}
+    [f32] msB{/std/gpu/buffer_load(msLut, m00 + 2) * mw00 + /std/gpu/buffer_load(msLut, m10 + 2) * mw10 + /std/gpu/buffer_load(msLut, m01 + 2) * mw01 + /std/gpu/buffer_load(msLut, m11 + 2) * mw11}
+
+    lR = lR + thrR * sunR * (tSunR * (bRsR * pRay + bMs * pMie) + msR * sTotR * 0.55f32) * iR
+    lG = lG + thrG * sunG * (tSunG * (bRsG * pRay + bMs * pMie) + msG * sTotG * 0.55f32) * iG
+    lB = lB + thrB * sunB * (tSunB * (bRsB * pRay + bMs * pMie) + msB * sTotB * 0.55f32) * iB
+    thrR = thrR * stepTR; thrG = thrG * stepTG; thrB = thrB * stepTB
+  }
+
+  if(hitG) {
+    [f32] gx{dx * tBot}; [f32] gy{r0 + dy * tBot}; [f32] gz{dz * tBot}
+    [f32] ndotl{/std/gpu/clamp((gx * sunX + gy * sunY + gz * sunZ) / /std/gpu/max(1.0f32, /std/gpu/sqrt(gx * gx + gy * gy + gz * gz)), 0.0f32, 1.0f32)}
+    [f32] gFac{hlut_ground_albedo() * 0.31830989f32 * ndotl}
+    [i32] gx0{hlut_clamp_i32(convert<i32>(hlut_transmittance_u_from_r_mu(rb, ndotl) * ftW - 0.5f32), 0, tW - 1)}
+    lR = lR + thrR * sunR * /std/gpu/buffer_load(transLut, gx0 * 3 + 0) * gFac
+    lG = lG + thrG * sunG * /std/gpu/buffer_load(transLut, gx0 * 3 + 1) * gFac
+    lB = lB + thrB * sunB * /std/gpu/buffer_load(transLut, gx0 * 3 + 2) * gFac
+  }
+
+  [i32] oBase{gid * 3}
+  /std/gpu/buffer_store(outSv, oBase + 0, /std/gpu/max(0.0f32, lR))
+  /std/gpu/buffer_store(outSv, oBase + 1, /std/gpu/max(0.0f32, lG))
+  /std/gpu/buffer_store(outSv, oBase + 2, /std/gpu/max(0.0f32, lB))
+}
+
+// ---------------------------------------------------------------------------
+// Host Builder: Bake All 3 Hillaire (2020) LUTs on Metal GPU
+// ---------------------------------------------------------------------------
+
+[public return<HillaireLuts> effects(heap_alloc, gpu_dispatch)]
+bake_hillaire_luts_gpu(
+  [f32] sunX, [f32] sunY, [f32] sunZ,
+  [f32] sunR, [f32] sunG, [f32] sunB,
+  [f32] mieScatterKm, [f32] mieG, [f32] camAltKm
+) {
+  [i32] tW{256}; [i32] tH{64}; [i32] tPixels{tW * tH}; [i32] tFloats{tPixels * 3}
+  [i32] msSize{32}; [i32] msPixels{msSize * msSize}; [i32] msFloats{msPixels * 3}
+  [i32] svW{192}; [i32] svH{108}; [i32] svPixels{svW * svH}; [i32] svFloats{svPixels * 3}
+
+  [Buffer<f32>] tBuf{/std/gpu/buffer<f32>(tFloats)}
+  [Buffer<f32>] msBuf{/std/gpu/buffer<f32>(msFloats)}
+  [Buffer<f32>] svBuf{/std/gpu/buffer<f32>(svFloats)}
+
+  /std/gpu/dispatch(/gpu_bake_transmittance_lut, tPixels, 1, 1, tBuf, tW, tH, mieScatterKm)
+  /std/gpu/dispatch(/gpu_bake_multiscat_lut, msPixels, 1, 1, tBuf, tW, tH, msBuf, msSize, mieScatterKm)
+  /std/gpu/dispatch(/gpu_bake_skyview_lut, svPixels, 1, 1, tBuf, tW, tH, msBuf, msSize, svBuf, svW, svH, sunX, sunY, sunZ, sunR, sunG, sunB, mieScatterKm, mieG, camAltKm)
+
+  [HillaireLuts mut] out{HillaireLuts{}}
+  out.tW = tW; out.tH = tH; out.msSize = msSize; out.svW = svW; out.svH = svH
+  out.mieScatterKm = mieScatterKm; out.mieG = mieG; out.camAltKm = camAltKm
+  out.transmittanceRgb = /std/gpu/readback_vector(tBuf)
+  out.multiscatRgb = /std/gpu/readback_vector(msBuf)
+  out.skyviewRgb = /std/gpu/readback_vector(svBuf)
+  out.valid = true
+  return(out)
+}

@@ -1,0 +1,134 @@
+// Unit tests for Stage 3: exact Hillaire (2020) spherical-Earth LUT math, UV mappings,
+// ray-sphere intersections, zenith > horizon transmittance, and bilinear LUT sampling.
+import /std/collections/*
+import /std/math/*
+import<"../../src/render/gpu_hillaire_luts.prime">
+
+[private return<f32> effects(none)]
+hlut_test_abs([f32] x) {
+  if(x < 0.0f32) { return(-x) }
+  return(x)
+}
+
+[private return<f32> effects(none)]
+hlut_test_transmittance_cpu([f32] altKm, [f32] mu, [f32] mieScatterKm, [i32] chan) {
+  [f32] rb{hlut_r_bottom()}; [f32] rt{hlut_r_top()}
+  [f32] r{rb + altKm}
+  [f32] sinT{/std/math/sqrt(/std/math/max(0.0f32, 1.0f32 - mu * mu))}
+  [f32] tTop{hlut_ray_sphere(0.0f32, r, 0.0f32, sinT, mu, 0.0f32, rt)}
+  [f32] dt{/std/math/max(0.0f32, tTop) * 0.025f32}
+  [f32] bR{if(chan == 0) { 0.005802f32 } else { if(chan == 1) { 0.013558f32 } else { 0.033100f32 } }}
+  [f32] bO{if(chan == 0) { 0.000650f32 } else { if(chan == 1) { 0.001881f32 } else { 0.000085f32 } }}
+  [f32] mieExt{mieScatterKm * 1.11f32}
+  [f32 mut] od{0.0f32}
+  for([i32 mut] i{0}; i < 40; ++i) {
+    [f32] t{(convert<f32>(i) + 0.5f32) * dt}
+    [f32] sx{sinT * t * 0.001f32}; [f32] sy{(r + mu * t) * 0.001f32}
+    [f32] hKm{/std/math/max(0.0f32, /std/math/sqrt(sx * sx + sy * sy) * 1000.0f32 - rb)}
+    [f32] dR{/std/math/exp(-hKm * 0.125f32)}
+    [f32] dM{/std/math/exp(-hKm * 0.8333333f32)}
+    [f32] dO{/std/math/max(0.0f32, 1.0f32 - hlut_test_abs(hKm - 25.0f32) * 0.06666667f32)}
+    od = od + (bR * dR + mieExt * dM + bO * dO) * dt
+  }
+  return(/std/math/exp(-od))
+}
+
+[test return<void> effects(heap_alloc)]
+test_hillaire_ray_sphere_intersection() {
+  [f32] rb{hlut_r_bottom()}; [f32] rt{hlut_r_top()}
+  // Zenith ray from ground hits TOA at exactly 100 km.
+  [f32] tZenith{hlut_ray_sphere(0.0f32, rb, 0.0f32, 0.0f32, 1.0f32, 0.0f32, rt)}
+  if(hlut_test_abs(tZenith - 100.0f32) > 0.05f32) { panic(1) }
+
+  // Ray pointing down from 1 km altitude hits planet surface at 1 km.
+  [f32] tDown{hlut_ray_sphere(0.0f32, rb + 1.0f32, 0.0f32, 0.0f32, -1.0f32, 0.0f32, rb)}
+  if(hlut_test_abs(tDown - 1.0f32) > 0.05f32) { panic(2) }
+
+  // Ray pointing up from 1 km altitude misses planet surface.
+  [f32] tUpMiss{hlut_ray_sphere(0.0f32, rb + 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, rb)}
+  if(tUpMiss >= 0.0f32) { panic(3) }
+
+  // Horizontal ray from ground hits TOA at sqrt(rt^2 - rb^2).
+  [f32] tHoriz{hlut_ray_sphere(0.0f32, rb, 0.0f32, 1.0f32, 0.0f32, 0.0f32, rt)}
+  [f32] expectedH{/std/math/sqrt((rt * 0.001f32) * (rt * 0.001f32) - (rb * 0.001f32) * (rb * 0.001f32)) * 1000.0f32}
+  if(hlut_test_abs(tHoriz - expectedH) > 0.25f32) { panic(4) }
+}
+
+[test return<void> effects(heap_alloc)]
+test_hillaire_transmittance_and_skyview_uv_roundtrips() {
+  // Transmittance (r, mu) -> (u, v) -> (r, mu) round-trip.
+  [f32] rb{hlut_r_bottom()}
+  [f32] rIn{rb + 12.5f32}; [f32] muIn{0.42f32}
+  [f32] u{hlut_transmittance_u_from_r_mu(rIn, muIn)}
+  [f32] v{hlut_transmittance_v_from_r(rIn)}
+  [f32] rOut{hlut_transmittance_r_from_v(v)}
+  [f32] muOut{hlut_transmittance_mu_from_uv(u, v)}
+  if(hlut_test_abs(rOut - rIn) > 0.05f32) { panic(10) }
+  if(hlut_test_abs(muOut - muIn) > 0.01f32) { panic(11) }
+
+  // Sky-view non-linear horizon latitude round-trip across [-pi/2, pi/2].
+  [f32] vZero{hlut_skyview_lat_to_v(0.0f32)}
+  if(hlut_test_abs(vZero - 0.5f32) > 1.0e-5f32) { panic(12) }
+
+  [f32] latPos{0.18f32}
+  [f32] vPos{hlut_skyview_lat_to_v(latPos)}
+  if(hlut_test_abs(hlut_skyview_v_to_lat(vPos) - latPos) > 1.0e-4f32) { panic(13) }
+
+  [f32] latNeg{-0.35f32}
+  [f32] vNeg{hlut_skyview_lat_to_v(latNeg)}
+  if(hlut_test_abs(hlut_skyview_v_to_lat(vNeg) - latNeg) > 1.0e-4f32) { panic(14) }
+
+  // Non-linear mapping allocates more UV range near the horizon (0..0.1 rad > 1.4..1.5 rad).
+  [f32] dNear{hlut_skyview_lat_to_v(0.10f32) - hlut_skyview_lat_to_v(0.00f32)}
+  [f32] dFar{hlut_skyview_lat_to_v(1.50f32) - hlut_skyview_lat_to_v(1.40f32)}
+  if(!(dNear > dFar * 3.0f32)) { panic(15) }
+
+  // Azimuth mapping lies strictly in [0, 1].
+  [f32] uEast{hlut_dir_to_skyview_u(1.0f32, 0.0f32)}
+  [f32] uNorth{hlut_dir_to_skyview_u(0.0f32, 1.0f32)}
+  [f32] uWest{hlut_dir_to_skyview_u(-1.0f32, 0.0f32)}
+  if(uEast < 0.0f32 || uEast > 1.0f32) { panic(16) }
+  if(hlut_test_abs(uNorth - 0.25f32) > 0.01f32) { panic(17) }
+  if(hlut_test_abs(uWest - 0.50f32) > 0.01f32) { panic(18) }
+}
+
+[test return<void> effects(heap_alloc)]
+test_hillaire_zenith_exceeds_horizon_transmittance() {
+  [f32] mie{0.008f32}
+  // Red, green, blue zenith > horizon transmittance at sea level.
+  for([i32 mut] ch{0}; ch < 3; ++ch) {
+    [f32] tZen{hlut_test_transmittance_cpu(0.0f32, 1.0f32, mie, ch)}
+    [f32] tHor{hlut_test_transmittance_cpu(0.0f32, 0.05f32, mie, ch)}
+    if(!(tZen > tHor)) { panic(20 + ch) }
+    if(!(tZen > 0.5f32 && tZen <= 1.0f32)) { panic(25 + ch) }
+    if(!(tHor >= 0.0f32 && tHor < 0.7f32)) { panic(30 + ch) }
+  }
+  // Rayleigh attenuation is stronger in blue than red at zenith and horizon.
+  [f32] tZenR{hlut_test_transmittance_cpu(0.0f32, 1.0f32, mie, 0)}
+  [f32] tZenB{hlut_test_transmittance_cpu(0.0f32, 1.0f32, mie, 2)}
+  if(!(tZenR > tZenB)) { panic(35) }
+}
+
+[test return<void> effects(heap_alloc)]
+test_hillaire_bilinear_sampling() {
+  // 2x2 RGB LUT: (0,0)=(0,0,0), (1,0)=(1,0,0), (0,1)=(0,1,0), (1,1)=(1,1,1)
+  [vector<f32> mut] lut{vector<f32>()}
+  lut.push(0.0f32); lut.push(0.0f32); lut.push(0.0f32)
+  lut.push(1.0f32); lut.push(0.0f32); lut.push(0.0f32)
+  lut.push(0.0f32); lut.push(1.0f32); lut.push(0.0f32)
+  lut.push(1.0f32); lut.push(1.0f32); lut.push(1.0f32)
+
+  // Center (u=0.5, v=0.5) should average all 4 texels: R=0.5, G=0.5, B=0.25.
+  [f32] cR{hlut_bilerp_vec(lut, 2, 2, 0.5f32, 0.5f32, 0)}
+  [f32] cG{hlut_bilerp_vec(lut, 2, 2, 0.5f32, 0.5f32, 1)}
+  [f32] cB{hlut_bilerp_vec(lut, 2, 2, 0.5f32, 0.5f32, 2)}
+  if(hlut_test_abs(cR - 0.5f32) > 1.0e-4f32) { panic(40) }
+  if(hlut_test_abs(cG - 0.5f32) > 1.0e-4f32) { panic(41) }
+  if(hlut_test_abs(cB - 0.25f32) > 1.0e-4f32) { panic(42) }
+
+  // Exact texel center (u=0.75, v=0.25) -> (1,0) = (1, 0, 0).
+  [f32] tR{hlut_bilerp_vec(lut, 2, 2, 0.75f32, 0.25f32, 0)}
+  [f32] tG{hlut_bilerp_vec(lut, 2, 2, 0.75f32, 0.25f32, 1)}
+  if(hlut_test_abs(tR - 1.0f32) > 1.0e-4f32) { panic(43) }
+  if(hlut_test_abs(tG - 0.0f32) > 1.0e-4f32) { panic(44) }
+}
