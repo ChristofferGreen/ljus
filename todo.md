@@ -1,10 +1,5 @@
 # Todo
 
-- **Stage 3 — Exact Hillaire (2020) Spherical LUTs, Trilinear God-Rays & Feature-Guided Denoising:**
-  - Implement precomputed Metal `[compute]` Hillaire (2020) Transmittance (`256×64`), Multi-Scattering (`32×32`), and Sky-View (`192×108`) LUTs (`src/render/gpu_hillaire_luts.prime`).
-  - Upgrade Sun NEE & crepuscular god-ray shadow sampling to trilinear brick interpolation through realistic broken *stratocumulus* ceilings.
-  - Upgrade denoising to split direct/multi-scatter feature-guided A-trous filtering using `(transmittance, meanCloudDepth)`.
-
 - **Stage 4 — Unify into `gpu_wavefront.prime`, `Ljus.app` & `Heuristics`:**
   - Integrate the Sparse-Brick Cloud Instance BVH + Hillaire LUTs into Ljus's main GPU wavefront path tracer (`gpu_wavefront.prime`, `gpu_denoiser.prime`) so 3D terrain, ocean water, glass, and metals receive real dappled cloud shadows, accurate reflections, and sky+cloud GI.
   - Expose all 5 archetypes & `.nvdb` assets cleanly in `Ljus.app` and sync `Heuristics`.
