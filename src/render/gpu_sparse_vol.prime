@@ -34,6 +34,75 @@ gsv_clamp_i32([i32] v, [i32] lo, [i32] hi) {
   return(v)
 }
 
+[private return<i32> effects(none)]
+gsv_wrap_i32([i32] v, [i32] period) {
+  [i32 mut] r{v - (v / period) * period}
+  if(r < 0) { r = r + period }
+  return(r)
+}
+
+[private return<f32> effects(none)]
+gsv_hash3_tile([i32] ix, [i32] iy, [i32] iz, [i32] period, [f32] salt) {
+  [i32] wx{gsv_wrap_i32(ix, period)}
+  [i32] wy{gsv_wrap_i32(iy, period)}
+  [i32] wz{gsv_wrap_i32(iz, period)}
+  [f32] v{/std/gpu/sin(convert<f32>(wx) * 127.1f32 + convert<f32>(wy) * 311.7f32 + convert<f32>(wz) * 74.7f32 + salt * 19.37f32) * 43758.5453f32}
+  return(v - /std/gpu/floor(v))
+}
+
+[private return<f32> effects(none)]
+gsv_worley3_tile([f32] px, [f32] py, [f32] pz, [i32] period, [f32] salt) {
+  [f32] sx{px * convert<f32>(period)}
+  [f32] sy{py * convert<f32>(period)}
+  [f32] sz{pz * convert<f32>(period)}
+  [i32] cx{convert<i32>(/std/gpu/floor(sx))}
+  [i32] cy{convert<i32>(/std/gpu/floor(sy))}
+  [i32] cz{convert<i32>(/std/gpu/floor(sz))}
+  [f32 mut] minD2{9.0f32}
+  for([i32 mut] dz{-1}; dz <= 1; ++dz) {
+    [i32] iz{cz + dz}
+    for([i32 mut] dy{-1}; dy <= 1; ++dy) {
+      [i32] iy{cy + dy}
+      for([i32 mut] dx{-1}; dx <= 1; ++dx) {
+        [i32] ix{cx + dx}
+        [f32] ox{convert<f32>(ix) + gsv_hash3_tile(ix, iy, iz, period, salt) - sx}
+        [f32] oy{convert<f32>(iy) + gsv_hash3_tile(ix, iy, iz, period, salt + 17.31f32) - sy}
+        [f32] oz{convert<f32>(iz) + gsv_hash3_tile(ix, iy, iz, period, salt + 41.73f32) - sz}
+        [f32] d2{ox * ox + oy * oy + oz * oz}
+        if(d2 < minD2) { minD2 = d2 }
+      }
+    }
+  }
+  return(/std/gpu/clamp(1.0f32 - /std/gpu/sqrt(minD2), 0.0f32, 1.0f32))
+}
+
+// Fast tileable 64^3 single-channel 3D curl-Worley micro-detail texture (< 5 ms on Metal GPU).
+[compute workgroup_size(64, 1, 1)]
+/gpu_bake_micro_detail_64([Buffer<f32>] outTex) {
+  [i32] gid{/std/gpu/global_id_x()}
+  if(gid >= 262144) { return() }
+  [i32] iz{gid / 4096}
+  [i32] rem{gid - iz * 4096}
+  [i32] iy{rem / 64}
+  [i32] ix{rem - iy * 64}
+  [f32] px{(convert<f32>(ix) + 0.5f32) * 0.015625f32}
+  [f32] py{(convert<f32>(iy) + 0.5f32) * 0.015625f32}
+  [f32] pz{(convert<f32>(iz) + 0.5f32) * 0.015625f32}
+
+  // Periodic trigonometric curl warp for organic filament flow.
+  [f32] tw{6.2831853f32}
+  [f32] wx{/std/gpu/sin(py * tw * 2.0f32 + 0.7f32) * 0.045f32 - /std/gpu/cos(pz * tw * 2.0f32 + 1.3f32) * 0.045f32}
+  [f32] wy{/std/gpu/sin(pz * tw * 2.0f32 + 2.1f32) * 0.045f32 - /std/gpu/cos(px * tw * 2.0f32 + 0.4f32) * 0.045f32}
+  [f32] wz{/std/gpu/sin(px * tw * 2.0f32 + 1.9f32) * 0.045f32 - /std/gpu/cos(py * tw * 2.0f32 + 2.8f32) * 0.045f32}
+  [f32] qx{px + wx}; [f32] qy{py + wy}; [f32] qz{pz + wz}
+
+  [f32] w1{gsv_worley3_tile(qx, qy, qz, 4, 13.0f32)}
+  [f32] w2{gsv_worley3_tile(qx, qy, qz, 8, 47.0f32)}
+  [f32] w3{gsv_worley3_tile(qx, qy, qz, 16, 89.0f32)}
+  [f32] val{/std/gpu/clamp(w1 * 0.52f32 + w2 * 0.30f32 + w3 * 0.18f32, 0.0f32, 1.0f32)}
+  /std/gpu/buffer_store(outTex, gid, val)
+}
+
 [private return<f32> effects(none)]
 gsv_safe_inv([f32] d) {
   if(/std/gpu/abs(d) < 1.0e-7f32) {
@@ -213,6 +282,7 @@ gsv_eval_sky(
   [Buffer<i32>] brickIndex,
   [Buffer<f32>] brickHaloMax,
   [Buffer<f32>] brickData,
+  [Buffer<f32>] microDetail,
   [Buffer<f32>] outRgb,
   [i32] width, [i32] height, [i32] spp,
   [i32] bx, [i32] by, [i32] bz,
@@ -391,6 +461,32 @@ gsv_eval_sky(
                     }
                   }
                 }
+                // Subtractive-only unbiased sub-voxel 64^3 micro-detail skin (1-3 m filaments).
+                if(rho > 0.01f32 && rho < 0.48f32) {
+                  [f32] mfx{qx * 0.75f32}; [f32] mfy{qy * 0.75f32}; [f32] mfz{qz * 0.75f32}
+                  [i32] mx0{gsv_wrap_i32(convert<i32>(/std/gpu/floor(mfx)), 64)}
+                  [i32] my0{gsv_wrap_i32(convert<i32>(/std/gpu/floor(mfy)), 64)}
+                  [i32] mz0{gsv_wrap_i32(convert<i32>(/std/gpu/floor(mfz)), 64)}
+                  [i32] mx1{gsv_wrap_i32(mx0 + 1, 64)}
+                  [i32] my1{gsv_wrap_i32(my0 + 1, 64)}
+                  [i32] mz1{gsv_wrap_i32(mz0 + 1, 64)}
+                  [f32] mtx{mfx - /std/gpu/floor(mfx)}
+                  [f32] mty{mfy - /std/gpu/floor(mfy)}
+                  [f32] mtz{mfz - /std/gpu/floor(mfz)}
+                  [f32] m000{/std/gpu/buffer_load(microDetail, mz0 * 4096 + my0 * 64 + mx0)}
+                  [f32] m100{/std/gpu/buffer_load(microDetail, mz0 * 4096 + my0 * 64 + mx1)}
+                  [f32] m010{/std/gpu/buffer_load(microDetail, mz0 * 4096 + my1 * 64 + mx0)}
+                  [f32] m110{/std/gpu/buffer_load(microDetail, mz0 * 4096 + my1 * 64 + mx1)}
+                  [f32] m001{/std/gpu/buffer_load(microDetail, mz1 * 4096 + my0 * 64 + mx0)}
+                  [f32] m101{/std/gpu/buffer_load(microDetail, mz1 * 4096 + my0 * 64 + mx1)}
+                  [f32] m011{/std/gpu/buffer_load(microDetail, mz1 * 4096 + my1 * 64 + mx0)}
+                  [f32] m111{/std/gpu/buffer_load(microDetail, mz1 * 4096 + my1 * 64 + mx1)}
+                  [f32] mc00{m000 + (m100 - m000) * mtx}; [f32] mc10{m010 + (m110 - m010) * mtx}
+                  [f32] mc01{m001 + (m101 - m001) * mtx}; [f32] mc11{m011 + (m111 - m011) * mtx}
+                  [f32] mc0{mc00 + (mc10 - mc00) * mty}; [f32] mc1{mc01 + (mc11 - mc01) * mty}
+                  [f32] microD{mc0 + (mc1 - mc0) * mtz}
+                  rho = /std/gpu/max(0.0f32, rho - (1.0f32 - microD) * 0.22f32 * (1.0f32 - rho * 1.9f32))
+                }
                 rng = gsv_rng_next(rng)
                 if(gsv_rand01(rng) * cellMax < rho) {
                   rx = qx; ry = qy; rz = qz
@@ -498,6 +594,32 @@ gsv_eval_sky(
                           sRho = sRho + sdVal * swx * swy * swz
                         }
                       }
+                    }
+                    // Consistent subtractive-only micro-detail skin on shadow rays.
+                    if(sRho > 0.01f32 && sRho < 0.48f32) {
+                      [f32] smfx{sqx * 0.75f32}; [f32] smfy{sqy * 0.75f32}; [f32] smfz{sqz * 0.75f32}
+                      [i32] smx0{gsv_wrap_i32(convert<i32>(/std/gpu/floor(smfx)), 64)}
+                      [i32] smy0{gsv_wrap_i32(convert<i32>(/std/gpu/floor(smfy)), 64)}
+                      [i32] smz0{gsv_wrap_i32(convert<i32>(/std/gpu/floor(smfz)), 64)}
+                      [i32] smx1{gsv_wrap_i32(smx0 + 1, 64)}
+                      [i32] smy1{gsv_wrap_i32(smy0 + 1, 64)}
+                      [i32] smz1{gsv_wrap_i32(smz0 + 1, 64)}
+                      [f32] smtx{smfx - /std/gpu/floor(smfx)}
+                      [f32] smty{smfy - /std/gpu/floor(smfy)}
+                      [f32] smtz{smfz - /std/gpu/floor(smfz)}
+                      [f32] sm000{/std/gpu/buffer_load(microDetail, smz0 * 4096 + smy0 * 64 + smx0)}
+                      [f32] sm100{/std/gpu/buffer_load(microDetail, smz0 * 4096 + smy0 * 64 + smx1)}
+                      [f32] sm010{/std/gpu/buffer_load(microDetail, smz0 * 4096 + smy1 * 64 + smx0)}
+                      [f32] sm110{/std/gpu/buffer_load(microDetail, smz0 * 4096 + smy1 * 64 + smx1)}
+                      [f32] sm001{/std/gpu/buffer_load(microDetail, smz1 * 4096 + smy0 * 64 + smx0)}
+                      [f32] sm101{/std/gpu/buffer_load(microDetail, smz1 * 4096 + smy0 * 64 + smx1)}
+                      [f32] sm011{/std/gpu/buffer_load(microDetail, smz1 * 4096 + smy1 * 64 + smx0)}
+                      [f32] sm111{/std/gpu/buffer_load(microDetail, smz1 * 4096 + smy1 * 64 + smx1)}
+                      [f32] smc00{sm000 + (sm100 - sm000) * smtx}; [f32] smc10{sm010 + (sm110 - sm010) * smtx}
+                      [f32] smc01{sm001 + (sm101 - sm001) * smtx}; [f32] smc11{sm011 + (sm111 - sm011) * smtx}
+                      [f32] smc0{smc00 + (smc10 - smc00) * smty}; [f32] smc1{smc01 + (smc11 - smc01) * smty}
+                      [f32] sMicroD{smc0 + (smc1 - smc0) * smtz}
+                      sRho = /std/gpu/max(0.0f32, sRho - (1.0f32 - sMicroD) * 0.22f32 * (1.0f32 - sRho * 1.9f32))
                     }
                     sunT = sunT * /std/gpu/max(0.0f32, 1.0f32 - /std/gpu/min(1.0f32, sRho / sCellMax))
                     rng = gsv_rng_next(rng)
@@ -688,6 +810,8 @@ render_sparse_cloud_gpu_rgba8(
   [Buffer<i32>] idxBuf{/std/gpu/upload(idxLocal)}
   [Buffer<f32>] haloBuf{/std/gpu/upload(haloMax)}
   [Buffer<f32>] dataBuf{/std/gpu/upload(dataLocal)}
+  [Buffer<f32>] microBuf{/std/gpu/buffer<f32>(262144)}
+  /std/gpu/dispatch(/gpu_bake_micro_detail_64, 262144, 1, 1, microBuf)
   [i32] total{width * height}
   [Buffer<f32>] outBuf{/std/gpu/buffer<f32>(total * 3)}
 
@@ -698,7 +822,7 @@ render_sparse_cloud_gpu_rgba8(
   [i32 mut] batchIdx{0}
   while(done < spp) {
     [i32] cur{/std/math/min(16, spp - done)}
-    /std/gpu/dispatch(/gpu_render_sparse_cloud, total, 1, 1, globBuf, idxBuf, haloBuf, dataBuf, outBuf, width, height, cur, vol.bx, vol.by, vol.bz, batchIdx + 1)
+    /std/gpu/dispatch(/gpu_render_sparse_cloud, total, 1, 1, globBuf, idxBuf, haloBuf, dataBuf, microBuf, outBuf, width, height, cur, vol.bx, vol.by, vol.bz, batchIdx + 1)
     [vector<f32>] batchRgb{/std/gpu/readback_vector(outBuf)}
     [f32] w{convert<f32>(cur)}
     for([i32 mut] i{0}; i < total * 3; ++i) {

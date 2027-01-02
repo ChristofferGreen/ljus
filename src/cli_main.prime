@@ -161,7 +161,7 @@ cli_print_usage() {
   print_line("       [--bloom <0..1>] [--bloom-threshold <val>] [--denoise-strength <0..1>]")
   print_line("       [--aperture <R>] [--focus <D>] [--blades <N>] [--anamorphic <ratio>]")
   print_line("       [--shutter <0..1>] [--turntable-frames <N>]")
-  print_line("       [--cloud-vdb <path.nvdb>] [--cloud-bake <seed>] [--cloud-skyscape <golden|god-rays>] [--cloud-mode <front|backlit>] [--cloud-sky <hillaire|pbrt>] [--cloud-ext <scale>]")
+  print_line("       [--cloud-vdb <path.nvdb>] [--cloud-bake <seed>] [--cloud-type <0..4>] [--cloud-skyscape <golden|god-rays>] [--cloud-mode <front|backlit>] [--cloud-sky <hillaire|pbrt>] [--cloud-ext <scale>]")
   print_line("       [--no-denoise] [--no-caustics] [--sms]")
 }
 
@@ -200,6 +200,7 @@ main([array<string>] args) {
   [String mut] cloudVdbPath{stringFrom("")}
   [String mut] cloudSkyscapeArg{stringFrom("")}
   [i32 mut] cloudBakeSeed{42}
+  [i32 mut] cloudType{0}
   [bool mut] hasCloudBake{false}
   [String mut] cloudModeArg{stringFrom("front")}
   [String mut] cloudSkyArg{stringFrom("hillaire")}
@@ -249,6 +250,7 @@ main([array<string>] args) {
       if(!matched && ljus_str_eq(av, "--cloud-vdb")) { cloudVdbPath = val; i = i + 1; matched = true }
       if(!matched && ljus_str_eq(av, "--cloud-skyscape")) { cloudSkyscapeArg = val; i = i + 1; matched = true }
       if(!matched && ljus_str_eq(av, "--cloud-bake")) { cloudBakeSeed = cli_parse_i32(vv, cloudBakeSeed); hasCloudBake = true; i = i + 1; matched = true }
+      if(!matched && ljus_str_eq(av, "--cloud-type")) { cloudType = /std/math/clamp(cli_parse_i32(vv, cloudType), 0, 4); i = i + 1; matched = true }
       if(!matched && ljus_str_eq(av, "--cloud-mode")) { cloudModeArg = val; i = i + 1; matched = true }
       if(!matched && ljus_str_eq(av, "--cloud-sky")) { cloudSkyArg = val; i = i + 1; matched = true }
       if(!matched && ljus_str_eq(av, "--cloud-ext")) { cloudExtScale = /std/math/max(0.01f32, cli_parse_f32(vv, cloudExtScale)); hasCloudExtOverride = true; i = i + 1; matched = true }
@@ -334,14 +336,14 @@ main([array<string>] args) {
       return(1)
     }
     [i64] tb0{ps_os_monotonic_ms()}
-    [SparseBrickVolume] vol{bake_procedural_cloud_gpu(cloudBakeSeed, 0, 256, 160, 256, 2.0f32)}
+    [SparseBrickVolume] vol{bake_procedural_cloud_gpu(cloudBakeSeed, cloudType, 256, 160, 256, 2.0f32)}
     if(!vol.valid) {
       print_line_error("Failed to bake procedural GPU cloud volume")
       return(1)
     }
     [i64] tbMs{ps_os_monotonic_ms() - tb0}
     [String mut] bInfo{stringFrom("Baked procedural GPU cloud (seed=")}
-    bInfo.appendI64(convert<i64>(cloudBakeSeed)); bInfo.append("): ")
+    bInfo.appendI64(convert<i64>(cloudBakeSeed)); bInfo.append(", type="); bInfo.appendI64(convert<i64>(cloudType)); bInfo.append("): ")
     bInfo.appendI64(convert<i64>(vol.numBricks)); bInfo.append(" bricks, grid ")
     bInfo.appendI64(convert<i64>(vol.bx)); bInfo.append("x"); bInfo.appendI64(convert<i64>(vol.by)); bInfo.append("x"); bInfo.appendI64(convert<i64>(vol.bz))
     bInfo.append(" in "); bInfo.appendI64(tbMs); bInfo.append(" ms")
@@ -368,8 +370,14 @@ main([array<string>] args) {
       cp.sunRadiance = Vec3{7.2f32, 6.2f32, 4.9f32}
       if(!hasExposureOverride) { cp.exposureEv = 0.05f32 }
     } else {
-      cp.camEye = Vec3{cx.x - 630.0f32, cx.y - 80.0f32, cx.z - 25.0f32}
-      cp.camTarget = Vec3{cx.x, cx.y - 18.0f32, cx.z}
+      if(cloudType == 2) {
+        // Wider framing for tall Cumulonimbus Incus tower + wide anvil.
+        cp.camEye = Vec3{cx.x - 730.0f32, cx.y - 68.0f32, cx.z - 35.0f32}
+        cp.camTarget = Vec3{cx.x, cx.y + 8.0f32, cx.z}
+      } else {
+        cp.camEye = Vec3{cx.x - 630.0f32, cx.y - 80.0f32, cx.z - 25.0f32}
+        cp.camTarget = Vec3{cx.x, cx.y - 18.0f32, cx.z}
+      }
       cp.camUp = Vec3{0.0f32, 1.0f32, 0.0f32}
       cp.sunDir = vec3_normalize(Vec3{-0.5826f32, 0.7660f32, 0.2717f32})
       cp.sunRadiance = Vec3{7.8f32, 7.1f32, 6.0f32}
