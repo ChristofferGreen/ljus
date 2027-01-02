@@ -112,6 +112,13 @@ import<"gpu_skyscape_bridge.prime">
   [f32] dP{/std/gpu/buffer_load(depthB, gid)}
   [f32] arP{/std/gpu/buffer_load(albR, gid)}; [f32] agP{/std/gpu/buffer_load(albG, gid)}; [f32] abP{/std/gpu/buffer_load(albB, gid)}
   [f32] nxP{/std/gpu/buffer_load(nrmX, gid)}; [f32] nyP{/std/gpu/buffer_load(nrmY, gid)}; [f32] nzP{/std/gpu/buffer_load(nrmZ, gid)}
+  [bool] isSky{(nxP * nxP + nyP * nyP + nzP * nzP) < 0.01f32 || dP >= 1.0e5f32}
+  if(isSky && stepWidth >= 4) {
+    /std/gpu/buffer_store(outR, gid, cR)
+    /std/gpu/buffer_store(outG, gid, cG)
+    /std/gpu/buffer_store(outB, gid, cB)
+    return()
+  }
 
   // Local 3x3 variance estimate (SVGF) divided by sampleCount for true standard error of the mean.
   [f32 mut] vSum{0.0f32}; [f32 mut] vW{0.0f32}
@@ -131,7 +138,7 @@ import<"gpu_skyscape_bridge.prime">
     }
   }
   [f32] varP{if(vW > 0.0f32) { vSum / vW } else { 0.0f32 }}
-  [f32] sigL{2.5f32 * gwf_sqrt(/std/gpu/max(0.0f32, varP)) + 1.0e-3f32}
+  [f32] sigL{if(isSky) { 0.22f32 * (0.08f32 + lumP) } else { 2.5f32 * gwf_sqrt(/std/gpu/max(0.0f32, varP)) + 1.0e-3f32 }}
   [f32] invSigL{1.0f32 / sigL}
   [f32] dzDen{1.0f32 / /std/gpu/max(1.0e-3f32, 0.015f32 * dP + 1.0e-3f32)}
 
@@ -147,15 +154,23 @@ import<"gpu_skyscape_bridge.prime">
           [i32] qi{qy * width + qx}
           [f32] qR{/std/gpu/buffer_load(inR, qi)}; [f32] qG{/std/gpu/buffer_load(inG, qi)}; [f32] qB{/std/gpu/buffer_load(inB, qi)}
           [f32] lumQ{0.2722287f32 * qR + 0.6740818f32 * qG + 0.0536895f32 * qB}
-          [f32] dotN{/std/gpu/max(0.0f32, nxP * /std/gpu/buffer_load(nrmX, qi) + nyP * /std/gpu/buffer_load(nrmY, qi) + nzP * /std/gpu/buffer_load(nrmZ, qi))}
-          [f32 mut] wN{dotN * dotN}
-          wN = wN * wN; wN = wN * wN; wN = wN * wN; wN = wN * wN // dotN^32
-          [f32] relDz{/std/gpu/abs(dP - /std/gpu/buffer_load(depthB, qi)) * dzDen}
-          [f32] wZ{gwf_exp(-relDz * relDz)}
-          [f32] daR{arP - /std/gpu/buffer_load(albR, qi)}; [f32] daG{agP - /std/gpu/buffer_load(albG, qi)}; [f32] daB{abP - /std/gpu/buffer_load(albB, qi)}
-          [f32] wA{gwf_exp(-(daR * daR + daG * daG + daB * daB) * 64.0f32)}
+          [f32] qnx{/std/gpu/buffer_load(nrmX, qi)}; [f32] qny{/std/gpu/buffer_load(nrmY, qi)}; [f32] qnz{/std/gpu/buffer_load(nrmZ, qi)}
+          [f32] qd{/std/gpu/buffer_load(depthB, qi)}
+          [bool] qIsSky{(qnx * qnx + qny * qny + qnz * qnz) < 0.01f32 || qd >= 1.0e5f32}
           [f32] wL{gwf_exp(-/std/gpu/abs(lumP - lumQ) * invSigL)}
-          [f32] w{kx * ky * wN * wZ * wA * wL}
+          [f32 mut] w{0.0f32}
+          if(isSky) {
+            if(qIsSky) { w = kx * ky * wL }
+          } else {
+            [f32] dotN{/std/gpu/max(0.0f32, nxP * qnx + nyP * qny + nzP * qnz)}
+            [f32 mut] wN{dotN * dotN}
+            wN = wN * wN; wN = wN * wN; wN = wN * wN; wN = wN * wN // dotN^32
+            [f32] relDz{/std/gpu/abs(dP - qd) * dzDen}
+            [f32] wZ{gwf_exp(-relDz * relDz)}
+            [f32] daR{arP - /std/gpu/buffer_load(albR, qi)}; [f32] daG{agP - /std/gpu/buffer_load(albG, qi)}; [f32] daB{abP - /std/gpu/buffer_load(albB, qi)}
+            [f32] wA{gwf_exp(-(daR * daR + daG * daG + daB * daB) * 64.0f32)}
+            w = kx * ky * wN * wZ * wA * wL
+          }
           accR = accR + qR * w; accG = accG + qG * w; accB = accB + qB * w
           wSum = wSum + w
         }

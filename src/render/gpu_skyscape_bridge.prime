@@ -376,7 +376,7 @@ prepare_skyscape_gpu_buffers(
                       }
                     }
                     if(rho > 1.0e-4f32) {
-                      [f32] stepT{/std/gpu/exp(-rho * ext * dtKm * 0.55f32)}
+                      [f32] stepT{/std/gpu/exp(-rho * ext * dtKm * 0.22f32)}
                       if(hitCount == 0) { firstHit = /std/gpu/min(firstHit, tW); hitCount = 1 }
                       [f32] pwx{dx * tW}; [f32] pwy{eyeY + dy * tW}; [f32] pwz{dz * tW}
                       [f32 mut] sTau{0.0f32}; [i32 mut] sNode{0}
@@ -420,13 +420,13 @@ prepare_skyscape_gpu_buffers(
                           } else { sNode = sNode + 1 }
                         } else { sNode = sMiss }
                       }
-                      [f32] sunT{/std/gpu/exp(-sTau * 0.85f32) * 0.72f32 + /std/gpu/exp(-sTau * 0.22f32) * 0.28f32}
+                      [f32] sunT{/std/gpu/exp(-sTau * 0.45f32) * 0.58f32 + /std/gpu/exp(-sTau * 0.14f32) * 0.42f32}
                       [f32] hNorm{/std/gpu/clamp(loy + ldy * tt, 0.0f32, 1.0f32)}
-                      [f32] wSc{tr * (1.0f32 - stepT)}; [f32] pTerm{ph0 * 0.48f32 + phMs * 0.52f32}
-                      [f32] ambF{ambientScale * (0.14f32 + 0.54f32 * hNorm) * 0.36f32}
-                      clR = clR + wSc * (sunR * sunT * pTerm * 0.72f32 + skR * ambF)
-                      clG = clG + wSc * (sunG * sunT * pTerm * 0.72f32 + skG * ambF)
-                      clB = clB + wSc * (sunB * sunT * pTerm * 0.72f32 + skB * ambF)
+                      [f32] wSc{tr * (1.0f32 - stepT)}; [f32] pTerm{ph0 * 0.36f32 + phMs * 0.64f32}
+                      [f32] ambF{ambientScale * (0.22f32 + 0.62f32 * hNorm) * 0.42f32}
+                      clR = clR + wSc * (sunR * sunT * pTerm * 0.58f32 + skR * ambF)
+                      clG = clG + wSc * (sunG * sunT * pTerm * 0.58f32 + skG * ambF)
+                      clB = clB + wSc * (sunB * sunT * pTerm * 0.58f32 + skB * ambF)
                       tr = tr * stepT
                     }
                   }
