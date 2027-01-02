@@ -1,9 +1,5 @@
 # Todo
 
-- **Stage 2 — GPU Cloud Instance BVH & `0.5–100 km` Curved-Earth Mesoscale Skyscape:**
-  - Build a flat GPU Instance BVH (`src/render/cloud_bvh.prime`) over 150–300 instanced sparse-brick clouds (replacing the `O(N)` 16-instance loop).
-  - Synthesize realistic curved-Earth (`R = 6360 km`) mesoscale convective cloud streets, frontal bands, overhead cropping clouds, receding `100 km` horizon decks, and high-altitude `10 km` cirrus streaks across all 5 archetypes.
-
 - **Stage 3 — Exact Hillaire (2020) Spherical LUTs, Trilinear God-Rays & Feature-Guided Denoising:**
   - Implement precomputed Metal `[compute]` Hillaire (2020) Transmittance (`256×64`), Multi-Scattering (`32×32`), and Sky-View (`192×108`) LUTs (`src/render/gpu_hillaire_luts.prime`).
   - Upgrade Sun NEE & crepuscular god-ray shadow sampling to trilinear brick interpolation through realistic broken *stratocumulus* ceilings.
